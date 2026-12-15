@@ -106,7 +106,7 @@ pub fn find_strings(data: &[u8], base: u64, min_len: usize) -> Vec<FoundString> 
 
     for parity in 0..2 {
         let mut start = None;
-        let units = data[parity..].chunks_exact(2).map(|p| (p[0], p[1])).chain(std::iter::once((0, 1)));
+        let units = data.get(parity..).unwrap_or_default().chunks_exact(2).map(|p| (p[0], p[1])).chain(std::iter::once((0, 1)));
         for (i, (low, high)) in units.enumerate() {
             let is_char = high == 0 && printable(low);
             match (is_char, start) {
@@ -144,6 +144,12 @@ mod tests {
         assert!(Pattern::parse("4").is_err());
         assert!(Pattern::parse("zz").is_err());
         assert_eq!(Pattern::parse("?? ?? ??").unwrap().len(), 3);
+    }
+
+    #[test]
+    fn unreadable_memory_has_no_strings() {
+        assert_eq!(find_strings(&[], 0x1000, 4), []);
+        assert_eq!(find_strings(b"a", 0x1000, 4), []);
     }
 
     #[test]

@@ -27,4 +27,6 @@ protected:
 
 private:
     DebugSession* m_session;
+    // Wheel movement not yet scrolled because it is less than a row.
+    int m_wheelDelta = 0;
 };

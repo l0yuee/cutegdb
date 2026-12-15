@@ -20,12 +20,12 @@ mod symbols;
 mod util;
 
 pub use arch::Arch;
-pub use assembler::{AsmError, assemble};
+pub use assembler::{AsmError, assemble, resolve_address};
 pub use breakpoints::{Breakpoint, BreakpointKind, WatchAccess, parse_breakpoint, parse_breakpoint_table};
 pub use database::{Annotation, Database, ModuleAddress, Patch, database_path, export_patched_file, file_offset};
-pub use debugger::{DebugError, DebugEvent, DebugState, Debugger, Snapshot, StopReason, TraceEntry, TraceOptions};
+pub use debugger::{DebugError, DebugEvent, DebugState, Debugger, Snapshot, StopReason, TraceEntry, TraceOptions, resolve_name};
 pub use disasm::{Disassembler, InsnKind, Instruction, Reference, ReferenceKind};
-pub use format::format_operands;
+pub use format::{display_operands, format_operands};
 pub use graph::{Block, EdgeKind, FunctionGraph, build_graph};
 pub use ida_sync::{RetSyncClient, RetSyncConfig};
 pub use insn_info::{InfoContext, describe_instruction, jump_taken};

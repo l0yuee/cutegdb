@@ -15,6 +15,8 @@ reporting the stop to the UI. Plugin ids here must match the catalog in
 plugins.rs.
 """
 import gdb
+import os
+import re
 import struct
 import sys
 import traceback
@@ -382,6 +384,60 @@ DEVICE_DENY = ("/dev/vboxguest", "/dev/vboxuser", "/dev/vmci", "/dev/vmmon",
                "/dev/vmnet", "/dev/vgem", "/proc/xen", "/proc/vz")
 
 
+def _is_native():
+    # Whether the debuggee runs on this machine, so that its /proc entries are ours to read.
+    try:
+        connection = inferior().connection
+        return connection is not None and connection.type == "native"
+    except AttributeError:  # gdb < 11
+        return False
+
+
+def _fd_target(fd):
+    """The file a descriptor of the debuggee refers to now; None if that cannot be told."""
+    if not _is_native():
+        return None
+    try:
+        return os.readlink("/proc/%d/fd/%d" % (inferior().pid, fd))
+    except OSError:
+        return ""  # closed
+
+
+class FdTable(object):
+    """State for the descriptors opened on watched paths.
+
+    The kernel reuses a descriptor's number once it is closed, by close() or by the many calls
+    that close internally, so a lookup only succeeds while it still refers to the same file.
+    """
+
+    def __init__(self):
+        self._fds = {}  # fd -> (file it was opened on, value)
+
+    def opened(self, fd, value):
+        self._fds[fd] = (_fd_target(fd), value)
+
+    def forget(self, fd):
+        self._fds.pop(fd, None)
+
+    def get(self, fd):
+        entry = self._fds.get(fd)
+        if entry is None:
+            return None
+        if _fd_target(fd) != entry[0]:
+            self.forget(fd)
+            return None
+        return entry[1]
+
+    def update(self, fd, value):
+        if fd in self._fds:
+            self._fds[fd] = (self._fds[fd][0], value)
+
+
+def _returned_fd():
+    fd = _reg(_RET_REG.get(arch_name(), "rax")) & 0xFFFFFFFF
+    return fd if fd < 0x80000000 else None
+
+
 class _OpenHook(FunctionHook):
     """Denies opens of hidden paths and tracks descriptors onto rewritten paths."""
 
@@ -390,7 +446,10 @@ class _OpenHook(FunctionHook):
         if path and self.plugin.should_deny(path):
             return ("deny", path.decode("latin-1", "replace"))
         kind = self.plugin.classify_open(path)
-        return ("track", kind) if kind else None
+        if kind is None and _is_native():
+            return None
+        # A remote descriptor cannot be checked later, so note every reuse of its number.
+        return ("track", kind)
 
     def on_return(self, ctx):
         what, value = ctx
@@ -398,9 +457,13 @@ class _OpenHook(FunctionHook):
             set_retval(-1)
             self.plugin.note("hid %s" % value)
             return
-        fd = _reg(_RET_REG.get(arch_name(), "rax"))
-        if fd < 0x80000000:  # a successful, non-negative fd
-            self.plugin.tracked_fds[fd] = value
+        fd = _returned_fd()
+        if fd is None:
+            return
+        if value is None:
+            self.plugin.tracked_fds.forget(fd)
+        else:
+            self.plugin.tracked_fds.opened(fd, value)
 
 
 class _ReadHook(FunctionHook):
@@ -456,7 +519,7 @@ class FileCloak(Plugin):
     STAT_NAMES = ("stat", "stat64", "lstat", "lstat64", "newfstatat", "access", "faccessat")
 
     def install(self):
-        self.tracked_fds = {}  # fd -> rewrite kind
+        self.tracked_fds = FdTable()  # fd -> rewrite kind
         self._seen_addrs = set()
         # A list (not a generator) so every variant is attempted, not just up to the first success.
         opened = [self._add(_OpenHook(self, name)) for name in self.OPEN_NAMES]
@@ -480,7 +543,7 @@ class FileCloak(Plugin):
         return True
 
     def teardown(self):
-        self.tracked_fds = {}
+        self.tracked_fds = FdTable()
 
     def path_index(self, name):
         # The *at family (openat, faccessat, newfstatat) takes a dirfd before the path.
@@ -720,7 +783,7 @@ def _executable_ranges():
         main = None
     ranges = []
     for line in text.splitlines():
-        parts = line.split()
+        parts = line.strip().split(None, 5)  # the path comes last and may contain spaces
         if len(parts) < 5 or not parts[0].startswith("0x"):
             continue
         try:
@@ -735,6 +798,71 @@ def _executable_ranges():
             continue
         ranges.append((start, end))
     return ranges
+
+
+def _decodes_to(arch, start, addr):
+    # Whether decoding from `start` reaches an instruction at exactly `addr`; None if unreadable.
+    try:
+        return arch.disassemble(start, addr)[-1]["addr"] == addr
+    except Exception:
+        return None
+
+
+def _is_instruction(arch, addr):
+    """Whether an instruction starts at `addr`, rather than it being inside another one."""
+    try:
+        where = gdb.execute("info symbol 0x%x" % addr, to_string=True)
+    except Exception:
+        where = ""
+    match = re.search(r"(?: \+ (\d+))? in section ", where)
+    offset = int(match.group(1) or 0) if match else None
+    if offset == 0:
+        return True
+    if offset is not None and offset < 0x10000:
+        found = _decodes_to(arch, addr - offset, addr)
+        if found is not None:
+            return found
+    # Without a symbol: decoding from an arbitrary byte falls into step with the real instructions
+    # within a few of them, so most starting points agree on what they are.
+    votes = [_decodes_to(arch, addr - back, addr) for back in range(16, 64)]
+    votes = [vote for vote in votes if vote is not None]
+    return bool(votes) and sum(votes) * 2 > len(votes)
+
+
+def _instruction_sites(arch, patterns):
+    """(address, length) of each instruction in the target's code matching (opcode, mnemonic).
+
+    The opcode bytes also occur inside other instructions (`mov eax, 0xa20f` contains a cpuid),
+    where a breakpoint would overwrite part of an operand.
+    """
+    if arch is None:
+        return []
+    sites = []
+    for start, end in _executable_ranges():
+        try:
+            blob = read_mem(start, end - start)
+        except Exception:
+            continue
+        for opcode, mnemonic in patterns:
+            i = blob.find(opcode)
+            while i >= 0:
+                addr = start + i
+                try:
+                    insn = arch.disassemble(addr)[0]
+                    matches = insn["length"] == len(opcode) and insn["asm"].split()[0] == mnemonic
+                except Exception:
+                    matches = False
+                if matches and _is_instruction(arch, addr):
+                    sites.append((addr, len(opcode)))
+                i = blob.find(opcode, i + 1)
+    return sites
+
+
+def _frame_architecture():
+    try:
+        return gdb.selected_frame().architecture()
+    except Exception:
+        return None
 
 
 VM_BRAND_TOKENS = (b"QEMU", b"KVM", b"VMware", b"Virtual", b"Xen", b"Bochs")
@@ -756,35 +884,12 @@ class CpuidSpoof(Plugin):
             emit(self.id, "CPUID spoofing applies to x86 targets only")
             return
         self.leaf = {}  # thread ptid -> (requested leaf, subleaf), set at each cpuid, used after
-        try:
-            self._arch = gdb.selected_frame().architecture()
-        except Exception:
-            self._arch = None
-        count = 0
-        for start, end in _executable_ranges():
-            try:
-                blob = read_mem(start, end - start)
-            except Exception:
-                continue
-            i = blob.find(b"\x0f\xa2")
-            while i >= 0:
-                addr = start + i
-                if self._is_cpuid(addr):
-                    # Capture the requested leaf before cpuid runs; patch results just after.
-                    self.track(_AddrBP(addr, self, self._pre))
-                    self.track(_AddrBP(addr + 2, self, self._post))
-                    count += 1
-                i = blob.find(b"\x0f\xa2", i + 1)
-        emit(self.id, "watching %d cpuid site(s)" % count)
-
-    def _is_cpuid(self, addr):
-        if self._arch is None:
-            return True
-        try:
-            insns = self._arch.disassemble(addr, count=1)
-        except Exception:
-            return False
-        return bool(insns) and insns[0]["length"] == 2 and insns[0]["asm"].split()[0] == "cpuid"
+        sites = _instruction_sites(_frame_architecture(), ((b"\x0f\xa2", "cpuid"),))
+        for addr, length in sites:
+            # Capture the requested leaf before cpuid runs; patch results just after.
+            self.track(_AddrBP(addr, self, self._pre))
+            self.track(_AddrBP(addr + length, self, self._post))
+        emit(self.id, "watching %d cpuid site(s)" % len(sites))
 
     def _ptid(self):
         try:
@@ -938,25 +1043,11 @@ class TimingNormalizer(Plugin):
     def install(self):
         self.tsc = 1 << 32  # a plausible non-zero starting TSC
         self.ns = 10 ** 9
-        sites = 0
+        sites = []
         if arch_name() in ("i386", "i386:x86-64"):
-            try:
-                self._arch = gdb.selected_frame().architecture()
-            except Exception:
-                self._arch = None
-            for start, end in _executable_ranges():
-                try:
-                    blob = read_mem(start, end - start)
-                except Exception:
-                    continue
-                for opcode, length, mnem in ((b"\x0f\x31", 2, "rdtsc"), (b"\x0f\x01\xf9", 3, "rdtscp")):
-                    i = blob.find(opcode)
-                    while i >= 0:
-                        addr = start + i
-                        if self._is(addr, mnem, length):
-                            self.track(_AddrBP(addr + length, self, self._tick))
-                            sites += 1
-                        i = blob.find(opcode, i + 1)
+            sites = _instruction_sites(_frame_architecture(), ((b"\x0f\x31", "rdtsc"), (b"\x0f\x01\xf9", "rdtscp")))
+            for addr, length in sites:
+                self.track(_AddrBP(addr + length, self, self._tick))
         # The clock hooks write 64-bit timespec/timeval fields, so install them
         # only on LP64 targets; a 32-bit struct is smaller and would be overrun.
         seen = set()
@@ -972,16 +1063,7 @@ class TimingNormalizer(Plugin):
                     self.track(hook)
         else:
             emit(self.id, "clock syscalls are virtualized on 64-bit targets only")
-        emit(self.id, "virtualized time at %d rdtsc site(s); the target no longer sees real time" % sites)
-
-    def _is(self, addr, mnem, length):
-        if self._arch is None:
-            return True
-        try:
-            insns = self._arch.disassemble(addr, count=1)
-        except Exception:
-            return False
-        return bool(insns) and insns[0]["length"] == length and insns[0]["asm"].split()[0] == mnem
+        emit(self.id, "virtualized time at %d rdtsc site(s); the target no longer sees real time" % len(sites))
 
     def _tick(self):
         self.tsc += self.STEP
@@ -1036,7 +1118,7 @@ class SwbpCloak(Plugin):
     id = "swbp_cloak"
 
     def install(self):
-        self.mem_fds = {}  # fd onto /proc/*/mem -> current read offset
+        self.mem_fds = FdTable()  # fd onto /proc/*/mem -> current read offset
         self._seen = set()
         opened = [self._add(_MemOpenHook(self, n)) for n in ("open", "open64", "openat", "openat64")]
         self._add(_MemReadHook(self, "read"))
@@ -1059,7 +1141,7 @@ class SwbpCloak(Plugin):
         return True
 
     def teardown(self):
-        self.mem_fds = {}
+        self.mem_fds = FdTable()
 
     def path_index(self, name):
         return 1 if name.startswith("openat") else 0
@@ -1081,22 +1163,28 @@ class SwbpCloak(Plugin):
 class _MemOpenHook(FunctionHook):
     def on_entry(self):
         path = read_cstr(arg(self.plugin.path_index(self.name)))
-        if path and b"/proc/" in path and path.endswith(b"/mem"):
-            return True
-        return None
+        is_mem = bool(path) and b"/proc/" in path and path.endswith(b"/mem")
+        if not is_mem and _is_native():
+            return None
+        return (is_mem,)
 
-    def on_return(self, _ctx):
-        fd = _reg(_RET_REG.get(arch_name(), "rax"))
-        if fd < 0x80000000:
-            self.plugin.mem_fds[fd] = 0
+    def on_return(self, ctx):
+        fd = _returned_fd()
+        if fd is None:
+            return
+        if ctx[0]:
+            self.plugin.mem_fds.opened(fd, 0)
+        else:
+            self.plugin.mem_fds.forget(fd)
 
 
 class _MemReadHook(FunctionHook):
     def on_entry(self):
         fd = arg(0)
-        if fd not in self.plugin.mem_fds:
+        offset = self.plugin.mem_fds.get(fd)
+        if offset is None:
             return None
-        return (fd, arg(1), self.plugin.mem_fds[fd])  # (fd, buffer, offset)
+        return (fd, arg(1), offset)  # (fd, buffer, offset)
 
     def on_return(self, ctx):
         fd, buf, offset = ctx
@@ -1104,12 +1192,12 @@ class _MemReadHook(FunctionHook):
         if count <= 0 or count > (1 << 30):
             return
         self.plugin.restore(buf, offset, count)
-        self.plugin.mem_fds[fd] = offset + count
+        self.plugin.mem_fds.update(fd, offset + count)
 
 
 class _MemPreadHook(FunctionHook):
     def on_entry(self):
-        if arg(0) not in self.plugin.mem_fds:
+        if self.plugin.mem_fds.get(arg(0)) is None:
             return None
         return (arg(1), arg(3))  # (buffer, file offset == virtual address)
 
@@ -1124,12 +1212,12 @@ class _MemPreadHook(FunctionHook):
 class _MemSeekHook(FunctionHook):
     def on_entry(self):
         fd = arg(0)
-        return fd if fd in self.plugin.mem_fds else None
+        return fd if self.plugin.mem_fds.get(fd) is not None else None
 
     def on_return(self, fd):
         new_offset = _reg(_RET_REG.get(arch_name(), "rax"))
         if new_offset < (1 << 63):
-            self.plugin.mem_fds[fd] = new_offset
+            self.plugin.mem_fds.update(fd, new_offset)
 
 
 # --- internal self-test plugin (hidden from the catalog) --------------------

@@ -1,6 +1,20 @@
 //! Operand text in x64dbg's style.
 
 use crate::arch::Arch;
+use crate::disasm::Instruction;
+
+/// Operands of `insn` as the disassembly shows them. Direct branch destinations are shown by
+/// `target_label` when given, like x64dbg's `call hello.add`.
+pub fn display_operands(insn: &Instruction, target_label: Option<&str>, arch: Arch) -> String {
+    let operands = match insn.target.zip(target_label) {
+        Some((target, label)) => {
+            let label_for = |text: String| insn.operands.contains(&text).then(|| insn.operands.replace(&text, label));
+            label_for(format!("#0x{target:x}")).or_else(|| label_for(format!("0x{target:x}"))).unwrap_or_else(|| insn.operands.clone())
+        }
+        None => insn.operands.clone(),
+    };
+    format_operands(&operands, insn.address, insn.len(), arch)
+}
 
 /// Rewrites capstone's Intel-syntax operands the way x64dbg displays them: hex numbers in upper
 /// case without `0x`, no spaces after commas or around `+`/`-`, explicit `ds:`/`ss:` segments on

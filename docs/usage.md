@@ -13,6 +13,9 @@ bar, scripting, and the anti-anti-debug / anti-anti-VM plugins.
 - **File → Attach** (Alt+A) attaches to a running process.
 - **File → Connect to remote target** debugs over `gdbserver` or a QEMU gdb stub.
 
+Closing cutegdb ends a program it started. A process it attached or connected to
+is detached and keeps running.
+
 From the system breakpoint, **F9** runs to the *entry breakpoint* (the program's
 entry point) and then to your breakpoints.
 
@@ -91,7 +94,7 @@ and **Anti-anti-VM**, each a checkable item (hover for a description; *Enable
 all* / *Disable all* are at the bottom of each submenu). Your selection is saved
 and re-applied automatically whenever a new process reaches its entry point or
 you attach — so enable what you want once and forget it. Toggling while the
-target is paused applies immediately.
+target is paused applies immediately; while it runs, at the next pause.
 
 **Plugins → Plugin status…** shows the active countermeasures and how many checks
 each has neutralized so far.

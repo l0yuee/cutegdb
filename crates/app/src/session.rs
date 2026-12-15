@@ -5,16 +5,16 @@
 
 use core::pin::Pin;
 use cutegdb_cmd::{
-    Command, HardwareAccess, Resolver, Script, ScriptStep, SearchScope, parse_command, translate_assignment,
-    translate_expression, translate_log_text,
+    Command, HardwareAccess, Resolver, Script, ScriptStep, SearchScope, parse_command,
+    split_program_arguments, translate_assignment, translate_expression, translate_log_text, translate_value,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use cutegdb_core::{
-    Arch, BreakpointKind, Database, DebugError, DebugEvent, DebugState, Debugger, Disassembler, FileHandle, Frame,
+    Arch, Breakpoint, BreakpointKind, Database, DebugError, DebugEvent, DebugState, Debugger, Disassembler, FileHandle, Frame,
     InfoContext, InsnKind, Instruction, Mapping, ModuleAddress, PAGE_SIZE, Pattern, RegValue, SignalInfo, Snapshot,
     SymbolTable, ThreadInfo, TraceOptions, WatchAccess, EdgeKind, PluginCategory, StopReason, build_graph,
-    describe_instruction, format_operands, plugin_catalog,
+    describe_instruction, display_operands, format_operands, plugin_catalog, resolve_address, resolve_name,
 };
 use cutegdb_mi::GdbOptions;
 use cxx_qt::{CxxQtThread, CxxQtType, Threading};
@@ -490,6 +490,10 @@ pub mod qobject {
         #[qinvokable]
         fn stop(self: Pin<&mut Self>);
 
+        /// Ends debugging before the window closes; returns once the debuggee has been let go.
+        #[qinvokable]
+        fn shutdown(self: Pin<&mut Self>);
+
         #[qinvokable]
         #[cxx_name = "toggleBreakpoint"]
         fn toggle_breakpoint(self: Pin<&mut Self>, address: u64);
@@ -518,6 +522,10 @@ pub mod qobject {
         fn calling_convention(self: &Self) -> QString;
 
         fn disassemble(self: &Self, address: u64, count: i32) -> Vec<DisasmRow>;
+
+        /// The instruction at `address` as text that assembles back to it; empty if undecodable.
+        #[cxx_name = "instructionText"]
+        fn instruction_text(self: &Self, address: u64) -> QString;
 
         #[cxx_name = "previousInstruction"]
         fn previous_instruction(self: &Self, address: u64) -> u64;
@@ -563,10 +571,36 @@ pub struct DebugSessionRust {
     script: Arc<Mutex<Option<Script>>>,
     script_running: Arc<AtomicBool>,
     script_abort: Arc<AtomicBool>,
-    /// Plugin ids the user has enabled; re-applied on each new process.
-    enabled_plugins: Arc<Mutex<Vec<String>>>,
+    plugins: Arc<PluginSelection>,
     /// Last queried per-plugin neutralization counts, for the status dialog.
     plugin_stats: Arc<Mutex<Vec<(String, u64)>>>,
+}
+
+/// Plugins the user has enabled; they are applied again to each new process.
+#[derive(Default)]
+struct PluginSelection {
+    ids: Mutex<Vec<String>>,
+    /// Changed while the debuggee was running; to be applied at the next pause.
+    changed: AtomicBool,
+    applying: tokio::sync::Mutex<()>,
+}
+
+impl PluginSelection {
+    /// Makes gdb's active plugins match the selection.
+    async fn apply(&self, debugger: &Debugger, thread: &Thread) {
+        // One at a time, each with the selection of that moment: "Enable all" changes it several
+        // times in a row, and the last state has to win.
+        let _applying = self.applying.lock().await;
+        let ids = self.ids.lock().unwrap().clone();
+        // Plugins of the previous process stay in gdb until they are replaced, also when the user
+        // has disabled all of them since.
+        if ids.is_empty() && !debugger.has_active_plugins() {
+            return;
+        }
+        if let Err(e) = debugger.set_active_plugins(&ids).await {
+            log_later(thread, format!("Failed to apply plugins: {e}"));
+        }
+    }
 }
 
 /// Results shown in the References view: address and info text.
@@ -590,7 +624,7 @@ impl Default for DebugSessionRust {
             script: Arc::default(),
             script_running: Arc::default(),
             script_abort: Arc::default(),
-            enabled_plugins: Arc::default(),
+            plugins: Arc::default(),
             plugin_stats: Arc::default(),
         }
     }
@@ -656,7 +690,7 @@ impl qobject::DebugSession {
     fn start(self: Pin<&mut Self>) {
         let thread = self.qt_thread();
         let views = self.rust().views.clone();
-        let enabled_plugins = self.rust().enabled_plugins.clone();
+        let plugins = self.rust().plugins.clone();
         self.rust().runtime.spawn(async move {
             let (debugger, mut events) = match Debugger::spawn(GdbOptions::default()).await {
                 Ok(pair) => pair,
@@ -677,7 +711,7 @@ impl qobject::DebugSession {
             });
             // The IDA Pro sync plugin needs no inferior, so connect as soon as gdb
             // is up; the anti-* plugins are applied later, once a process is stopped.
-            if enabled_plugins.lock().unwrap().iter().any(|id| id == "ida_sync") {
+            if plugins.ids.lock().unwrap().iter().any(|id| id == "ida_sync") {
                 debugger.set_ida_sync(true);
             }
             while let Some(event) = events.recv().await {
@@ -686,19 +720,13 @@ impl qobject::DebugSession {
                         tokio::spawn(refresh_views(debugger.clone(), views.clone(), thread.clone()));
                         // A new process is now stopped with libc mapped but its own code not run:
                         // install the user's enabled countermeasures before it continues.
-                        if matches!(
+                        let new_process = matches!(
                             snapshot.reason,
                             StopReason::EntryBreakpoint | StopReason::Attach | StopReason::Connected
-                        ) {
-                            let ids = enabled_plugins.lock().unwrap().clone();
-                            if !ids.is_empty() {
-                                let (debugger, thread) = (debugger.clone(), thread.clone());
-                                tokio::spawn(async move {
-                                    if let Err(e) = debugger.set_active_plugins(&ids).await {
-                                        log_later(&thread, format!("Failed to apply plugins: {e}"));
-                                    }
-                                });
-                            }
+                        );
+                        if plugins.changed.swap(false, Ordering::SeqCst) || new_process {
+                            let (plugins, debugger, thread) = (plugins.clone(), debugger.clone(), thread.clone());
+                            tokio::spawn(async move { plugins.apply(&debugger, &thread).await });
                         }
                     }
                     DebugEvent::State(DebugState::Terminated) => {
@@ -725,7 +753,7 @@ impl qobject::DebugSession {
 
     fn open_executable(self: Pin<&mut Self>, path: &QString, arguments: &QString) {
         let path = path.to_string();
-        let args: Vec<String> = arguments.to_string().split_whitespace().map(str::to_owned).collect();
+        let args = split_program_arguments(&arguments.to_string());
         self.spawn_action(move |d| async move {
             d.load(Path::new(&path), &args).await?;
             d.start().await
@@ -801,6 +829,15 @@ impl qobject::DebugSession {
 
     fn stop(self: Pin<&mut Self>) {
         self.spawn_action(|d| async move { d.stop().await });
+    }
+
+    fn shutdown(self: Pin<&mut Self>) {
+        let Some(debugger) = self.rust().debugger.clone() else { return };
+        self.rust().script_abort.store(true, Ordering::SeqCst);
+        self.rust().runtime.block_on(async {
+            // Never keep the window open for a gdb that does not answer.
+            let _ = tokio::time::timeout(Duration::from_secs(10), debugger.shutdown()).await;
+        });
     }
 
     fn toggle_breakpoint(self: Pin<&mut Self>, address: u64) {
@@ -887,6 +924,21 @@ impl qobject::DebugSession {
             }
         }
         rows
+    }
+
+    fn instruction_text(&self, address: u64) -> QString {
+        let Some(debugger) = self.rust().debugger.clone() else { return QString::default() };
+        let Some(arch) = debugger.arch() else { return QString::default() };
+        let bytes: Vec<u8> = self.bytes(&debugger, address, arch.max_instruction_len()).into_iter().map_while(|b| b).collect();
+        let insn = self.with_disassembler(arch, |d| d.disassemble(&bytes, address, 1).into_iter().next()).flatten();
+        let Some(insn) = insn else { return QString::default() };
+        let (symbols, database) = (debugger.symbols(), debugger.database());
+        // Several functions can have the same name; only use one that leads back to the target.
+        let label = insn.target.and_then(|target| target_label(&symbols, &database, target)).filter(|label| {
+            resolve_address(label, &|name| resolve_name(&symbols, &database, name)) == insn.target
+        });
+        let operands = display_operands(&insn, label.as_deref(), arch);
+        QString::from(format!("{} {operands}", insn.mnemonic).trim_end())
     }
 
     fn previous_instruction(&self, address: u64) -> u64 {
@@ -1079,14 +1131,7 @@ impl qobject::DebugSession {
 
     fn set_breakpoint_condition(self: Pin<&mut Self>, number: u32, condition: &QString) {
         let text = condition.to_string();
-        self.spawn_action(move |d| async move {
-            let gdb_condition = if text.trim().is_empty() {
-                String::new()
-            } else {
-                translate_expression(&text, &SessionResolver::new(&d)).map_err(|e| DebugError::Invalid(e.to_string()))?
-            };
-            d.set_breakpoint_condition(number, &gdb_condition).await
-        });
+        self.spawn_action(move |d| async move { set_breakpoint_condition(&d, number, &text).await });
     }
 
     fn set_hardware_breakpoint(self: Pin<&mut Self>, address: u64) {
@@ -1128,7 +1173,8 @@ impl qobject::DebugSession {
         debugger
             .breakpoint_list()
             .into_iter()
-            .map(|bp| BreakpointRow {
+            .map(|bp| (shown_condition(&bp), bp))
+            .map(|(condition, bp)| BreakpointRow {
                 number: bp.number,
                 kind: match &bp.kind {
                     BreakpointKind::Software => "Software".to_owned(),
@@ -1145,7 +1191,7 @@ impl qobject::DebugSession {
                 location: bp.location,
                 enabled: bp.enabled,
                 hits: bp.hits,
-                condition: bp.condition.unwrap_or_default(),
+                condition,
                 log_text: bp.log_text.unwrap_or_default(),
             })
             .collect()
@@ -1376,7 +1422,7 @@ impl qobject::DebugSession {
             let stop_condition = if text.trim().is_empty() {
                 None
             } else {
-                Some(translate_expression(&text, &SessionResolver::new(&d)).map_err(|e| DebugError::Invalid(e.to_string()))?)
+                Some(translate_value(&text, &SessionResolver::new(&d)).map_err(|e| DebugError::Invalid(e.to_string()))?)
             };
             let options = TraceOptions { step_over: over, max_steps: max_steps.max(1) as usize, stop_condition };
             let result = d.trace(options).await.map(|_| ());
@@ -1530,21 +1576,21 @@ impl qobject::DebugSession {
 
     fn set_enabled_plugins(self: Pin<&mut Self>, ids: &QString) {
         let ids: Vec<String> = ids.to_string().split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect();
-        *self.rust().enabled_plugins.lock().unwrap() = ids.clone();
+        let ida_sync = ids.iter().any(|id| id == "ida_sync");
+        let plugins = self.rust().plugins.clone();
+        *plugins.ids.lock().unwrap() = ids;
         let Some(debugger) = self.rust().debugger.clone() else { return };
         // The IDA Pro sync client runs in-process; toggle it now, even with no target.
-        debugger.set_ida_sync(ids.iter().any(|id| id == "ida_sync"));
-        // The gdb-python countermeasures need an inferior: apply now when a process
-        // is stopped, otherwise they are (re)applied when the next process starts.
-        let live = self.debug_state() != state_code(DebugState::NoTarget)
-            && self.debug_state() != state_code(DebugState::Terminated);
-        if live {
-            let thread = self.qt_thread();
-            self.rust().runtime.spawn(async move {
-                if let Err(e) = debugger.set_active_plugins(&ids).await {
-                    log_later(&thread, format!("Failed to apply plugins: {e}"));
-                }
-            });
+        debugger.set_ida_sync(ida_sync);
+        // The gdb-python countermeasures need a stopped inferior: apply now when there is one,
+        // otherwise at the next pause or when the next process starts.
+        match debugger.state() {
+            DebugState::Paused => {
+                let thread = self.qt_thread();
+                self.rust().runtime.spawn(async move { plugins.apply(&debugger, &thread).await });
+            }
+            DebugState::Running => plugins.changed.store(true, Ordering::SeqCst),
+            DebugState::NoTarget | DebugState::Loaded | DebugState::Terminated => {}
         }
     }
 
@@ -1753,24 +1799,20 @@ fn user_comment(symbols: &SymbolTable, database: &Database, address: u64) -> Str
         .unwrap_or_default()
 }
 
+/// Direct branch destinations are shown by name, like x64dbg's "call hello.add".
+fn target_label(symbols: &SymbolTable, database: &Database, target: u64) -> Option<String> {
+    let user = display_label(symbols, database, target);
+    if user.is_empty() { symbols.label(target) } else { Some(user) }
+}
+
 fn disasm_row(insn: &Instruction, symbols: &SymbolTable, database: &Database, arch: Arch) -> DisasmRow {
-    // Direct branch destinations are shown by name, like x64dbg's "call hello.add".
-    let target_label = |target: u64| {
-        let user = display_label(symbols, database, target);
-        if user.is_empty() { symbols.label(target) } else { Some(user) }
-    };
-    let operands = match insn.target.and_then(|t| target_label(t).map(|label| (t, label))) {
-        Some((target, label)) => {
-            insn.operands.replace(&format!("#0x{target:x}"), &label).replace(&format!("0x{target:x}"), &label)
-        }
-        None => insn.operands.clone(),
-    };
+    let label = insn.target.and_then(|target| target_label(symbols, database, target));
     DisasmRow {
         address: insn.address,
         size: insn.len() as u32,
         bytes: insn.bytes.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" "),
         mnemonic: insn.mnemonic.clone(),
-        operands: format_operands(&operands, insn.address, insn.len(), arch),
+        operands: display_operands(insn, label.as_deref(), arch),
         kind: kind_code(insn.kind),
         target: insn.target.unwrap_or(0),
         has_target: insn.target.is_some(),
@@ -1789,7 +1831,7 @@ fn parse_hex_bytes(text: &str) -> Option<Vec<u8>> {
 }
 
 async fn evaluate(debugger: &Debugger, resolver: &SessionResolver, expression: &str) -> Result<u64, String> {
-    let gdb_expression = translate_expression(expression, resolver).map_err(|e| e.to_string())?;
+    let gdb_expression = translate_value(expression, resolver).map_err(|e| e.to_string())?;
     debugger.evaluate(&gdb_expression).await.map_err(|e| e.to_string())
 }
 
@@ -1820,6 +1862,10 @@ async fn run_script_steps(
             loaded.step().map_err(|e| e.to_string())?
         };
         match step {
+            ScriptStep::Busy => {
+                tokio::task::yield_now().await;
+                continue;
+            }
             ScriptStep::Finished => {
                 log_later(thread, "Script finished");
                 return Ok(());
@@ -1837,7 +1883,7 @@ async fn run_script_steps(
                     Ok(None) => {}
                     Err(e) => return Err(format!("line {}: {e}", line + 1)),
                 }
-                wait_until_stopped(debugger).await;
+                wait_until_stopped(debugger, abort).await;
             }
             ScriptStep::Compare { line, left, right } => {
                 let resolver = SessionResolver::new(debugger);
@@ -1854,11 +1900,11 @@ async fn run_script_steps(
     }
 }
 
-/// Scripts continue once a resumed debuggee has stopped again or exited.
-async fn wait_until_stopped(debugger: &Debugger) {
-    for _ in 0..3000 {
+/// Scripts continue once a resumed debuggee has stopped again or exited, however long it runs.
+async fn wait_until_stopped(debugger: &Debugger, abort: &AtomicBool) {
+    loop {
         tokio::time::sleep(Duration::from_millis(20)).await;
-        if debugger.state() != DebugState::Running {
+        if debugger.state() != DebugState::Running || abort.load(Ordering::SeqCst) {
             return;
         }
     }
@@ -1948,6 +1994,35 @@ async fn set_breakpoints_enabled(
     Ok(None)
 }
 
+/// Sets the condition `text` (an x64dbg expression), or removes it when `text` is empty.
+async fn set_breakpoint_condition(debugger: &Debugger, number: u32, text: &str) -> Result<(), DebugError> {
+    let text = text.trim();
+    let shown = debugger.breakpoint_list().iter().find(|bp| bp.number == number).map(shown_condition);
+    if shown.as_deref() == Some(text) {
+        // Confirmed without a change. A condition set by a gdb command is shown in gdb's syntax,
+        // which would not mean the same as an x64dbg expression.
+        return Ok(());
+    }
+    if text.is_empty() {
+        return debugger.set_breakpoint_condition(number, "").await;
+    }
+    let condition =
+        translate_expression(text, &SessionResolver::new(debugger)).map_err(|e| DebugError::Invalid(e.to_string()))?;
+    debugger.set_translated_condition(number, &condition, text).await
+}
+
+/// A breakpoint's condition as the user entered it.
+fn shown_condition(bp: &Breakpoint) -> String {
+    bp.condition_text.as_ref().or(bp.condition.as_ref()).cloned().unwrap_or_default()
+}
+
+/// Whether a watchpoint's expression refers to `address`, as in `*(unsigned int*)0x4010`.
+fn watches_address(expression: &str, address: u64) -> bool {
+    expression
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|word| word.strip_prefix("0x").and_then(|hex| u64::from_str_radix(hex, 16).ok()) == Some(address))
+}
+
 /// Execution breakpoints use a debug register directly; data access becomes a watchpoint on the
 /// `size` bytes at `address`.
 async fn set_hardware_breakpoint(debugger: &Debugger, address: u64, access: HardwareAccess, size: usize) -> Result<(), DebugError> {
@@ -1992,7 +2067,7 @@ async fn run_command(
         }
         Command::Detach => done(debugger.detach().await),
         Command::Trace { over, condition, max_steps } => {
-            let stop_condition = translate_expression(&condition, resolver).map_err(|e| e.to_string())?;
+            let stop_condition = translate_value(&condition, resolver).map_err(|e| e.to_string())?;
             // x64dbg's default maximum trace count.
             let max_steps = match max_steps {
                 Some(expression) => evaluate(debugger, resolver, &expression).await? as usize,
@@ -2008,8 +2083,7 @@ async fn run_command(
         }
         Command::Restart => done(debugger.restart().await),
         Command::Start { path, arguments } => {
-            let args: Vec<String> =
-                arguments.map(|a| a.split_whitespace().map(str::to_owned).collect()).unwrap_or_default();
+            let args = split_program_arguments(&arguments.unwrap_or_default());
             debugger.load(Path::new(&path), &args).await.map_err(|e| e.to_string())?;
             done(debugger.start().await)
         }
@@ -2050,7 +2124,7 @@ async fn run_command(
             for bp in debugger.breakpoint_list() {
                 let matches = match bp.kind {
                     BreakpointKind::Hardware => address.is_none_or(|a| bp.address == Some(a)),
-                    BreakpointKind::Watchpoint(_) => address.is_none_or(|a| bp.location.contains(&format!("0x{a:x}"))),
+                    BreakpointKind::Watchpoint(_) => address.is_none_or(|a| watches_address(&bp.location, a)),
                     _ => false,
                 };
                 if matches {
@@ -2064,8 +2138,7 @@ async fn run_command(
             let bp = debugger
                 .breakpoint_at(address)
                 .ok_or_else(|| format!("No breakpoint at {}", resolver.arch.format_address(address)))?;
-            let condition = translate_expression(&condition, resolver).map_err(|e| e.to_string())?;
-            done(debugger.set_breakpoint_condition(bp.number, &condition).await)
+            done(set_breakpoint_condition(debugger, bp.number, &condition).await)
         }
         Command::SetBreakpointLog { address, text } => {
             let address = evaluate(debugger, resolver, &address).await?;
@@ -2129,8 +2202,7 @@ async fn run_command(
         Command::GotoStack(expression) => goto(debugger, resolver, thread, VIEW_STACK, &expression).await,
         Command::Assign { target, value } => {
             let expression = translate_assignment(&target, &value, resolver).map_err(|e| e.to_string())?;
-            debugger.evaluate(&expression).await.map_err(|e| e.to_string())?;
-            done(debugger.refresh().await)
+            done(debugger.assign(&expression).await)
         }
         Command::Evaluate(expression) => {
             let value = evaluate(debugger, resolver, &expression).await?;
@@ -2142,5 +2214,18 @@ async fn run_command(
         }
         Command::Log(text) => Ok(Some(text)),
         Command::Gdb(line) => debugger.execute_user_command(&line).await.map_err(|e| e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watchpoints_are_matched_by_their_exact_address() {
+        assert!(watches_address("*(unsigned int*)0x4010", 0x4010));
+        assert!(watches_address("-location *(unsigned char*)0x7FFE4010", 0x7ffe_4010));
+        assert!(!watches_address("*(unsigned int*)0x40108", 0x4010));
+        assert!(!watches_address("counter", 0x4010));
     }
 }

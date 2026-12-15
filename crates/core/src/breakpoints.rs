@@ -33,6 +33,8 @@ pub struct Breakpoint {
     /// Watched expression for watchpoints, otherwise the location as written.
     pub location: String,
     pub condition: Option<String>,
+    /// The condition as the user wrote it, when it was translated for gdb.
+    pub condition_text: Option<String>,
     pub hits: u64,
     pub ignore_count: u64,
     pub log_text: Option<String>,
@@ -71,6 +73,7 @@ pub fn parse_breakpoint(bkpt: &Value) -> Option<Breakpoint> {
             .unwrap_or_default()
             .to_owned(),
         condition: bkpt.get_str("cond").map(str::to_owned),
+        condition_text: None,
         hits: count("times"),
         ignore_count: count("ignore"),
         log_text: bkpt.get("script").and_then(|s| s.items().next()).and_then(Value::as_str).map(str::to_owned),

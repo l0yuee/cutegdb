@@ -114,12 +114,7 @@ int DisassemblyView::sidebarWidth() const
 
 QString DisassemblyView::selectedInstructionText() const
 {
-    const int index = rowIndex(m_selection);
-    if (index < 0)
-        return QString();
-    const DisasmRow& row = m_rows[std::size_t(index)];
-    const QString operands = qs(row.operands);
-    return operands.isEmpty() ? qs(row.mnemonic) : qs(row.mnemonic) + QLatin1Char(' ') + operands;
+    return rowIndex(m_selection) < 0 ? QString() : session()->instructionText(m_selection);
 }
 
 int DisassemblyView::selectedInstructionSize() const

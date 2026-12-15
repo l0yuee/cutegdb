@@ -7,6 +7,7 @@ use object::{Object, ObjectSegment};
 use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 const PAGE_MASK: u64 = !0xfff;
@@ -185,10 +186,17 @@ pub fn export_patched_file(executable: &Path, module: &str, patches: &[Patch], o
         let offset = file_offset(&data, patch.location.rva).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, format!("{}+{:X} is not backed by the file", module, patch.location.rva))
         })?;
-        data[offset as usize] = patch.patched;
+        // A truncated file can declare segments past its end.
+        let byte = data.get_mut(offset as usize).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("{}+{:X} is past the end of the file", module, patch.location.rva))
+        })?;
+        *byte = patch.patched;
         applied += 1;
     }
     std::fs::write(output, data)?;
+    // The copy must be as runnable as the original (but never setuid).
+    let mode = std::fs::metadata(executable)?.permissions().mode() & 0o777;
+    std::fs::set_permissions(output, std::fs::Permissions::from_mode(mode))?;
     Ok(applied)
 }
 

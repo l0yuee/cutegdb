@@ -57,9 +57,16 @@ int BaseView::visibleRows() const
 
 void BaseView::wheelEvent(QWheelEvent* event)
 {
-    const int steps = event->angleDelta().y() / 120;
-    if (steps != 0)
-        scrollLines(-steps * 3);
+    // Touchpads and high-resolution wheels send many small deltas; three rows per 120 units.
+    constexpr int unitsPerRow = 120 / 3;
+    const int delta = event->angleDelta().y();
+    if ((delta > 0) != (m_wheelDelta > 0))
+        m_wheelDelta = 0;
+    m_wheelDelta += delta;
+    const int rows = m_wheelDelta / unitsPerRow;
+    m_wheelDelta %= unitsPerRow;
+    if (rows != 0)
+        scrollLines(-rows);
     event->accept();
 }
 

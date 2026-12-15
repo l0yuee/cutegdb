@@ -192,7 +192,8 @@ impl Disassembler {
                 InsnKind::Normal
             };
             if matches!(kind, InsnKind::Call | InsnKind::Jump | InsnKind::ConditionalJump) {
-                target = detail.arch_detail().operands().iter().find_map(|op| match op {
+                // The destination is the last operand: `tbz w0, #3, #0x4008` has the bit number first.
+                target = detail.arch_detail().operands().iter().rev().find_map(|op| match op {
                     ArchOperand::X86Operand(o) => match o.op_type {
                         X86OperandType::Imm(v) => Some(v as u64),
                         _ => None,
@@ -273,6 +274,11 @@ mod tests {
         assert_eq!((b.kind, b.target), (InsnKind::Jump, Some(0x4008)));
         let beq = one(Arch::AArch64, &[0x40, 0x00, 0x00, 0x54], 0x4000);
         assert_eq!((beq.kind, beq.target), (InsnKind::ConditionalJump, Some(0x4008)));
+        // The bit number in `tbz w0, #3, #0x4008` is not the destination.
+        let tbz = one(Arch::AArch64, &[0x40, 0x00, 0x18, 0x36], 0x4000);
+        assert_eq!((tbz.kind, tbz.target), (InsnKind::ConditionalJump, Some(0x4008)));
+        let cbz = one(Arch::AArch64, &[0x40, 0x00, 0x00, 0xb4], 0x4000);
+        assert_eq!((cbz.kind, cbz.target), (InsnKind::ConditionalJump, Some(0x4008)));
     }
 
     #[test]

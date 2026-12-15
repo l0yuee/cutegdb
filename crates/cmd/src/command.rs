@@ -287,6 +287,30 @@ fn split_args(text: &str) -> Vec<String> {
     args.into_iter().map(|a| a.trim().trim_matches('"').to_owned()).collect()
 }
 
+/// Splits a program's argument string like a shell does: at whitespace, except inside single or
+/// double quotes. A backslash escapes the next character outside single quotes.
+pub fn split_program_arguments(text: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current: Option<String> = None;
+    let mut quote = None;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match (c, quote) {
+            (c, Some(open)) if c == open => quote = None,
+            ('\'' | '"', None) => {
+                quote = Some(c);
+                // `''` is an argument, though an empty one.
+                current.get_or_insert_default();
+            }
+            ('\\', None | Some('"')) => current.get_or_insert_default().push(chars.next().unwrap_or('\\')),
+            (c, None) if c.is_whitespace() => args.extend(current.take()),
+            (c, _) => current.get_or_insert_default().push(c),
+        }
+    }
+    args.extend(current);
+    args
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,6 +469,14 @@ mod tests {
     fn log_commands() {
         assert_eq!(parse("cls"), Command::ClearLog);
         assert_eq!(parse(r#"log "hello world""#), Command::Log("hello world".into()));
+    }
+
+    #[test]
+    fn program_arguments_keep_quoted_whitespace() {
+        assert_eq!(split_program_arguments("  -la   /tmp "), ["-la", "/tmp"]);
+        assert_eq!(split_program_arguments(r#"-m 'two words' "a \" b" c\ d x'y z'"#), ["-m", "two words", "a \" b", "c d", "xy z"]);
+        assert_eq!(split_program_arguments(r"'' '\n'"), ["", r"\n"]);
+        assert!(split_program_arguments("  ").is_empty());
     }
 
     #[test]

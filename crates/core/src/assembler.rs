@@ -79,23 +79,40 @@ fn gas_message(stderr: &str) -> String {
         .unwrap_or_else(|| stderr.trim().to_owned())
 }
 
+/// Instruction prefixes written before the mnemonic.
+const PREFIXES: [&str; 11] =
+    ["lock", "rep", "repe", "repz", "repne", "repnz", "xacquire", "xrelease", "bnd", "notrack", "data16"];
+
 fn prepare_statement(arch: Arch, statement: &str, address: u64, resolve: &dyn Fn(&str) -> Option<u64>) -> Result<String, AsmError> {
-    // Reject GAS directives (any line starting with '.'): they can read files (.incbin), emit
-    // arbitrary bytes (.byte/.fill) or loop (.rept). Input is split on ';' and newlines, so a
-    // directive smuggled onto a later line is caught here too, not just when the text starts with one.
-    if statement.contains('\n') || statement.trim_start().starts_with('.') {
-        return Err(AsmError::Invalid("assembler directives are not allowed".into()));
-    }
     let (mnemonic, operands) = match statement.split_once(char::is_whitespace) {
         Some((m, o)) => (m.to_ascii_lowercase(), o.trim()),
         None => (statement.to_ascii_lowercase(), ""),
     };
-    if arch == Arch::AArch64 {
-        let operands = rewrite_branch_target(arch, &mnemonic, operands, address, |word| resolve(word));
+    // Accept instructions only. GAS directives can read files (.incbin), emit arbitrary bytes
+    // (.byte/.fill) or loop (.rept), and a label (`x: .incbin "f"`) or a comment can put one after
+    // the start of the statement.
+    let is_mnemonic = !mnemonic.starts_with('.')
+        && mnemonic.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '{' | '}'));
+    let has_syntax = operands.starts_with([':', '=']) || operands.contains(['"', '\n', '\r', '\\']);
+    if !is_mnemonic || has_syntax || operands.contains("/*") || operands.contains("*/") {
+        return Err(AsmError::Invalid("only instructions are allowed, not assembler directives or labels".into()));
+    }
+
+    let is_x86 = arch != Arch::AArch64;
+    let is_prefix = PREFIXES.contains(&mnemonic.as_str()) || mnemonic.starts_with('{'); // `{vex} vaddps ...`
+    if is_x86 && is_prefix && !operands.is_empty() {
+        return Ok(format!("{mnemonic} {}", prepare_statement(arch, operands, address, resolve)?));
+    }
+    if let Some(operands) = rewrite_branch_target(arch, &mnemonic, operands, address, resolve) {
         return Ok(format!("{mnemonic} {operands}"));
     }
-    let converted = convert_words(operands, resolve);
-    let operands = rewrite_branch_target(arch, &mnemonic, &converted, address, |_| None);
+    if !is_x86 {
+        return Ok(format!("{mnemonic} {operands}"));
+    }
+    let mut operands = convert_words(operands, resolve);
+    if arch == Arch::X86_64 && mnemonic != "movabs" {
+        operands = rewrite_absolute_memory(&operands, address);
+    }
     Ok(format!("{mnemonic} {operands}"))
 }
 
@@ -112,7 +129,7 @@ fn convert_words(operands: &str, resolve: &dyn Fn(&str) -> Option<u64>) -> Strin
         let word = &tail[..end];
         let replacement = if let Some(decimal) = word.strip_prefix('.').filter(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit())) {
             decimal.to_owned()
-        } else if word.starts_with("0x") || word.starts_with("0X") {
+        } else if word.starts_with("0x") || word.starts_with("0X") || is_reserved(word) {
             word.to_owned()
         } else if let Some(address) = resolve(word) {
             format!("0x{address:x}")
@@ -128,28 +145,108 @@ fn convert_words(operands: &str, resolve: &dyn Fn(&str) -> Option<u64>) -> Strin
     out
 }
 
+/// Registers and operand keywords of Intel syntax. The debuggee may have symbols of the same name
+/// (a global called `ptr`), which must not replace them.
+fn is_reserved(word: &str) -> bool {
+    const WORDS: [&str; 66] = [
+        "byte", "word", "dword", "fword", "qword", "tbyte", "oword", "mmword", "xmmword", "ymmword", "zmmword", "ptr",
+        "offset", "short", "near", "far", "flat", "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "rip", "eax",
+        "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp", "eip", "ax", "bx", "cx", "dx", "si", "di", "bp", "sp", "al",
+        "bl", "cl", "dl", "ah", "bh", "ch", "dh", "sil", "dil", "bpl", "spl", "cs", "ds", "es", "fs", "gs", "ss", "st",
+        "riz", "eiz", "rel", "abs",
+    ];
+    let lower = word.to_ascii_lowercase();
+    if WORDS.contains(&lower.as_str()) {
+        return true;
+    }
+    // r8..r31 with an operand size, and the numbered register files.
+    let numbered = |prefix: &str, suffixes: &[&str]| {
+        lower.strip_prefix(prefix).is_some_and(|rest| {
+            let digits = rest.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+            digits.parse::<u8>().is_ok_and(|n| n < 32) && suffixes.contains(&&rest[digits.len()..])
+        })
+    };
+    numbered("r", &["", "d", "w", "b", "l"])
+        || ["xmm", "ymm", "zmm", "mm", "tmm", "bnd", "cr", "dr", "k", "st"].iter().any(|prefix| numbered(prefix, &[""]))
+}
+
+/// Address written as a symbol, a hex number, or either of them plus a hex offset, which is how the
+/// disassembly labels branch targets (`hello.main+1E`).
+pub fn resolve_address(text: &str, resolve: &dyn Fn(&str) -> Option<u64>) -> Option<u64> {
+    let number = |text: &str| {
+        let digits = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")).unwrap_or(text);
+        // `from_str_radix` would also accept a sign.
+        digits.chars().all(|c| c.is_ascii_hexdigit()).then(|| u64::from_str_radix(digits, 16).ok()).flatten()
+    };
+    let text = text.trim();
+    let single = |text: &str| resolve(text).or_else(|| number(text));
+    single(text).or_else(|| {
+        let at = text.rfind(['+', '-'])?;
+        let (base, offset) = (single(text[..at].trim())?, number(text[at + 1..].trim())?);
+        Some(if text[at..].starts_with('+') { base.wrapping_add(offset) } else { base.wrapping_sub(offset) })
+    })
+}
+
+/// `address` relative to the start of the assembled code, which GAS can compute with.
+fn from_start(target: u64, address: u64) -> String {
+    if target >= address {
+        format!("__cutegdb_start+0x{:x}", target - address)
+    } else {
+        format!("__cutegdb_start-0x{:x}", address - target)
+    }
+}
+
 /// `jmp 0x401000` → `jmp __cutegdb_start+0x...`: relative to the start label, GAS resolves the
-/// displacement locally and chooses the shortest encoding.
-fn rewrite_branch_target(arch: Arch, mnemonic: &str, operands: &str, address: u64, resolve: impl Fn(&str) -> Option<u64>) -> String {
-    let is_branch = match arch {
-        Arch::X86 | Arch::X86_64 => mnemonic.starts_with('j') || mnemonic == "call" || mnemonic.starts_with("loop"),
-        Arch::AArch64 => mnemonic == "b" || mnemonic == "bl" || mnemonic.starts_with("b."),
-    };
-    if !is_branch {
-        return operands.to_owned();
+/// displacement locally and chooses the shortest encoding. `None` when there is no direct target.
+fn rewrite_branch_target(arch: Arch, mnemonic: &str, operands: &str, address: u64, resolve: &dyn Fn(&str) -> Option<u64>) -> Option<String> {
+    match arch {
+        Arch::X86 | Arch::X86_64 => {
+            if !(mnemonic.starts_with('j') || mnemonic == "call" || mnemonic.starts_with("loop")) || is_reserved(operands) {
+                return None;
+            }
+            let (distance, target) = match operands.split_once(char::is_whitespace) {
+                Some((word, rest)) if word.eq_ignore_ascii_case("short") => ("short ", rest),
+                _ => ("", operands),
+            };
+            let target = resolve_address(target, resolve)?;
+            Some(format!("{distance}{}", from_start(target, address)))
+        }
+        Arch::AArch64 => {
+            let last_operand = matches!(mnemonic, "cbz" | "cbnz" | "tbz" | "tbnz");
+            if !last_operand && !(mnemonic == "b" || mnemonic == "bl" || mnemonic.starts_with("b.")) {
+                return None;
+            }
+            let (before, target) = match operands.rfind(',') {
+                Some(comma) if last_operand => operands.split_at(comma + 1),
+                _ => ("", operands),
+            };
+            let target = resolve_address(target.trim().trim_start_matches('#'), resolve)?;
+            Some(format!("{before}{}", from_start(target, address)))
+        }
     }
-    let target_text = operands.trim().trim_start_matches('#');
-    let target = match target_text.strip_prefix("0x") {
-        Some(hex) => u64::from_str_radix(hex, 16).ok(),
-        None if arch == Arch::AArch64 => resolve(target_text)
-            .or_else(|| u64::from_str_radix(target_text, 16).ok().filter(|_| target_text.chars().all(|c| c.is_ascii_hexdigit()))),
-        None => None,
+}
+
+/// `[0x555555558010]` → `[rip+__cutegdb_start+0x...]`. The disassembly shows rip-relative operands by
+/// their address, and 64-bit code can hardly encode them otherwise. Operands relative to the fs/gs
+/// base and addresses out of reach keep their absolute form.
+fn rewrite_absolute_memory(operands: &str, address: u64) -> String {
+    let rewrite = || {
+        let open = operands.find('[')?;
+        let close = open + operands[open..].find(']')?;
+        let segment = operands[..open].trim_end().to_ascii_lowercase();
+        if segment.ends_with("fs:") || segment.ends_with("gs:") {
+            return None;
+        }
+        let inside = operands[open + 1..close].trim();
+        if !inside.starts_with("0x") {
+            return None;
+        }
+        let target = resolve_address(inside, &|_| None)?;
+        const REACH: u64 = i32::MAX as u64 - 0x1000;
+        (target.abs_diff(address) <= REACH)
+            .then(|| format!("{}[rip+{}]{}", &operands[..open], from_start(target, address), &operands[close + 1..]))
     };
-    match target {
-        Some(target) if target >= address => format!("__cutegdb_start+0x{:x}", target - address),
-        Some(target) => format!("__cutegdb_start-0x{:x}", address - target),
-        None => operands.to_owned(),
-    }
+    rewrite().unwrap_or_else(|| operands.to_owned())
 }
 
 #[cfg(test)]
@@ -181,6 +278,43 @@ mod tests {
     }
 
     #[test]
+    fn branches_accept_the_displayed_labels() {
+        assert_eq!(asm(Arch::X86_64, "jmp hello.add+7", 0x1149).unwrap(), [0xeb, 0x05]);
+        assert_eq!(asm(Arch::X86_64, "jmp short hello.add", 0x1149).unwrap(), [0xeb, 0xfe]);
+        assert_eq!(asm(Arch::X86_64, "call hello.add-9", 0x1140).unwrap(), [0xe8, 0xfb, 0xff, 0xff, 0xff]);
+        assert_eq!(asm(Arch::X86_64, "call rax", 0x1140).unwrap(), [0xff, 0xd0]);
+        assert_eq!(asm(Arch::X86_64, "jmp qword ptr ds:[rax+8]", 0x1140).unwrap(), [0xff, 0x60, 0x08]);
+        assert_eq!(asm(Arch::AArch64, "tbz w0, #3, #0x4008", 0x4000).unwrap(), [0x40, 0x00, 0x18, 0x36]);
+        assert_eq!(asm(Arch::AArch64, "cbz x0, hello.add+3", 0x1144).unwrap(), [0x40, 0x00, 0x00, 0xb4]);
+    }
+
+    #[test]
+    fn absolute_memory_operands_are_rip_relative() {
+        assert_eq!(asm(Arch::X86_64, "lea rdi,[555555556004]", 0x555555555150).unwrap(), [0x48, 0x8d, 0x3d, 0xad, 0x0e, 0, 0]);
+        assert_eq!(asm(Arch::X86_64, "mov eax,dword ptr ds:[555555558010]", 0x555555555150).unwrap(), [0x8b, 0x05, 0xba, 0x2e, 0, 0]);
+        // An immediate after the displacement moves the end of the instruction.
+        assert_eq!(
+            asm(Arch::X86_64, "cmp dword ptr ds:[555555555000],5", 0x555555555150).unwrap(),
+            [0x83, 0x3d, 0xa9, 0xfe, 0xff, 0xff, 0x05]
+        );
+        assert_eq!(asm(Arch::X86_64, "call qword ptr ds:[hello.add+7]", 0x1150).unwrap(), [0xff, 0x15, 0xfa, 0xff, 0xff, 0xff]);
+        // Thread-local storage and 32-bit code address memory absolutely.
+        assert_eq!(asm(Arch::X86_64, "mov rax,qword ptr fs:[28]", 0x1000).unwrap(), [0x64, 0x48, 0x8b, 0x04, 0x25, 0x28, 0, 0, 0]);
+        assert_eq!(asm(Arch::X86, "mov ecx,dword ptr ds:[804a010]", 0x8049000).unwrap(), [0x8b, 0x0d, 0x10, 0xa0, 0x04, 0x08]);
+    }
+
+    #[test]
+    fn prefixes_and_keywords_are_not_numbers_or_symbols() {
+        assert_eq!(asm(Arch::X86_64, "lock add dword ptr ds:[rax],1", 0).unwrap(), [0xf0, 0x83, 0x00, 0x01]);
+        assert_eq!(asm(Arch::X86_64, "lock dec dword ptr [rax]", 0).unwrap(), [0xf0, 0xff, 0x08]);
+        assert_eq!(asm(Arch::X86_64, "{load} add eax, ecx", 0).unwrap(), [0x03, 0xc1]);
+        assert_eq!(asm(Arch::X86_64, "lock adc dword ptr [rax], 10", 0).unwrap(), [0xf0, 0x83, 0x10, 0x10]);
+        let everything = |_: &str| Some(0x1149);
+        assert_eq!(assemble(Arch::X86_64, "mov dword ptr [rax], r8d", 0, &everything).unwrap(), [0x44, 0x89, 0x00]);
+        assert_eq!(assemble(Arch::X86_64, "movaps xmm0, xmm1", 0, &everything).unwrap(), [0x0f, 0x28, 0xc1]);
+    }
+
+    #[test]
     fn other_architectures() {
         assert_eq!(asm(Arch::X86, "mov eax, esp", 0).unwrap(), [0x89, 0xe0]);
         assert_eq!(asm(Arch::X86, "call 1000", 0x1000).unwrap(), [0xe8, 0xfb, 0xff, 0xff, 0xff]);
@@ -198,5 +332,18 @@ mod tests {
         assert!(matches!(asm(Arch::X86_64, ".incbin \"/etc/passwd\"", 0), Err(AsmError::Invalid(_))));
         // A directive smuggled onto a second line must be rejected, not handed to the assembler.
         assert!(matches!(asm(Arch::X86_64, "push rax\n.incbin \"/etc/passwd\"", 0), Err(AsmError::Invalid(_))));
+        // Neither can one be hidden behind a label, a prefix, a comment or an assignment.
+        for text in [
+            "x: .byte 1,2,3",
+            "x : .byte 1,2,3",
+            "x:.byte 1,2,3",
+            "lock .byte 1",
+            "/**/ .byte 1",
+            "nop /*\n nop */ .byte 1",
+            "x = 5",
+            "x=5",
+        ] {
+            assert!(matches!(asm(Arch::X86_64, text, 0), Err(AsmError::Invalid(_))), "{text}");
+        }
     }
 }

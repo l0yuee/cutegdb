@@ -67,7 +67,6 @@ async fn assemble_patch_export_and_persistent_annotations() {
     // The exported file carries the patch on its own.
     let exported = exe.with_file_name("anno_hello64.patched");
     assert_eq!(s.dbg.export_patches(&exported).unwrap(), 1);
-    std::fs::set_permissions(&exported, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let run = Command::new(&exported).output().unwrap();
     assert_eq!((String::from_utf8_lossy(&run.stdout).trim(), run.status.code()), ("x=7", Some(2)));
 

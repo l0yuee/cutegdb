@@ -15,7 +15,7 @@ use crate::inspect::{FileHandle, Frame, SignalInfo, ThreadInfo, parse_frames, pa
 use crate::symbols::{Mapping, Module, SymbolTable, parse_proc_mappings};
 use crate::util::parse_hex;
 use cutegdb_mi::{Event, Gdb, GdbOptions, LineBuffer, MiError, ResultClass, Tuple, quote};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -141,15 +141,30 @@ struct Inner {
     expect_connect: bool,
     /// Debugging through gdbserver or a gdb stub rather than a local child process.
     remote: bool,
+    /// Debugging a process that was already running when cutegdb attached to it.
+    attached: bool,
     entry_breakpoint: Option<u32>,
+    /// gdb's ids of the live inferiors. There is more than one after a fork when gdb was told to keep
+    /// both processes.
+    thread_groups: BTreeSet<String>,
+    /// Temporary breakpoints set here (entry, run-to-address). gdb deletes them when they are hit;
+    /// the others must not survive into the next process.
+    temporaries: Vec<u32>,
+    /// Enabled breakpoints that gdb holds disabled because their module is not mapped yet.
+    deferred: BTreeSet<u32>,
+    /// What the user typed for a condition, with the gdb expression it was translated to.
+    condition_texts: HashMap<u32, (String, String)>,
     pause_requested: bool,
     /// gdb's message when a resume that was already reported as running failed afterwards.
     resume_error: Option<String>,
     /// Set during internal step loops: intermediate stops update state without emitting events.
     quiet: bool,
+    /// The process is being killed or detached: step loops end and report nothing.
+    closing: bool,
     snapshot: Option<Arc<Snapshot>>,
     /// Whether the `cutegdb` Python plugin namespace has been sourced into this gdb.
     plugins_ready: bool,
+    plugins_active: bool,
 }
 
 pub struct Debugger {
@@ -159,10 +174,29 @@ pub struct Debugger {
     /// Incremented after every processed stop.
     stops: watch::Sender<u64>,
     cancel: AtomicBool,
+    /// Held by step loops (trace, execute till return, ...) and while a process is being ended.
+    step_loop: tokio::sync::Mutex<()>,
     tty: InferiorTty,
     /// ret-sync client that mirrors pauses to IDA Pro (the "IDA Pro sync" plugin).
     ida_sync: Arc<RetSyncClient>,
 }
+
+impl Inner {
+    /// Forgets everything about a process that is gone.
+    fn clear_process(&mut self) {
+        self.memory.clear();
+        self.snapshot = None;
+        self.temporaries.extend(self.entry_breakpoint.take());
+        self.expect_system_breakpoint = false;
+        self.pause_requested = false;
+        self.remote = false;
+        self.attached = false;
+    }
+}
+
+/// How long an unterminated line may stay incomplete before it is shown anyway, so that prompts
+/// (`Password: `) appear while the debuggee waits for input.
+const PARTIAL_LINE_DELAY: Duration = Duration::from_millis(150);
 
 impl Debugger {
     pub async fn spawn(options: GdbOptions) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<DebugEvent>)> {
@@ -181,6 +215,7 @@ impl Debugger {
             events: events.clone(),
             stops: watch::Sender::new(0),
             cancel: AtomicBool::new(false),
+            step_loop: tokio::sync::Mutex::new(()),
             tty,
             ida_sync,
         });
@@ -202,8 +237,20 @@ impl Debugger {
         });
         tokio::spawn(async move {
             let mut lines = LineBuffer::default();
-            while let Some(chunk) = output_rx.recv().await {
-                for line in lines.push(&chunk) {
+            loop {
+                let complete = if lines.is_empty() {
+                    match output_rx.recv().await {
+                        Some(chunk) => lines.push(&chunk),
+                        None => return,
+                    }
+                } else {
+                    match tokio::time::timeout(PARTIAL_LINE_DELAY, output_rx.recv()).await {
+                        Ok(Some(chunk)) => lines.push(&chunk),
+                        Ok(None) => return,
+                        Err(_) => lines.flush().into_iter().collect(),
+                    }
+                };
+                for line in complete {
                     if events.send(DebugEvent::Output(line)).is_err() {
                         return;
                     }
@@ -244,7 +291,17 @@ impl Debugger {
 
     /// User-visible breakpoints ordered by number; internal temporary ones are excluded.
     pub fn breakpoint_list(&self) -> Vec<Breakpoint> {
-        self.inner.lock().unwrap().breakpoints.values().filter(|b| !b.temporary).cloned().collect()
+        let inner = self.inner.lock().unwrap();
+        let mut list: Vec<Breakpoint> = inner.breakpoints.values().filter(|b| !b.temporary).cloned().collect();
+        for bp in &mut list {
+            bp.enabled |= inner.deferred.contains(&bp.number);
+            bp.condition_text = inner
+                .condition_texts
+                .get(&bp.number)
+                .filter(|(condition, _)| bp.condition.as_ref() == Some(condition))
+                .map(|(_, text)| text.clone());
+        }
+        list
     }
 
     /// The user code breakpoint at `address`.
@@ -282,6 +339,11 @@ impl Debugger {
             inner.register_names.clear();
             inner.last_values.clear();
             inner.breakpoints.clear();
+            inner.temporaries.clear();
+            inner.deferred.clear();
+            inner.condition_texts.clear();
+            inner.remote = false;
+            inner.attached = false;
             inner.symbols = Arc::new(symbols);
         }
         self.emit(DebugEvent::SymbolsChanged);
@@ -298,6 +360,7 @@ impl Debugger {
     /// Starts the loaded executable, pausing at the system breakpoint.
     pub async fn start(&self) -> Result<()> {
         let Some(path) = self.executable() else { return Err(DebugError::Invalid("no executable loaded".into())) };
+        self.prepare_breakpoints_for_start().await;
         {
             let mut inner = self.inner.lock().unwrap();
             inner.expect_system_breakpoint = true;
@@ -327,6 +390,7 @@ impl Debugger {
             self.inner.lock().unwrap().expect_attach = false;
             return Err(e.into());
         }
+        self.inner.lock().unwrap().attached = true;
         self.log(format!("Attached to process {pid}"));
         Ok(())
     }
@@ -335,16 +399,24 @@ impl Debugger {
     pub async fn detach(&self) -> Result<()> {
         self.require_paused()?;
         self.gdb.execute_quiet("-target-detach").await?;
-        {
-            let mut inner = self.inner.lock().unwrap();
-            inner.memory.clear();
-            inner.snapshot = None;
-            inner.entry_breakpoint = None;
-            inner.remote = false;
-        }
+        self.inner.lock().unwrap().clear_process();
         self.set_state(DebugState::Terminated);
         self.log("Detached from process");
         Ok(())
+    }
+
+    /// Ends debugging because the front end is closing. A process that was running before cutegdb
+    /// attached or connected to it is left running, without the breakpoints gdb has written into
+    /// its code; one started here is killed.
+    pub async fn shutdown(&self) -> Result<()> {
+        if !matches!(self.state(), DebugState::Running | DebugState::Paused) {
+            return Ok(());
+        }
+        let keep = {
+            let inner = self.inner.lock().unwrap();
+            inner.attached || inner.remote
+        };
+        self.end_process(if keep { "detach" } else { "kill" }).await
     }
 
     /// Connects to gdbserver or a gdb stub (QEMU) at `address` ("host:port"). `executable` provides
@@ -404,18 +476,18 @@ impl Debugger {
     /// F4: run until `address` is reached.
     pub async fn run_to(&self, address: u64) -> Result<()> {
         self.require_paused()?;
-        self.gdb.execute_quiet(&format!("-break-insert -t *0x{address:x}")).await?;
+        let r = self.gdb.execute_quiet(&format!("-break-insert -t *0x{address:x}")).await?;
+        self.inner.lock().unwrap().temporaries.extend(reported_number(&r.results));
         self.resume("-exec-continue").await
     }
 
     /// Ctrl+F9: step over until the next instruction to execute is a return.
     pub async fn execute_till_return(&self) -> Result<()> {
-        self.require_paused()?;
-        self.begin_quiet();
+        let _step_loop = self.begin_quiet().await?;
         let result = async {
             for _ in 0..MAX_TRACE_STEPS {
                 let Some(snap) = self.step_and_wait("-exec-next-instruction").await? else { return Ok(()) };
-                if self.cancel.load(Ordering::SeqCst) || snap.reason != StopReason::Step {
+                if self.cancelled() || snap.reason != StopReason::Step {
                     return Ok(());
                 }
                 if self.instruction_at(snap.pc).await.is_some_and(|i| i.kind == InsnKind::Ret) {
@@ -433,10 +505,9 @@ impl Debugger {
     /// recording each one, until `stop_condition` holds, a breakpoint or signal stops the debuggee,
     /// the trace is paused, or `max_steps` is reached. Returns the number of steps.
     pub async fn trace(&self, options: TraceOptions) -> Result<usize> {
-        self.require_paused()?;
         let command = if options.step_over { "-exec-next-instruction" } else { "-exec-step-instruction" };
+        let _step_loop = self.begin_quiet().await?;
         self.inner.lock().unwrap().trace.clear();
-        self.begin_quiet();
         let result = async {
             let mut steps = 0;
             while steps < options.max_steps {
@@ -456,7 +527,7 @@ impl Debugger {
                         inner.trace.push(entry);
                     }
                 }
-                if self.cancel.load(Ordering::SeqCst) || after.reason != StopReason::Step {
+                if self.cancelled() || after.reason != StopReason::Step {
                     break;
                 }
                 if let Some(condition) = &options.stop_condition
@@ -506,14 +577,13 @@ impl Debugger {
 
     /// Alt+F9: return from callees until execution is back inside the main executable.
     pub async fn run_to_user_code(&self) -> Result<()> {
-        self.require_paused()?;
         let Some(exe) = self.executable() else { return Err(DebugError::Invalid("no executable loaded".into())) };
-        self.begin_quiet();
+        let _step_loop = self.begin_quiet().await?;
         let result = async {
             for _ in 0..4096 {
                 let Some(snap) = self.snapshot() else { return Ok(()) };
                 let in_user_code = self.symbols().module_at(snap.pc).is_some_and(|m| Path::new(&m.path) == exe);
-                if in_user_code || self.cancel.load(Ordering::SeqCst) {
+                if in_user_code || self.cancelled() {
                     return Ok(());
                 }
                 let stopped = match self.step_and_wait("-exec-finish").await {
@@ -588,7 +658,7 @@ impl Debugger {
             WatchAccess::Read => "-r ",
             WatchAccess::ReadWrite => "-a ",
         };
-        let r = self.gdb.execute_quiet(&format!("-break-watch {flag}{}", quote(expression))).await?;
+        let r = self.gdb.execute_quiet(&format!("-break-watch --language c {flag}{}", quote(expression))).await?;
         let number = ["wpt", "hw-rwpt", "hw-awpt"]
             .iter()
             .find_map(|key| r.results.get(key))
@@ -617,19 +687,83 @@ impl Debugger {
 
     pub async fn delete_breakpoint(&self, number: u32) -> Result<()> {
         self.gdb.execute_quiet(&format!("-break-delete {number}")).await?;
-        self.inner.lock().unwrap().breakpoints.remove(&number);
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.breakpoints.remove(&number);
+            inner.deferred.remove(&number);
+            inner.condition_texts.remove(&number);
+        }
         self.emit(DebugEvent::BreakpointsChanged);
         Ok(())
     }
 
     pub async fn set_breakpoint_enabled(&self, number: u32, enabled: bool) -> Result<()> {
+        // A deferred breakpoint is enabled for the user, and gdb could not insert it yet.
+        if enabled && self.inner.lock().unwrap().deferred.contains(&number) {
+            return Ok(());
+        }
         let command = if enabled { "-break-enable" } else { "-break-disable" };
         self.gdb.execute_quiet(&format!("{command} {number}")).await?;
-        if let Some(bp) = self.inner.lock().unwrap().breakpoints.get_mut(&number) {
-            bp.enabled = enabled;
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.deferred.remove(&number);
+            if let Some(bp) = inner.breakpoints.get_mut(&number) {
+                bp.enabled = enabled;
+            }
         }
         self.emit(DebugEvent::BreakpointsChanged);
         Ok(())
+    }
+
+    /// Before a new process starts: deletes temporary breakpoints left over from the previous one,
+    /// and holds back breakpoints at fixed addresses. gdb refuses to resume while it cannot insert
+    /// one, and a shared library is not mapped yet at the system breakpoint.
+    async fn prepare_breakpoints_for_start(&self) {
+        let (temporaries, fixed): (Vec<u32>, Vec<u32>) = {
+            let mut inner = self.inner.lock().unwrap();
+            let fixed = inner
+                .breakpoints
+                .values()
+                .filter(|b| b.enabled && matches!(b.kind, BreakpointKind::Software | BreakpointKind::Log))
+                .filter(|b| b.location.starts_with("*0x"))
+                .map(|b| b.number)
+                .collect();
+            (std::mem::take(&mut inner.temporaries), fixed)
+        };
+        for number in temporaries {
+            // Already gone if it was hit.
+            let _ = self.gdb.execute_quiet(&format!("-break-delete {number}")).await;
+            self.inner.lock().unwrap().breakpoints.remove(&number);
+        }
+        for number in fixed {
+            if self.gdb.execute_quiet(&format!("-break-disable {number}")).await.is_ok() {
+                let mut inner = self.inner.lock().unwrap();
+                inner.deferred.insert(number);
+                if let Some(bp) = inner.breakpoints.get_mut(&number) {
+                    bp.enabled = false;
+                }
+            }
+        }
+    }
+
+    /// Enables the breakpoints held back at the start whose code is mapped now.
+    async fn enable_mapped_breakpoints(&self, at_entry: bool) {
+        let deferred: Vec<(u32, u64)> = {
+            let inner = self.inner.lock().unwrap();
+            inner.deferred.iter().filter_map(|n| Some((*n, inner.breakpoints.get(n)?.address?))).collect()
+        };
+        for (number, address) in deferred {
+            let mapped = self.gdb.execute_quiet(&format!("-data-read-memory-bytes 0x{address:x} 1")).await.is_ok();
+            if mapped && self.gdb.execute_quiet(&format!("-break-enable {number}")).await.is_ok() {
+                let mut inner = self.inner.lock().unwrap();
+                inner.deferred.remove(&number);
+                if let Some(bp) = inner.breakpoints.get_mut(&number) {
+                    bp.enabled = true;
+                }
+            } else if at_entry {
+                self.log(format!("Breakpoint at {} is inactive until its module is loaded", self.format_address(address)));
+            }
+        }
     }
 
     /// gdb expression that must be true for the breakpoint to stop; an empty one removes the condition.
@@ -644,6 +778,15 @@ impl Debugger {
         if let Some(bp) = self.inner.lock().unwrap().breakpoints.get_mut(&number) {
             bp.condition = (!condition.is_empty()).then(|| condition.to_owned());
         }
+        self.emit(DebugEvent::BreakpointsChanged);
+        Ok(())
+    }
+
+    /// Like `set_breakpoint_condition`, remembering `text`, the x64dbg expression that `condition`
+    /// was translated from, as what to show and edit.
+    pub async fn set_translated_condition(&self, number: u32, condition: &str, text: &str) -> Result<()> {
+        self.set_breakpoint_condition(number, condition).await?;
+        self.inner.lock().unwrap().condition_texts.insert(number, (condition.trim().to_owned(), text.trim().to_owned()));
         self.emit(DebugEvent::BreakpointsChanged);
         Ok(())
     }
@@ -695,6 +838,24 @@ impl Debugger {
     /// Re-reads registers and memory after the user modified the paused debuggee.
     pub async fn refresh(&self) -> Result<()> {
         self.refresh_snapshot(None).await
+    }
+
+    /// Shows what a gdb command typed by the user changed behind our back (`set $rax = 1`, `thread 2`).
+    async fn refresh_if_changed(&self, stops: u64) -> Result<()> {
+        let unchanged_since = |d: &Self| d.state() == DebugState::Paused && *d.stops.borrow() == stops;
+        if !unchanged_since(self) {
+            return Ok(());
+        }
+        let Some(shown) = self.snapshot() else { return Ok(()) };
+        let current = self.read_registers().await?;
+        let same = |a: &[Register], b: &[Register]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.name == b.name && a.value == b.value)
+        };
+        if same(&shown.registers, &current) || !unchanged_since(self) {
+            return Ok(());
+        }
+        let r = self.gdb.execute_quiet("-thread-info").await?;
+        self.refresh_snapshot(r.results.get_str("current-thread-id").and_then(|id| id.parse().ok())).await
     }
 
     async fn refresh_snapshot(&self, thread_id: Option<u32>) -> Result<()> {
@@ -809,24 +970,32 @@ impl Debugger {
     }
 
     /// Assembles `text` at `address` (x64dbg: Space) and writes it; returns the number of bytes written.
-    /// With `fill_nops`, a shorter encoding is padded with NOPs to the end of the replaced instruction.
+    /// With `fill_nops`, the code is padded with NOPs to the end of the last instruction it overwrites.
     pub async fn assemble_at(&self, address: u64, text: &str, fill_nops: bool) -> Result<usize> {
         let arch = self.arch().ok_or_else(|| DebugError::Invalid("no executable loaded".into()))?;
         let mut bytes = {
             let symbols = self.symbols();
             let database = self.inner.lock().unwrap().database.clone();
-            let resolve =
-                |name: &str| symbols.find(name).or_else(|| database.find_label(name).and_then(|l| l.resolve(&symbols)));
-            assemble(arch, text, address, &resolve).map_err(|e| DebugError::Invalid(e.to_string()))?
+            assemble(arch, text, address, &|name| resolve_name(&symbols, &database, name))
+                .map_err(|e| DebugError::Invalid(e.to_string()))?
         };
-        if fill_nops
-            && arch != Arch::AArch64
-            && let Some(old) = self.instruction_at(address).await
-            && bytes.len() < old.len()
-        {
-            bytes.resize(old.len(), 0x90);
+        let (mut replaced, mut count) = (0, 0);
+        for old in self.disassemble(address, bytes.len()).await {
+            if replaced >= bytes.len() {
+                break;
+            }
+            replaced += old.len();
+            count += 1;
+        }
+        // Longer code can end inside a following instruction; pad to the end of that one, or its
+        // remaining bytes would be executed as something else.
+        if fill_nops && arch != Arch::AArch64 && bytes.len() < replaced {
+            bytes.resize(replaced, 0x90);
         }
         self.write_memory(address, &bytes).await?;
+        if count > 1 {
+            self.log(format!("The new code at {} replaced {count} instructions", self.format_address(address)));
+        }
         Ok(bytes.len())
     }
 
@@ -1084,11 +1253,23 @@ impl Debugger {
         self.disassemble(address, 1).await.into_iter().next()
     }
 
-    /// Evaluates a gdb expression to a number (addresses, registers, symbols, arithmetic).
+    /// Evaluates a gdb expression to a number (addresses, registers, symbols, arithmetic). The
+    /// expression is C whatever language the debuggee is written in.
     pub async fn evaluate(&self, expression: &str) -> Result<u64> {
-        let r = self.gdb.execute_quiet(&format!("-data-evaluate-expression {}", quote(expression))).await?;
-        let value = r.results.get_str("value").unwrap_or_default();
-        parse_number(value).ok_or_else(|| DebugError::Invalid(format!("not a number: {value}")))
+        let value = self.evaluate_text(expression).await?;
+        parse_number(&value).ok_or_else(|| DebugError::Invalid(format!("not a number: {value}")))
+    }
+
+    /// Evaluates an assignment such as `$rax = 5` in the paused debuggee and shows its effect.
+    pub async fn assign(&self, expression: &str) -> Result<()> {
+        // gdb reports the new value in a form that need not be a number (`[ ZF PF ]`).
+        self.evaluate_text(expression).await?;
+        self.refresh().await
+    }
+
+    async fn evaluate_text(&self, expression: &str) -> Result<String> {
+        let r = self.gdb.execute_quiet(&format!("-data-evaluate-expression --language c {}", quote(expression))).await?;
+        Ok(r.results.get_str("value").unwrap_or_default().to_owned())
     }
 
     /// Runs a command typed by the user: `-mi-command` through MI, anything else as a gdb CLI command.
@@ -1097,7 +1278,10 @@ impl Debugger {
             let r = self.gdb.execute(command).await?;
             Ok((!r.results.is_empty()).then(|| format!("{:?}", r.results)))
         } else {
+            let stops = *self.stops.borrow();
             self.gdb.console(command).await?;
+            // The command itself succeeded; its effect may have ended or resumed the debuggee.
+            let _ = self.refresh_if_changed(stops).await;
             Ok(None)
         }
     }
@@ -1122,6 +1306,7 @@ impl Debugger {
         self.ensure_plugins().await?;
         let output = self.gdb.console_quiet(&crate::plugins::activate_command(&gdb_ids)).await?;
         let active = crate::plugins::parse_active(&output);
+        self.inner.lock().unwrap().plugins_active = !active.is_empty();
         if active.is_empty() {
             self.log("Countermeasures: none active");
         } else {
@@ -1130,6 +1315,11 @@ impl Debugger {
             self.log(format!("Countermeasures active: {}", names.join(", ")));
         }
         Ok(())
+    }
+
+    /// Whether gdb still holds plugins installed by `set_active_plugins`; they outlive the process.
+    pub fn has_active_plugins(&self) -> bool {
+        self.inner.lock().unwrap().plugins_active
     }
 
     /// How many checks each active plugin has neutralized so far, for the status view.
@@ -1158,8 +1348,10 @@ impl Debugger {
     async fn resume(&self, command: &str) -> Result<()> {
         self.set_state(DebugState::Running);
         if let Err(e) = self.gdb.execute_quiet(command).await {
-            // gdb rejected the command without resuming.
-            self.set_state(DebugState::Paused);
+            // gdb rejected the command without resuming, unless the process is gone by now.
+            if self.state() == DebugState::Running {
+                self.set_state(DebugState::Paused);
+            }
             return Err(e.into());
         }
         Ok(())
@@ -1215,16 +1407,31 @@ impl Debugger {
         }
     }
 
-    fn begin_quiet(&self) {
+    /// Starts a step loop; it must hold the returned guard until after `end_quiet`.
+    async fn begin_quiet(&self) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        self.require_paused()?;
+        let guard = self.step_loop.lock().await;
+        // Another loop or the end of the process may have come first.
+        self.require_paused()?;
         self.cancel.store(false, Ordering::SeqCst);
         self.inner.lock().unwrap().quiet = true;
         self.emit(DebugEvent::State(DebugState::Running));
+        Ok(guard)
+    }
+
+    /// Whether the running step loop has to end.
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst) || self.inner.lock().unwrap().closing
     }
 
     /// Ends a step loop and reports its final stop as a single pause.
     fn end_quiet(&self) {
         let (state, snapshot) = {
             let mut inner = self.inner.lock().unwrap();
+            if inner.closing {
+                // `end_process` is waiting for this loop and reports the end itself.
+                return;
+            }
             inner.quiet = false;
             if let Some(snap) = inner.snapshot.clone() {
                 inner.last_values = snap.registers.iter().map(|r| (r.name.clone(), r.value.clone())).collect();
@@ -1277,35 +1484,101 @@ impl Debugger {
     }
 
     async fn kill(&self) -> Result<()> {
-        let state = self.state();
-        if state == DebugState::Running {
-            let mut stops = self.stops.subscribe();
-            {
-                let mut inner = self.inner.lock().unwrap();
-                inner.quiet = true;
-                inner.pause_requested = true;
-            }
-            self.gdb.execute_quiet("-exec-interrupt").await?;
-            let _ = tokio::time::timeout(Duration::from_secs(5), stops.changed()).await;
-        }
-        if matches!(state, DebugState::Running | DebugState::Paused) {
-            self.gdb.console_quiet("kill").await?;
-        }
-        {
+        self.end_process("kill").await
+    }
+
+    /// Stops the debuggee and any step loop, then ends debugging it with gdb's `kill` or `detach`.
+    async fn end_process(&self, command: &str) -> Result<()> {
+        const PATIENCE: Duration = Duration::from_secs(5);
+        const STEP_TIME: Duration = Duration::from_millis(250);
+        let before = {
             let mut inner = self.inner.lock().unwrap();
-            inner.quiet = false;
-            inner.memory.clear();
-            inner.snapshot = None;
-            inner.entry_breakpoint = None;
-            inner.expect_system_breakpoint = false;
-            inner.pause_requested = false;
-            inner.remote = false;
+            inner.closing = true;
+            inner.quiet = true;
+            inner.pause_requested = inner.state == DebugState::Running;
+            inner.state
+        };
+        // A step loop gives up after its current step. Killing the process under it would make the
+        // next step fail and leave the session paused in a process that no longer exists. Held to
+        // the end so that no other loop starts.
+        let mut stops = self.stops.subscribe();
+        let mut step_loop = tokio::time::timeout(STEP_TIME, self.step_loop.lock()).await;
+        let result = async {
+            // Only interrupt a process that keeps running: one that is already stopped would get
+            // the signal when it is detached, and die from it.
+            if self.state() == DebugState::Running {
+                let _ = self.gdb.execute_quiet("-exec-interrupt").await;
+                if step_loop.is_err() {
+                    step_loop = tokio::time::timeout(PATIENCE, self.step_loop.lock()).await;
+                }
+                let _ = tokio::time::timeout(PATIENCE, stops.wait_for(|_| self.state() != DebugState::Running)).await;
+            }
+            if matches!(self.state(), DebugState::Running | DebugState::Paused)
+                && let Err(e) = self.gdb.console_quiet(command).await
+                // Fine if the process has ended in the meantime.
+                && self.process_id().await.ok().flatten().is_some()
+            {
+                return Err(e.into());
+            }
+            self.inner.lock().unwrap().clear_process();
+            Ok(())
         }
-        self.set_state(DebugState::Terminated);
-        Ok(())
+        .await;
+        let state = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.closing = false;
+            inner.quiet = false;
+            if result.is_ok() {
+                inner.state = DebugState::Terminated;
+            }
+            inner.state
+        };
+        drop(step_loop);
+        // Changes were not reported while `quiet` was set.
+        if state != before || result.is_err() {
+            self.emit(DebugEvent::State(state));
+        }
+        result
     }
 
     fn on_notify(&self, class: &str, results: &Tuple) {
+        match class {
+            "thread-group-started" => {
+                self.inner.lock().unwrap().thread_groups.extend(results.get_str("id").map(str::to_owned));
+                return;
+            }
+            // While paused, the process ended or was detached without a stop: a gdb command
+            // (`kill`, `detach`) did it.
+            "thread-group-exited" => {
+                let gone = {
+                    let mut inner = self.inner.lock().unwrap();
+                    inner.thread_groups.remove(results.get_str("id").unwrap_or_default());
+                    let gone = inner.state == DebugState::Paused && !inner.closing && inner.thread_groups.is_empty();
+                    if gone {
+                        inner.clear_process();
+                    }
+                    gone
+                };
+                if gone {
+                    self.set_state(DebugState::Terminated);
+                }
+                return;
+            }
+            // A gdb command or a plugin wrote to the debuggee.
+            "memory-changed" => {
+                let show = {
+                    let mut inner = self.inner.lock().unwrap();
+                    inner.memory.clear();
+                    inner.reference_cache.clear();
+                    inner.state == DebugState::Paused && !inner.quiet
+                };
+                if show {
+                    self.emit(DebugEvent::MemoryWritten);
+                }
+                return;
+            }
+            _ => {}
+        }
         let breakpoints_changed = {
             let mut inner = self.inner.lock().unwrap();
             match class {
@@ -1339,16 +1612,16 @@ impl Debugger {
             let code = results.get_str("exit-code").and_then(|c| u64::from_str_radix(c, 8).ok()).unwrap_or(0);
             let (changed, quiet) = {
                 let mut inner = self.inner.lock().unwrap();
-                inner.memory.clear();
-                inner.snapshot = None;
-                inner.entry_breakpoint = None;
-                inner.expect_system_breakpoint = false;
+                inner.clear_process();
                 (std::mem::replace(&mut inner.state, DebugState::Terminated) != DebugState::Terminated, inner.quiet)
             };
             // State first, then the stop counter, then events: waiters woken by the counter and
             // consumers of the events must both see the final state.
             self.stops.send_modify(|n| *n += 1);
-            self.log(format!("Process stopped with exit code 0x{code:X} ({code})"));
+            self.log(match results.get_str("signal-name") {
+                Some(signal) => format!("Process terminated by signal {signal}"),
+                None => format!("Process stopped with exit code 0x{code:X} ({code})"),
+            });
             if changed && !quiet {
                 self.emit(DebugEvent::State(DebugState::Terminated));
             }
@@ -1408,6 +1681,7 @@ impl Debugger {
 
         if refresh_symbols {
             self.refresh_symbols().await;
+            self.enable_mapped_breakpoints(stop == StopReason::EntryBreakpoint).await;
         }
         let registers = self.fetch_registers().await.unwrap_or_default();
         let register = |name: &str| registers.iter().find(|r| r.name == name).and_then(|r| r.value.as_u64());
@@ -1538,14 +1812,24 @@ impl Debugger {
         }
         match self.gdb.execute_quiet(&format!("-break-insert -t *0x{entry:x}")).await {
             Ok(r) => {
-                let number = r.results.get("bkpt").and_then(|b| b.get_str("number")).and_then(|n| n.parse().ok());
-                self.inner.lock().unwrap().entry_breakpoint = number;
+                self.inner.lock().unwrap().entry_breakpoint = reported_number(&r.results);
             }
             Err(e) => self.log(format!("Failed to set entry breakpoint: {e}")),
         }
     }
 
     async fn fetch_registers(&self) -> Result<Vec<Register>> {
+        let registers = self.read_registers().await?;
+        let mut inner = self.inner.lock().unwrap();
+        // Inside step loops, keep comparing against the values from before the loop.
+        if !inner.quiet {
+            inner.last_values = registers.iter().map(|r| (r.name.clone(), r.value.clone())).collect();
+        }
+        Ok(registers)
+    }
+
+    /// Register values, marked as changed relative to the previous pause.
+    async fn read_registers(&self) -> Result<Vec<Register>> {
         if self.inner.lock().unwrap().register_names.is_empty() {
             let r = self.gdb.execute_quiet("-data-list-register-names").await?;
             let names = r
@@ -1556,7 +1840,7 @@ impl Debugger {
             self.inner.lock().unwrap().register_names = names;
         }
         let r = self.gdb.execute_quiet("-data-list-register-values --skip-unavailable x").await?;
-        let mut inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap();
         let mut registers = Vec::new();
         for item in r.results.get("register-values").into_iter().flat_map(|v| v.items()) {
             let Some(number) = item.get_str("number").and_then(|n| n.parse::<usize>().ok()) else { continue };
@@ -1565,18 +1849,27 @@ impl Debugger {
             let changed = inner.last_values.get(&name).is_some_and(|old| *old != value);
             registers.push(Register { name, value, changed });
         }
-        // Inside step loops, keep comparing against the values from before the loop.
-        if !inner.quiet {
-            inner.last_values = registers.iter().map(|r| (r.name.clone(), r.value.clone())).collect();
-        }
         Ok(registers)
     }
 }
 
 async fn event_loop(debugger: Weak<Debugger>, mut events: mpsc::UnboundedReceiver<Event>) {
     let (mut console, mut target, mut log) = (LineBuffer::default(), LineBuffer::default(), LineBuffer::default());
-    while let Some(event) = events.recv().await {
-        let Some(d) = debugger.upgrade() else { break };
+    loop {
+        let partial = !(console.is_empty() && target.is_empty() && log.is_empty());
+        let event = if partial {
+            match tokio::time::timeout(PARTIAL_LINE_DELAY, events.recv()).await {
+                Ok(event) => event,
+                Err(_) => {
+                    let Some(d) = debugger.upgrade() else { break };
+                    [&mut console, &mut target, &mut log].into_iter().filter_map(LineBuffer::flush).for_each(|l| d.log(l));
+                    continue;
+                }
+            }
+        } else {
+            events.recv().await
+        };
+        let (Some(event), Some(d)) = (event, debugger.upgrade()) else { break };
         match event {
             Event::Exec { class, results } => match class.as_str() {
                 "running" => d.set_state(DebugState::Running),
@@ -1601,6 +1894,16 @@ async fn event_loop(debugger: Weak<Debugger>, mut events: mpsc::UnboundedReceive
             }
         }
     }
+}
+
+/// Address of a symbol or user label by the name it is displayed with.
+pub fn resolve_name(symbols: &SymbolTable, database: &Database, name: &str) -> Option<u64> {
+    symbols.find(name).or_else(|| database.find_label(name)?.resolve(symbols))
+}
+
+/// Number of the breakpoint in a `-break-insert` result.
+fn reported_number(results: &Tuple) -> Option<u32> {
+    results.get("bkpt")?.get_str("number")?.parse().ok()
 }
 
 fn changed_registers(before: &[Register], after: &[Register]) -> Vec<(String, u64)> {
@@ -1639,12 +1942,17 @@ fn decode_memory_blocks(base: u64, results: &Tuple) -> Vec<Option<u8>> {
     page
 }
 
-/// Extracts a number from a gdb value such as `0x1139 <main>`, `{int (void)} 0x1139 <main>` or `65 'A'`.
+/// Extracts a number from a gdb value such as `0x1139 <main>`, `{int (void)} 0x1139 <main>`, `65 'A'`
+/// or `true`.
 fn parse_number(value: &str) -> Option<u64> {
     value
         .split_whitespace()
         .find_map(|t| parse_hex(t.trim_end_matches(|c: char| !c.is_ascii_hexdigit())))
-        .or_else(|| value.split_whitespace().next()?.parse::<i64>().ok().map(|v| v as u64))
+        .or_else(|| match value.split_whitespace().next()? {
+            "true" => Some(1),
+            "false" => Some(0),
+            number => number.parse::<u64>().ok().or_else(|| number.parse::<i64>().ok().map(|v| v as u64)),
+        })
 }
 
 /// Joins arguments for `-exec-arguments`, which gdb passes through a shell.
@@ -1672,6 +1980,8 @@ mod tests {
         assert_eq!(parse_number("(void *) 0x7fffffffe000"), Some(0x7fffffffe000));
         assert_eq!(parse_number("65 'A'"), Some(65));
         assert_eq!(parse_number("-1"), Some(u64::MAX));
+        assert_eq!(parse_number("18446744073709551600"), Some(0xffff_ffff_ffff_fff0));
+        assert_eq!((parse_number("true"), parse_number("false")), (Some(1), Some(0)));
         assert_eq!(parse_number("{a = 1}"), None);
     }
 

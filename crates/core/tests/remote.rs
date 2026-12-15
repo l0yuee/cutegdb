@@ -112,6 +112,14 @@ async fn x86_64_under_gdbserver() {
     assert_eq!(s.next_pause().await.pc, main);
     s.dbg.stop().await.unwrap();
     assert_eq!(s.dbg.state(), DebugState::Terminated);
+
+    // A program started here afterwards is an ordinary local one again.
+    s.dbg.load(&exe, &[]).await.unwrap();
+    s.dbg.start().await.unwrap();
+    assert_eq!(s.next_pause().await.reason, StopReason::SystemBreakpoint);
+    s.dbg.restart().await.unwrap();
+    assert_eq!(s.next_pause().await.reason, StopReason::SystemBreakpoint);
+    s.dbg.stop().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

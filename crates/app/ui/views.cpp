@@ -20,6 +20,7 @@
 #include <QTextBlock>
 #include <QVBoxLayout>
 #include <QWheelEvent>
+#include <cmath>
 #include <cstdio>
 
 namespace {
@@ -556,7 +557,7 @@ void GraphView::mouseDoubleClickEvent(QMouseEvent* event)
 void GraphView::wheelEvent(QWheelEvent* event)
 {
     if (event->modifiers() & Qt::ControlModifier) {
-        const double factor = event->angleDelta().y() > 0 ? 1.15 : 1 / 1.15;
+        const double factor = std::pow(1.15, event->angleDelta().y() / 120.0);
         scale(factor, factor);
         event->accept();
         return;

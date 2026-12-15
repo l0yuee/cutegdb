@@ -521,6 +521,9 @@ void MainWindow::closeEvent(QCloseEvent* event)
     settings.setValue(QStringLiteral("window/geometry"), saveGeometry());
     settings.setValue(QStringLiteral("window/state"), saveState());
     settings.setValue(QStringLiteral("cpu/layout"), m_cpu->saveLayout());
+    // gdb's breakpoints are still written into the code of a running debuggee. If gdb just died, a
+    // process we attached to would run into one and be killed by the SIGTRAP.
+    m_session->shutdown();
     QMainWindow::closeEvent(event);
 }
 

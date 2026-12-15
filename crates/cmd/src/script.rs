@@ -19,8 +19,16 @@ pub enum ScriptStep {
     /// Evaluate both expressions and report them with `set_comparison`.
     Compare { line: usize, left: String, right: String },
     Paused { line: usize },
+    /// The script keeps jumping without giving the host anything to do (`wait: jmp wait`). Call
+    /// `step` again to go on; this is the host's chance to abort.
+    Busy,
     Finished,
 }
+
+/// Jumps, calls and returns executed in one `step` before it reports `Busy`.
+const MAX_LINES_PER_STEP: usize = 1000;
+/// Nested script calls; more is a script calling itself without end.
+const MAX_CALL_DEPTH: usize = 10_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Condition {
@@ -62,7 +70,7 @@ impl Script {
         let mut lines = Vec::new();
         let mut labels = HashMap::new();
         for (index, raw) in text.lines().enumerate() {
-            let code = raw.split_once("//").map_or(raw, |(code, _)| code).trim();
+            let code = strip_comment(raw).trim();
             let error = |message: String| ScriptError { line: index, message };
             if code.is_empty() {
                 lines.push(Line::Nothing);
@@ -135,7 +143,7 @@ impl Script {
 
     /// Runs control flow until the host has something to do.
     pub fn step(&mut self) -> Result<ScriptStep, ScriptError> {
-        loop {
+        for _ in 0..MAX_LINES_PER_STEP {
             let index = self.next;
             let Some(line) = self.lines.get(index).cloned() else { return Ok(ScriptStep::Finished) };
             self.next += 1;
@@ -149,6 +157,9 @@ impl Script {
                     }
                 }
                 Line::Call(label) => {
+                    if self.calls.len() >= MAX_CALL_DEPTH {
+                        return Err(ScriptError { line: index, message: "too many nested calls".into() });
+                    }
                     self.calls.push(self.next);
                     self.next = self.labels[&label];
                 }
@@ -162,6 +173,7 @@ impl Script {
                 Line::Pause => return Ok(ScriptStep::Paused { line: index }),
             }
         }
+        Ok(ScriptStep::Busy)
     }
 
     fn taken(&self, condition: Condition, line: usize) -> Result<bool, ScriptError> {
@@ -186,6 +198,19 @@ impl Script {
             Condition::LessOrEqual => sa <= sb,
         })
     }
+}
+
+/// `line` without its `//` comment; inside double quotes `//` is text (`"http://..."`).
+fn strip_comment(line: &str) -> &str {
+    let mut quoted = false;
+    for (i, c) in line.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '/' if !quoted && line[i..].starts_with("//") => return &line[..i],
+            _ => {}
+        }
+    }
+    line
 }
 
 /// x64dbg's jump spellings (`je`, `jz`, `ifeq`, `ife`, ...).
@@ -261,6 +286,24 @@ mod tests {
         assert_eq!(script.step().unwrap(), ScriptStep::Finished);
         script.reset();
         assert_eq!(script.next_line(), 0);
+    }
+
+    #[test]
+    fn endless_loops_return_to_the_host() {
+        let mut script = Script::parse("wait:\njmp wait").unwrap();
+        assert_eq!(script.step().unwrap(), ScriptStep::Busy);
+        assert_eq!(script.step().unwrap(), ScriptStep::Busy);
+
+        let mut script = Script::parse("f:\ncall f").unwrap();
+        let error = (0..1000).find_map(|_| script.step().err()).expect("endless recursion is an error");
+        assert_eq!((error.line, error.message.as_str()), (1, "too many nested calls"));
+    }
+
+    #[test]
+    fn comments_end_lines_but_not_strings() {
+        let mut script = Script::parse("cmt rip, \"see http://example.com\" // note\nlog a//b").unwrap();
+        assert_eq!(script.step().unwrap(), ScriptStep::Command { line: 0, text: "cmt rip, \"see http://example.com\"".into() });
+        assert_eq!(script.step().unwrap(), ScriptStep::Command { line: 1, text: "log a".into() });
     }
 
     #[test]

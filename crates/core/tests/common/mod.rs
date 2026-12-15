@@ -24,15 +24,24 @@ pub fn example(name: &str, relpath: &str, compiler: &str, flags: &[&str]) -> Opt
     build(name, &workspace_path("examples").join(relpath), compiler, flags)
 }
 
+/// Like `fixture`, for compilers that do not take gcc's options.
+pub fn fixture_without_flags(name: &str, source: &str, compiler: &str, flags: &[&str]) -> Option<PathBuf> {
+    compile(name, &workspace_path("tests/fixtures").join(source), compiler, flags)
+}
+
 fn workspace_path(sub: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join(sub)
 }
 
 fn build(name: &str, src: &Path, compiler: &str, flags: &[&str]) -> Option<PathBuf> {
+    compile(name, src, compiler, &[&["-g", "-O0"], flags].concat())
+}
+
+fn compile(name: &str, src: &Path, compiler: &str, flags: &[&str]) -> Option<PathBuf> {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("fixtures-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let out = dir.join(name);
-    let status = Command::new(compiler).args(["-g", "-O0"]).args(flags).arg("-o").arg(&out).arg(src).status().ok()?;
+    let status = Command::new(compiler).args(flags).arg("-o").arg(&out).arg(src).status().ok()?;
     assert!(status.success(), "{compiler} failed to build {name}");
     Some(out)
 }

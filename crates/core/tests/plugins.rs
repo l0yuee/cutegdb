@@ -39,3 +39,44 @@ async fn framework_installs_and_reports_activity() {
     session.dbg.set_active_plugins(&[]).await.unwrap();
     assert!(session.dbg.plugin_stats().await.unwrap().is_empty());
 }
+
+/// Runs `exe` to its end with `plugins` active and returns its output.
+async fn output_with(exe: &std::path::Path, plugins: &[&str]) -> Vec<String> {
+    let mut session = Session::open(exe, &[]).await;
+    session.next_pause().await;
+    session.dbg.run().await.unwrap();
+    session.next_pause().await; // entry breakpoint
+    let ids: Vec<String> = plugins.iter().map(|id| id.to_string()).collect();
+    session.dbg.set_active_plugins(&ids).await.unwrap();
+    assert_eq!(session.dbg.has_active_plugins(), !plugins.is_empty());
+    session.dbg.run().await.unwrap();
+    session.wait_state(DebugState::Terminated).await;
+    // The last output can arrive after the exit is reported.
+    while session.output.len() < 2 {
+        session.next_event().await;
+    }
+    session.output
+}
+
+#[tokio::test]
+async fn instruction_operands_are_not_mistaken_for_instructions() {
+    // The directory also covers module paths with spaces, which the instruction scan has to read.
+    let Some(built) = fixture("opcodes", "opcodes.c", "gcc", &[]) else { return };
+    let dir = built.with_file_name("with a space");
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("opcodes");
+    std::fs::copy(&built, &exe).unwrap();
+    assert_eq!(output_with(&exe, &["cpuid_spoof", "timing_normalizer"]).await, ["a20f 310f", "hypervisor leaf: 0"]);
+
+    // The same without symbols, where instruction boundaries have to be found by decoding.
+    assert!(std::process::Command::new("strip").arg(&exe).status().unwrap().success());
+    assert_eq!(output_with(&exe, &["cpuid_spoof", "timing_normalizer"]).await, ["a20f 310f", "hypervisor leaf: 0"]);
+}
+
+#[tokio::test]
+async fn reused_descriptors_are_read_unmodified() {
+    let Some(exe) = fixture("fdreuse", "fdreuse.c", "gcc", &[]) else { return };
+    for plugins in [&[][..], &["swbp_cloak"]] {
+        assert_eq!(output_with(&exe, plugins).await, ["same descriptor: 1", "ELF magic: 1"], "{plugins:?}");
+    }
+}

@@ -75,8 +75,20 @@ fn tokenize(text: &str) -> Result<Vec<Token>, ExprError> {
     Ok(tokens)
 }
 
-/// Translates an x64dbg expression into an equivalent gdb expression.
+/// Translates an x64dbg expression into an equivalent gdb expression, for use where gdb parses it
+/// in the debuggee's own language (breakpoint conditions, log breakpoints).
 pub fn translate_expression(text: &str, resolver: &impl Resolver) -> Result<String, ExprError> {
+    translate(text, resolver, false)
+}
+
+/// Translates an x64dbg expression into a C expression that computes like x64dbg: every operand is
+/// unsigned and as wide as a pointer. Plain C would truncate `ffffffff+1` to 32 bits and
+/// sign-extend `eax`.
+pub fn translate_value(text: &str, resolver: &impl Resolver) -> Result<String, ExprError> {
+    translate(text, resolver, true)
+}
+
+fn translate(text: &str, resolver: &impl Resolver, typed: bool) -> Result<String, ExprError> {
     let tokens = tokenize(text)?;
     if tokens.is_empty() {
         return Err(ExprError::Empty);
@@ -96,12 +108,12 @@ pub fn translate_expression(text: &str, resolver: &impl Resolver) -> Result<Stri
                     if tokens.get(i + 2) != Some(&Token::BracketOpen) {
                         return Err(ExprError::Malformed);
                     }
-                    out.push_str(&format!("*({}*)(", size_type(word, arch)?));
+                    out.push_str(&dereference(size_type(word, arch)?, typed));
                     open.push(Token::BracketOpen);
                     i += 3;
                     continue;
                 }
-                out.push_str(&translate_word(word, resolver)?);
+                out.push_str(&translate_word(word, resolver, typed)?);
                 expect_operand = false;
             }
             Token::Op(op) => {
@@ -126,7 +138,7 @@ pub fn translate_expression(text: &str, resolver: &impl Resolver) -> Result<Stri
                 if !expect_operand {
                     return Err(ExprError::Malformed);
                 }
-                out.push_str(&format!("*({}*)(", pointer_type(arch)));
+                out.push_str(&dereference(pointer_type(arch), typed));
                 open.push(Token::BracketOpen);
             }
             closing @ (Token::Close | Token::BracketClose) => {
@@ -155,10 +167,43 @@ pub fn translate_expression(text: &str, resolver: &impl Resolver) -> Result<Stri
 /// Translates `target = value`; `target` must be a register or a memory dereference.
 pub fn translate_assignment(target: &str, value: &str, resolver: &impl Resolver) -> Result<String, ExprError> {
     let target = target.trim();
-    if register(resolver.arch(), target).is_none() && !target.ends_with(']') {
+    let target_register = register(resolver.arch(), target);
+    if target_register.is_none() && !target.ends_with(']') {
         return Err(ExprError::Malformed);
     }
-    Ok(format!("{} = {}", translate_expression(target, resolver)?, translate_expression(value, resolver)?))
+    let value = translate_value(value, resolver)?;
+    // gdb only converts values of the same size to a flags register.
+    let value = if target_register.as_deref().is_some_and(is_flags) { format!("(unsigned int)({value})") } else { value };
+    Ok(format!("{} = {value}", translate_expression(target, resolver)?))
+}
+
+fn dereference(data_type: &str, typed: bool) -> String {
+    let widen = if typed && data_type != "unsigned long long" { "(unsigned long)" } else { "" };
+    format!("{widen}*({data_type}*)(")
+}
+
+fn is_flags(register: &str) -> bool {
+    matches!(register, "eflags" | "cpsr")
+}
+
+/// A gdb register as an unsigned pointer-sized value; gdb's own types are mostly signed.
+fn register_value(name: &str) -> String {
+    if is_flags(name) {
+        // A flags type cannot be cast, but arithmetic turns it into a number.
+        return format!("(unsigned long)(${name} + 0)");
+    }
+    let extended = name.strip_prefix('r').and_then(|rest| rest.strip_prefix(|c: char| c.is_ascii_digit()));
+    let narrow = match name {
+        "al" | "bl" | "cl" | "dl" | "ah" | "bh" | "ch" | "dh" | "sil" | "dil" | "bpl" | "spl" => "(unsigned char)",
+        "ax" | "bx" | "cx" | "dx" | "si" | "di" | "bp" => "(unsigned short)",
+        _ if extended.is_some_and(|rest| rest.ends_with('l')) => "(unsigned char)",
+        _ if extended.is_some_and(|rest| rest.ends_with('w')) => "(unsigned short)",
+        _ if extended.is_some_and(|rest| rest.ends_with('d')) => "(unsigned int)",
+        _ if name.len() == 3 && name.starts_with('e') => "(unsigned int)",
+        _ if name.strip_prefix('w').is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit())) => "(unsigned int)",
+        _ => "",
+    };
+    format!("(unsigned long){narrow}${name}")
 }
 
 /// Whether command-bar input should be evaluated as an expression rather than sent to gdb.
@@ -180,19 +225,20 @@ pub fn looks_like_expression(text: &str, resolver: &impl Resolver) -> bool {
     }
 }
 
-fn translate_word(word: &str, resolver: &impl Resolver) -> Result<String, ExprError> {
+fn translate_word(word: &str, resolver: &impl Resolver, typed: bool) -> Result<String, ExprError> {
+    let suffix = if typed { "ul" } else { "" };
     if let Some(reg) = register(resolver.arch(), word) {
-        return Ok(format!("${reg}"));
+        return Ok(if typed { register_value(&reg) } else { format!("${reg}") });
     }
     if let Some(decimal) = word.strip_prefix('.') {
         return match decimal.parse::<u64>() {
-            Ok(v) => Ok(v.to_string()),
+            Ok(v) => Ok(format!("{v}{suffix}")),
             Err(_) => Err(ExprError::BadNumber(word.to_owned())),
         };
     }
     if let Some(hex) = word.strip_prefix("0x").or_else(|| word.strip_prefix("0X")) {
         return match u64::from_str_radix(hex, 16) {
-            Ok(_) => Ok(format!("0x{}", hex.to_ascii_lowercase())),
+            Ok(_) => Ok(format!("0x{}{suffix}", hex.to_ascii_lowercase())),
             Err(_) => Err(ExprError::BadNumber(word.to_owned())),
         };
     }
@@ -200,11 +246,11 @@ fn translate_word(word: &str, resolver: &impl Resolver) -> Result<String, ExprEr
         return Ok(word.to_owned());
     }
     if let Some(address) = resolver.symbol(word) {
-        return Ok(format!("0x{address:x}"));
+        return Ok(format!("0x{address:x}{suffix}"));
     }
     if word.chars().all(|c| c.is_ascii_hexdigit()) {
         return match u64::from_str_radix(word, 16) {
-            Ok(_) => Ok(format!("0x{}", word.to_ascii_lowercase())),
+            Ok(_) => Ok(format!("0x{}{suffix}", word.to_ascii_lowercase())),
             Err(_) => Err(ExprError::BadNumber(word.to_owned())),
         };
     }
@@ -352,6 +398,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn values_are_unsigned_and_pointer_sized() {
+        let value = |arch, text| translate_value(text, &Fake(arch)).unwrap();
+        assert_eq!(value(Arch::X86_64, "ffffffff+1"), "0xfffffffful + 0x1ul");
+        assert_eq!(value(Arch::X86_64, ".16 << 20"), "16ul << 0x20ul");
+        assert_eq!(value(Arch::X86_64, "main"), "0x401000ul");
+        assert_eq!(value(Arch::X86_64, "rax > rbx"), "(unsigned long)$rax > (unsigned long)$rbx");
+        assert_eq!(value(Arch::X86_64, "eax"), "(unsigned long)(unsigned int)$eax");
+        assert_eq!(value(Arch::X86_64, "ax + al"), "(unsigned long)(unsigned short)$ax + (unsigned long)(unsigned char)$al");
+        assert_eq!(value(Arch::X86_64, "r9"), "(unsigned long)$r9");
+        assert_eq!(value(Arch::X86_64, "r10d"), "(unsigned long)(unsigned int)$r10d");
+        assert_eq!(value(Arch::X86_64, "r10w"), "(unsigned long)(unsigned short)$r10w");
+        assert_eq!(value(Arch::X86_64, "r10b"), "(unsigned long)(unsigned char)$r10l");
+        assert_eq!(value(Arch::X86_64, "eflags & 40"), "(unsigned long)($eflags + 0) & 0x40ul");
+        assert_eq!(value(Arch::X86_64, "[rsp]"), "*(unsigned long long*)((unsigned long)$rsp)");
+        assert_eq!(value(Arch::X86_64, "byte:[cip]"), "(unsigned long)*(unsigned char*)((unsigned long)$pc)");
+        assert_eq!(value(Arch::AArch64, "w1 + x1"), "(unsigned long)(unsigned int)$w1 + (unsigned long)$x1");
+    }
+
+    #[test]
     fn architecture_specific_registers() {
         assert_eq!(tr(Arch::X86, "cax").unwrap(), "$eax");
         assert_eq!(tr(Arch::X86, "r8"), Err(ExprError::Unknown("r8".into())));
@@ -382,8 +447,9 @@ pub(crate) mod tests {
     #[test]
     fn assignments() {
         let f = Fake(Arch::X86_64);
-        assert_eq!(translate_assignment("rax", "5", &f).unwrap(), "$rax = 0x5");
-        assert_eq!(translate_assignment("[rsp+8]", "main", &f).unwrap(), "*(unsigned long long*)($rsp + 0x8) = 0x401000");
+        assert_eq!(translate_assignment("rax", "5", &f).unwrap(), "$rax = 0x5ul");
+        assert_eq!(translate_assignment("[rsp+8]", "main", &f).unwrap(), "*(unsigned long long*)($rsp + 0x8) = 0x401000ul");
+        assert_eq!(translate_assignment("eflags", "246", &f).unwrap(), "$eflags = (unsigned int)(0x246ul)");
         assert_eq!(translate_assignment("main", "1", &f), Err(ExprError::Malformed));
     }
 
