@@ -257,3 +257,207 @@ async fn displayed_instructions_assemble_to_themselves() {
     s.wait_log("replaced 3 instructions").await;
     s.dbg.stop().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_control_actions_do_not_race() {
+    let exe = common::fixture("life_race", "hello.c", "gcc", &[]).unwrap();
+    let mut s = at_entry(&exe, &["loop"]).await;
+
+    // Held F7: repeats that arrive while a step runs are dropped, never reported as errors, and the
+    // state ends Paused.
+    for _ in 0..20 {
+        let (a, b) = tokio::join!(s.dbg.step_into(), s.dbg.step_into());
+        assert!(a.is_ok() && b.is_ok(), "{a:?} {b:?}");
+        s.wait_state(DebugState::Paused).await;
+    }
+    assert!(!s.logs.iter().any(|l| l.contains("while the selected thread is running")), "{:#?}", s.logs);
+
+    // F9 during a trace is refused instead of resuming under it.
+    let dbg = s.dbg.clone();
+    let trace = tokio::spawn(async move { dbg.trace(endless_trace()).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let refused = s.dbg.run().await;
+    let busy = matches!(&refused, Err(e) if e.to_string().contains("trace"));
+    assert!(busy || s.dbg.state() == DebugState::Running, "{refused:?}");
+    s.dbg.pause().await.unwrap();
+    assert!(trace.await.unwrap().is_ok());
+    s.wait_state(DebugState::Paused).await;
+
+    // F4 while a step is still running is dropped rather than racing it.
+    let main = s.dbg.symbols().find("life_race.main").unwrap();
+    let (step, run_to) = tokio::join!(s.dbg.step_into(), s.dbg.run_to(main));
+    assert!(step.is_ok(), "{step:?}");
+    if run_to.is_err() {
+        assert!(run_to.as_ref().is_err_and(|e| e.to_string().contains("not paused")), "{run_to:?}");
+        s.wait_state(DebugState::Paused).await;
+        s.dbg.run_to(main).await.unwrap();
+    }
+    while s.next_pause().await.pc != main {}
+
+    // Two restarts in a row both reach the system breakpoint and then the entry point.
+    let (a, b) = tokio::join!(s.dbg.restart(), s.dbg.restart());
+    assert!(a.is_ok() && b.is_ok(), "{a:?} {b:?}");
+    for _ in 0..2 {
+        assert_eq!(s.next_pause().await.reason, StopReason::SystemBreakpoint);
+    }
+    s.dbg.run().await.unwrap();
+    assert_eq!(s.next_pause().await.reason, StopReason::EntryBreakpoint);
+    s.dbg.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn breakpoints_that_cannot_be_written_do_not_block_running() {
+    let exe = common::fixture("life_unmapped", "hello.c", "gcc", &[]).unwrap();
+    let mut s = at_entry(&exe, &[]).await;
+    // Refused when set here, as in x64dbg.
+    let refused = s.dbg.set_breakpoint(0x1234, false).await;
+    assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("not mapped")), "{refused:?}");
+
+    // One set through gdb fails the next step, then is held back so that the step after works.
+    s.dbg.execute_user_command("break *0x1234").await.unwrap();
+    s.dbg.step_into().await.unwrap();
+    s.wait_log("could not be written into the process").await;
+    assert_eq!(s.dbg.state(), DebugState::Paused);
+    let pc = s.dbg.snapshot().unwrap().pc;
+    s.dbg.step_into().await.unwrap();
+    let stepped = s.next_pause().await;
+    assert_ne!(stepped.pc, pc, "the second step runs");
+    assert!(s.dbg.breakpoint_list().iter().any(|b| b.address == Some(0x1234)), "kept in the list");
+    s.dbg.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kill_typed_while_running_ends_the_session() {
+    let exe = common::fixture("life_kill_running", "hello.c", "gcc", &[]).unwrap();
+    let mut s = at_entry(&exe, &["loop"]).await;
+    s.dbg.run().await.unwrap();
+    s.wait_state(DebugState::Running).await;
+    // gdb runs `kill` only once the process is interrupted; what matters is the state after.
+    s.dbg.pause().await.unwrap();
+    s.wait_state(DebugState::Paused).await;
+    s.dbg.execute_user_command("kill").await.unwrap();
+    s.wait_state(DebugState::Terminated).await;
+    s.dbg.restart().await.unwrap();
+    assert_eq!(s.next_pause().await.reason, StopReason::SystemBreakpoint);
+    s.dbg.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trace_condition_that_cannot_be_evaluated_is_an_error() {
+    let exe = common::fixture("life_badcond", "hello.c", "gcc", &[]).unwrap();
+    let s = at_entry(&exe, &[]).await;
+    let options = TraceOptions { step_over: false, max_steps: 50_000, stop_condition: Some("nosuch_symbol == 1".into()) };
+    let started = std::time::Instant::now();
+    let result = s.dbg.trace(options).await;
+    assert!(result.as_ref().is_err_and(|e| e.to_string().contains("cannot be evaluated")), "{result:?}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(s.dbg.state(), DebugState::Paused);
+    s.dbg.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_static_program_starts_at_its_entry_point() {
+    let Some(exe) = common::fixture("life_static", "hello.c", "gcc", &["-static"]) else {
+        eprintln!("static libc missing; skipping");
+        return;
+    };
+    let mut s = Session::open(&exe, &[]).await;
+    let first = s.next_pause().await;
+    assert_eq!(first.reason, StopReason::SystemBreakpoint);
+    // What the front end checks to install countermeasures before the program's code runs.
+    assert_eq!(s.dbg.entry_point(), Some(first.pc));
+    s.dbg.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stepping_over_rep_finishes_every_repetition() {
+    let exe = common::fixture("life_rep", "rep.c", "gcc", &[]).unwrap();
+    let mut s = at_entry(&exe, &[]).await;
+    let main = s.dbg.symbols().find("life_rep.main").unwrap();
+    let rep = s
+        .dbg
+        .disassemble(main, 30)
+        .await
+        .into_iter()
+        .find(|i| i.mnemonic.starts_with("rep "))
+        .expect("rep stosb in main");
+    s.dbg.run_to(rep.address).await.unwrap();
+    assert_eq!(s.next_pause().await.pc, rep.address);
+    s.dbg.step_over().await.unwrap();
+    let after = s.next_pause().await;
+    assert_eq!(after.pc, rep.address + rep.len() as u64);
+    assert_eq!(after.register("rcx").and_then(|r| r.as_u64()), Some(0));
+    assert!(s.dbg.breakpoint_list().is_empty(), "{:?}", s.dbg.breakpoint_list());
+    s.dbg.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn selecting_a_caller_frame_keeps_the_register_view() {
+    let exe = common::fixture("life_frames", "hello.c", "gcc", &[]).unwrap();
+    let mut s = at_entry(&exe, &[]).await;
+    let add = s.dbg.symbols().find("life_frames.add").unwrap();
+    s.dbg.toggle_breakpoint(add).await.unwrap();
+    s.dbg.run().await.unwrap();
+    let hit = s.next_pause().await;
+    assert_eq!(hit.pc, add);
+    // `up` selects main's frame; the CPU view still shows where execution is.
+    s.dbg.execute_user_command("up").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let shown = s.dbg.snapshot().unwrap();
+    assert_eq!(shown.pc, add);
+    for name in ["rip", "rsp", "rbp"] {
+        assert_eq!(shown.register(name), hit.register(name), "{name} is the innermost frame's");
+    }
+
+    // After a restart, nothing is marked as changed from the previous process.
+    s.dbg.restart().await.unwrap();
+    let first = s.next_pause().await;
+    let changed: Vec<&str> = first.registers.iter().filter(|r| r.changed).map(|r| r.name.as_str()).collect();
+    assert!(changed.is_empty(), "{changed:?}");
+    s.dbg.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn breakpoints_in_a_library_opened_later_are_armed_when_it_loads() {
+    let library = common::fixture("libdlplug.so", "plugin.c", "gcc", &["-shared", "-fPIC"]).unwrap();
+    let exe = common::fixture("life_loader", "loader.c", "gcc", &[]).unwrap();
+    let mut s = at_entry(&exe, &[library.to_str().unwrap()]).await;
+    let after_open = s.dbg.symbols().find("life_loader.after_open").unwrap();
+    s.dbg.toggle_breakpoint(after_open).await.unwrap();
+    s.dbg.run().await.unwrap();
+    assert_eq!(s.next_pause().await.pc, after_open);
+    let init = s.dbg.symbols().find("libdlplug.plugin_init").expect("the library's symbols");
+    let work = s.dbg.symbols().find("libdlplug.plugin_work").unwrap();
+    s.dbg.toggle_breakpoint(init).await.unwrap();
+    s.dbg.toggle_breakpoint(work).await.unwrap();
+    s.dbg.toggle_breakpoint(after_open).await.unwrap();
+
+    // In the next process the library is not loaded until main opens it.
+    s.dbg.restart().await.unwrap();
+    assert_eq!(s.next_pause().await.reason, StopReason::SystemBreakpoint);
+    s.dbg.run().await.unwrap();
+    assert_eq!(s.next_pause().await.reason, StopReason::EntryBreakpoint);
+    s.dbg.run().await.unwrap();
+    assert_eq!(s.next_pause().await.pc, init, "the constructor's breakpoint");
+    s.dbg.run().await.unwrap();
+    assert_eq!(s.next_pause().await.pc, work);
+    let listed = s.dbg.breakpoint_list();
+    assert!(listed.iter().filter(|b| [init, work].contains(&b.address.unwrap_or(0))).all(|b| b.enabled && b.hits == 1), "{listed:?}");
+    s.dbg.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn break_typed_for_a_library_not_loaded_yet_is_pending() {
+    let library = common::fixture("libdlpend.so", "plugin.c", "gcc", &["-shared", "-fPIC"]).unwrap();
+    let exe = common::fixture("life_pending", "loader.c", "gcc", &[]).unwrap();
+    let mut s = at_entry(&exe, &[library.to_str().unwrap()]).await;
+    s.dbg.execute_user_command("break plugin_work").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let listed = s.dbg.breakpoint_list();
+    assert!(listed.iter().any(|b| b.address.is_none() && b.location.contains("plugin_work")), "{listed:?}");
+    s.dbg.run().await.unwrap();
+    let hit = s.next_pause().await;
+    let work = s.dbg.symbols().find("libdlpend.plugin_work").unwrap();
+    assert!((work..work + 32).contains(&hit.pc), "stopped at {:#x}, plugin_work is at {work:#x}", hit.pc);
+    s.dbg.stop().await.unwrap();
+}

@@ -1,14 +1,19 @@
 //! Page-granular cache of target memory, invalidated whenever the target runs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 pub const PAGE_SIZE: usize = 0x1000;
 const OFFSET_MASK: u64 = PAGE_SIZE as u64 - 1;
+/// Pages kept at most (32 MB): scrolling through a large dump while paused would otherwise keep
+/// every page it showed.
+const MAX_PAGES: usize = 4096;
 
 #[derive(Debug, Default)]
 pub struct MemoryCache {
     /// Page base → one entry per byte; `None` marks unreadable bytes.
     pages: HashMap<u64, Vec<Option<u8>>>,
+    /// Page bases in the order they were cached; the oldest go first when the cache is full.
+    order: VecDeque<u64>,
     /// Incremented by `clear`, so reads started before a clear cannot repopulate stale pages.
     generation: u64,
 }
@@ -16,6 +21,7 @@ pub struct MemoryCache {
 impl MemoryCache {
     pub fn clear(&mut self) {
         self.pages.clear();
+        self.order.clear();
         self.generation += 1;
     }
 
@@ -30,7 +36,14 @@ impl MemoryCache {
 
     pub fn insert_page(&mut self, base: u64, mut bytes: Vec<Option<u8>>) {
         bytes.resize(PAGE_SIZE, None);
-        self.pages.insert(base & !OFFSET_MASK, bytes);
+        let base = base & !OFFSET_MASK;
+        if self.pages.insert(base, bytes).is_none() {
+            self.order.push_back(base);
+        }
+        while self.pages.len() > MAX_PAGES {
+            let Some(oldest) = self.order.pop_front() else { break };
+            self.pages.remove(&oldest);
+        }
     }
 
     /// Inserts a page read while the cache was at `generation`. Returns false, dropping the page,
@@ -74,6 +87,20 @@ fn page_bases(address: u64, len: usize) -> impl Iterator<Item = u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_oldest_pages_go_when_the_cache_is_full() {
+        let mut cache = MemoryCache::default();
+        for page in 0..MAX_PAGES as u64 + 10 {
+            cache.insert_page(page * PAGE_SIZE as u64, vec![Some(page as u8); PAGE_SIZE]);
+        }
+        assert_eq!(cache.pages.len(), MAX_PAGES);
+        assert_eq!(cache.missing_pages(0, 10 * PAGE_SIZE).len(), 10);
+        assert_eq!(cache.read(10 * PAGE_SIZE as u64, 1), vec![Some(10)]);
+        // Caching a page again does not count it twice.
+        cache.insert_page(10 * PAGE_SIZE as u64, vec![Some(1); PAGE_SIZE]);
+        assert_eq!(cache.order.len(), MAX_PAGES);
+    }
 
     #[test]
     fn reads_across_pages_and_reports_gaps() {

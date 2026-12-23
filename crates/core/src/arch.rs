@@ -111,6 +111,28 @@ impl Arch {
         }
     }
 
+    /// Registers read at every stop: those the register view shows. Wider vector registers (AVX,
+    /// AVX-512) and SVE/SME state are left out; under QEMU AArch64 they are thousands of
+    /// registers, and reading them took longer than the step itself.
+    pub fn is_shown_register(self, name: &str) -> bool {
+        let numbered = |prefix: &str| name.strip_prefix(prefix).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if self.general_registers().contains(&name)
+            || self.segment_registers().contains(&name)
+            || [self.flags_register(), self.pc_register(), self.sp_register()].contains(&name)
+        {
+            return true;
+        }
+        match self {
+            Arch::X86_64 | Arch::X86 => {
+                numbered("st")
+                    || numbered("xmm")
+                    || ["fctrl", "fstat", "ftag", "fiseg", "fioff", "foseg", "fooff", "fop", "mxcsr", "fs_base", "gs_base"]
+                        .contains(&name)
+            }
+            Arch::AArch64 => ["fpsr", "fpcr"].contains(&name),
+        }
+    }
+
     /// Formats an address the way x64dbg does: fixed width, upper-case hex, no prefix.
     pub fn format_address(self, address: u64) -> String {
         match self.pointer_size() {
@@ -130,6 +152,22 @@ mod tests {
         assert_eq!(Arch::from_gdb("i386"), Some(Arch::X86));
         assert_eq!(Arch::from_gdb("aarch64"), Some(Arch::AArch64));
         assert_eq!(Arch::from_gdb("riscv:rv64"), None);
+    }
+
+    #[test]
+    fn only_shown_registers_are_read() {
+        for name in ["rax", "rip", "eflags", "cs", "st0", "xmm15", "mxcsr", "fs_base"] {
+            assert!(Arch::X86_64.is_shown_register(name), "{name}");
+        }
+        for name in ["ymm0", "ymm0h", "zmm31", "k1", "eax", "al", "orig_rax", "pkru", "xmm"] {
+            assert!(!Arch::X86_64.is_shown_register(name), "{name}");
+        }
+        for name in ["x0", "x30", "sp", "pc", "cpsr", "fpsr"] {
+            assert!(Arch::AArch64.is_shown_register(name), "{name}");
+        }
+        for name in ["z0", "p15", "ffr", "vg", "za", "v0", "w0", "q0"] {
+            assert!(!Arch::AArch64.is_shown_register(name), "{name}");
+        }
     }
 
     #[test]

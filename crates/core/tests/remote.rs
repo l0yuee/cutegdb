@@ -76,6 +76,14 @@ async fn aarch64_under_qemu() {
     s.dbg.run().await.unwrap();
     s.wait_state(DebugState::Terminated).await;
     assert!(s.logs.iter().any(|l| l.contains("exit code 0x0")), "{:#?}", s.logs);
+
+    // A local x86-64 program afterwards loads and starts as usual.
+    let local = common::fixture("remote_after_arm64", "hello.c", "gcc", &[]).unwrap();
+    s.dbg.load(&local, &[]).await.unwrap();
+    s.dbg.start().await.unwrap();
+    let first = s.next_pause().await;
+    assert_eq!((first.reason.clone(), first.arch), (StopReason::SystemBreakpoint, Arch::X86_64));
+    s.dbg.stop().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -142,5 +150,43 @@ async fn attach_and_detach() {
     assert_eq!(s.dbg.state(), DebugState::Terminated);
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(child.0.try_wait().unwrap().is_none(), "the process keeps running after detaching");
+    assert!(s.dbg.detach().await.is_err(), "nothing to detach from");
+
+    // Detaching while it runs, as x64dbg allows.
+    s.dbg.attach(pid).await.unwrap();
+    assert_eq!(s.next_pause().await.reason, StopReason::Attach);
+    s.dbg.run().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(s.dbg.state(), DebugState::Running);
+    s.dbg.detach().await.unwrap();
+    assert_eq!(s.dbg.state(), DebugState::Terminated);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(child.0.try_wait().unwrap().is_none(), "the process keeps running after detaching");
     assert!(s.dbg.attach(u32::MAX).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_connection_fails_at_once() {
+    let exe = common::fixture("remote_refused", "hello.c", "gcc", &[]).unwrap();
+    let s = session().await;
+    let started = std::time::Instant::now();
+    let error = s.dbg.connect_remote(&format!("127.0.0.1:{}", free_port()), Some(&exe)).await.unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    assert!(error.to_string().contains("refused"), "{error}");
+    assert!(s.dbg.evaluate("1+1").await.is_ok(), "gdb answers again");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_fail_at_once_after_gdb_dies() {
+    let mut s = session().await;
+    // gdb's shell runs as its child, so $PPID is gdb.
+    let _ = s.dbg.gdb().console_quiet("shell kill -KILL $PPID").await;
+    while !matches!(s.next_event().await, cutegdb_core::DebugEvent::GdbExited) {}
+    assert_eq!(s.dbg.state(), DebugState::Terminated);
+    let started = std::time::Instant::now();
+    for _ in 0..3 {
+        let error = s.dbg.evaluate("1").await.unwrap_err();
+        assert_eq!(error.to_string(), "gdb is not running");
+    }
+    assert!(started.elapsed() < Duration::from_secs(1));
 }

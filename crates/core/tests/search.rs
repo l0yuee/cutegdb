@@ -42,6 +42,40 @@ async fn pattern_search_string_references_and_xrefs() {
     assert!(symbols.label(xrefs[0].from).unwrap().starts_with("search_hello64.main+"));
     assert!(s.dbg.references_to(0x10).await.is_err());
 
+    // Matches across the reads of a large mapping and across two adjacent mappings are found,
+    // and a range covering the whole address space only reads what is mapped.
+    let marker = [0xC3, 0x1A, 0x5E, 0x7D, 0x90, 0x0B, 0x6E, 0x42];
+    let pattern = Pattern::parse("C3 1A 5E 7D 90 0B 6E 42").unwrap();
+    let map = s.dbg.memory_map().await.unwrap();
+    // Reads go 1 MB at a time from the start of each run of adjacent readable mappings.
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for m in map.iter().filter(|m| m.perms.starts_with('r') && !m.path.starts_with("[vvar")) {
+        match runs.last_mut() {
+            Some((_, end)) if *end == m.start => *end = m.end,
+            _ => runs.push((m.start, m.end)),
+        }
+    }
+    let (run_start, _) = *runs.iter().find(|(start, end)| end - start > 0x10_0010).expect("1 MB of adjacent mappings");
+    let adjacent = map
+        .windows(2)
+        .find(|w| w[0].end == w[1].start && w[0].perms.starts_with('r') && w[1].perms.starts_with('r') && w[0].end != run_start + 0x10_0000)
+        .expect("two adjacent readable mappings");
+    let places = [run_start + 0x10_0000 - 4, adjacent[0].end - 4];
+    let mut saved = Vec::new();
+    for at in places {
+        saved.push(s.dbg.read_memory(at, marker.len()).await.into_iter().map(Option::unwrap).collect::<Vec<u8>>());
+        s.dbg.write_memory(at, &marker).await.unwrap();
+    }
+    let everywhere = s.dbg.search_memory(&pattern, None, 100).await.unwrap();
+    assert!(places.iter().all(|p| everywhere.contains(p)), "{everywhere:x?} {places:x?}");
+    let started = std::time::Instant::now();
+    let whole_space = s.dbg.search_memory(&pattern, Some(0..u64::MAX), 100).await.unwrap();
+    assert_eq!(whole_space, everywhere);
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+    for (at, bytes) in places.iter().zip(&saved) {
+        s.dbg.write_memory(*at, bytes).await.unwrap();
+    }
+
     // Patching code invalidates the cached references.
     let call = s.dbg.instruction_at(xrefs[0].from).await.unwrap();
     s.dbg.assemble_at(call.address, "nop", true).await.unwrap();

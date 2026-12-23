@@ -1,11 +1,12 @@
 //! Async GDB/MI session over a spawned gdb process.
 
 use crate::parser::{AsyncKind, Record, ResultClass, StreamKind, Tuple, parse_line, parse_result_prefix};
+use crate::sync::LockExt;
 use std::collections::VecDeque;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
@@ -44,7 +45,7 @@ pub enum Event {
 pub enum MiError {
     #[error("{0}")]
     Gdb(String),
-    #[error("gdb process terminated")]
+    #[error("gdb is not running")]
     Terminated,
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
@@ -104,7 +105,7 @@ impl Trace {
     fn line(&self, direction: &str, text: &str) {
         if let Some(file) = &self.file {
             let ms = self.start.elapsed().as_millis();
-            let _ = writeln!(file.lock().unwrap(), "{ms:>7} {direction} {}", text.trim_end());
+            let _ = writeln!(file.locked(), "{ms:>7} {direction} {}", text.trim_end());
         }
     }
 }
@@ -113,6 +114,8 @@ pub struct Gdb {
     stdin: tokio::sync::Mutex<ChildStdin>,
     token: AtomicU64,
     pending: PendingQueue,
+    /// Set, under the `pending` lock, once gdb's output has ended: no command can be answered.
+    exited: Arc<AtomicBool>,
     child: tokio::sync::Mutex<Child>,
     trace: Trace,
 }
@@ -134,13 +137,15 @@ impl Gdb {
         let trace = Trace::from_env();
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
         let pending: PendingQueue = Arc::default();
-        tokio::spawn(read_stdout(stdout, pending.clone(), ev_tx.clone(), trace.clone()));
+        let exited = Arc::new(AtomicBool::new(false));
+        tokio::spawn(read_stdout(stdout, pending.clone(), exited.clone(), ev_tx.clone(), trace.clone()));
         tokio::spawn(read_stderr(stderr, ev_tx, trace.clone()));
 
         let gdb = Gdb {
             stdin: tokio::sync::Mutex::new(stdin),
             token: AtomicU64::new(1),
             pending,
+            exited,
             child: tokio::sync::Mutex::new(child),
             trace,
         };
@@ -205,16 +210,56 @@ impl Gdb {
     }
 
     async fn submit_with(&self, cmd: &str, quiet: bool) -> Result<oneshot::Receiver<MiResult>, MiError> {
+        // A line break would make the rest a second command, whose result no one waits for.
+        if cmd.trim().contains(['\n', '\r']) {
+            return Err(MiError::Gdb("a command cannot contain a line break".into()));
+        }
         let token = self.token.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         // Holding the stdin lock keeps queue order identical to write order.
         let mut stdin = self.stdin.lock().await;
-        self.pending.lock().unwrap().push_back(Pending { token, console: Vec::new(), log: Vec::new(), quiet, tx });
+        // Queued before writing, so that the reply can't arrive first; taken out again if the
+        // write fails or the caller gives up during it, or it would claim later commands' output.
+        {
+            let mut queue = self.pending.locked();
+            // Queued after gdb's output ended, it would wait forever.
+            if self.exited.load(Ordering::SeqCst) {
+                return Err(MiError::Terminated);
+            }
+            queue.push_back(Pending { token, console: Vec::new(), log: Vec::new(), quiet, tx });
+        }
+        let unsent = Unsent { pending: &self.pending, token: Some(token) };
         let line = format!("{token}{}\n", cmd.trim());
         self.trace.line(">>", &line);
-        stdin.write_all(line.as_bytes()).await?;
-        stdin.flush().await?;
+        let written = async {
+            stdin.write_all(line.as_bytes()).await?;
+            stdin.flush().await
+        };
+        if let Err(e) = written.await {
+            return Err(if e.kind() == std::io::ErrorKind::BrokenPipe { MiError::Terminated } else { e.into() });
+        }
+        unsent.sent();
         Ok(rx)
+    }
+}
+
+/// Removes a queued command again unless it was written.
+struct Unsent<'a> {
+    pending: &'a PendingQueue,
+    token: Option<u64>,
+}
+
+impl Unsent<'_> {
+    fn sent(mut self) {
+        self.token = None;
+    }
+}
+
+impl Drop for Unsent<'_> {
+    fn drop(&mut self) {
+        if let Some(token) = self.token {
+            self.pending.locked().retain(|p| p.token != token);
+        }
     }
 }
 
@@ -231,6 +276,8 @@ pub fn quote(s: &str) -> String {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
             c => out.push(c),
         }
     }
@@ -241,11 +288,14 @@ pub fn quote(s: &str) -> String {
 async fn read_stdout(
     stdout: impl AsyncRead + Unpin,
     pending: PendingQueue,
+    exited: Arc<AtomicBool>,
     ev: mpsc::UnboundedSender<Event>,
     trace: Trace,
 ) {
     let mut reader = BufReader::new(stdout);
     let mut buf = Vec::new();
+    // Between `*running` and `*stopped`.
+    let mut running = false;
     loop {
         buf.clear();
         match reader.read_until(b'\n', &mut buf).await {
@@ -258,7 +308,7 @@ async fn read_stdout(
         match parse_line(line) {
             Ok(Record::Result { token, class, results }) => {
                 let waiting = {
-                    let mut q = pending.lock().unwrap();
+                    let mut q = pending.locked();
                     q.iter().position(|p| Some(p.token) == token).and_then(|pos| q.remove(pos))
                 };
                 match waiting {
@@ -278,6 +328,9 @@ async fn read_stdout(
                 }
             }
             Ok(Record::Async { kind, class, results, .. }) => {
+                if kind == AsyncKind::Exec {
+                    running = class == "running";
+                }
                 let _ = ev.send(match kind {
                     AsyncKind::Exec => Event::Exec { class, results },
                     AsyncKind::Status => Event::Status { class, results },
@@ -286,22 +339,27 @@ async fn read_stdout(
             }
             Ok(Record::Stream { kind, text }) => {
                 // gdb executes commands in order, so stream output belongs to the oldest pending one.
-                let emit = match pending.lock().unwrap().front_mut() {
-                    Some(p) => match kind {
-                        StreamKind::Console => {
-                            p.console.push(text.clone());
-                            !p.quiet
-                        }
-                        StreamKind::Log => {
-                            if !p.quiet {
-                                p.log.push(text.clone());
+                // Notices such as "[New Thread ...]" come from the debuggee, not from a command, and
+                // so may anything gdb prints while it runs: those are always shown.
+                let notice = kind != StreamKind::Log && is_notice(&text);
+                let credited = !notice
+                    && match pending.locked().front_mut() {
+                        Some(p) => match kind {
+                            StreamKind::Console => {
+                                p.console.push(text.clone());
+                                !p.quiet
                             }
-                            false
-                        }
-                        StreamKind::Target => !p.quiet,
-                    },
-                    None => true,
-                };
+                            StreamKind::Log => {
+                                if !p.quiet {
+                                    p.log.push(text.clone());
+                                }
+                                false
+                            }
+                            StreamKind::Target => !p.quiet,
+                        },
+                        None => true,
+                    };
+                let emit = notice || credited || (running && kind != StreamKind::Log);
                 if emit {
                     let _ = ev.send(match kind {
                         StreamKind::Console => Event::Console(text),
@@ -315,7 +373,7 @@ async fn read_stdout(
                 // Never leave a command waiting because its result record did not parse.
                 let (token, class) = parse_result_prefix(line).unwrap_or((None, ResultClass::Error));
                 let waiting = {
-                    let mut q = pending.lock().unwrap();
+                    let mut q = pending.locked();
                     q.iter().position(|p| Some(p.token) == token).and_then(|pos| q.remove(pos))
                 };
                 if let Some(p) = waiting {
@@ -333,14 +391,70 @@ async fn read_stdout(
     }
     trace.line("--", "gdb stdout closed");
     // Dropping the senders fails every outstanding command with `Terminated`.
-    pending.lock().unwrap().clear();
+    {
+        let mut queue = pending.locked();
+        exited.store(true, Ordering::SeqCst);
+        queue.clear();
+    }
     let _ = ev.send(Event::GdbExited);
 }
 
+/// A line gdb prints about the debuggee on its own, such as `[New Thread 0x7f... (LWP 12)]` or
+/// `[Inferior 1 (process 42) exited normally]`.
+fn is_notice(text: &str) -> bool {
+    let text = text.trim();
+    text.starts_with('[') && text.ends_with(']') && {
+        let inner = &text[1..];
+        ["New Thread", "Thread ", "Inferior ", "Switching to", "Detaching after", "Attaching after", "New inferior", "New process"]
+            .iter()
+            .any(|prefix| inner.starts_with(prefix))
+    }
+}
+
 async fn read_stderr(stderr: impl AsyncRead + Unpin, ev: mpsc::UnboundedSender<Event>, trace: Trace) {
-    let mut lines = BufReader::new(stderr).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    // Bytes, not text: one line that isn't UTF-8 must not end the reading.
+    let mut reader = BufReader::new(stderr);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let line = String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n']).to_owned();
         trace.line("!!", &line);
         let _ = ev.send(Event::Raw(line));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debuggee_notices_are_recognised() {
+        assert!(is_notice("[New Thread 0x7ffff7d8a6c0 (LWP 1234)]\n"));
+        assert!(is_notice("[Inferior 1 (process 42) exited normally]"));
+        assert!(is_notice("[Thread 0x7ffff7d8a6c0 (LWP 1234) exited]"));
+        assert!(!is_notice("[heap]"));
+        assert!(!is_notice("0x400000 0x401000 [stack]"));
+        assert!(!is_notice("New Thread"));
+    }
+
+    #[test]
+    fn quoting_escapes_control_characters() {
+        assert_eq!(quote("a\tb\r\n\"\\"), r#""a\tb\r\n\"\\""#);
+    }
+
+    #[tokio::test]
+    async fn stderr_reading_survives_invalid_utf8() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let trace = Trace { file: None, start: Instant::now() };
+        read_stderr(&b"one\n\xff\xfe bad\nthree\n"[..], tx, trace).await;
+        let mut lines = Vec::new();
+        while let Ok(Event::Raw(line)) = rx.try_recv() {
+            lines.push(line);
+        }
+        assert_eq!(lines, ["one", "\u{fffd}\u{fffd} bad", "three"]);
     }
 }

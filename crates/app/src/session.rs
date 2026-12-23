@@ -16,7 +16,7 @@ use cutegdb_core::{
     SymbolTable, ThreadInfo, TraceOptions, WatchAccess, EdgeKind, PluginCategory, StopReason, build_graph,
     describe_instruction, display_operands, format_operands, plugin_catalog, resolve_address, resolve_name,
 };
-use cutegdb_mi::GdbOptions;
+use cutegdb_mi::{GdbOptions, LockExt};
 use cxx_qt::{CxxQtThread, CxxQtType, Threading};
 use cxx_qt_lib::QString;
 use std::cell::RefCell;
@@ -614,6 +614,8 @@ pub struct DebugSessionRust {
     plugins: Arc<PluginSelection>,
     /// Last queried per-plugin neutralization counts, for the status dialog.
     plugin_stats: Arc<Mutex<Vec<(String, u64)>>>,
+    /// Set when the window closes: gdb ending then is no reason to start a new one.
+    closing: Arc<AtomicBool>,
 }
 
 /// Plugins the user has enabled; they are applied again to each new process.
@@ -631,7 +633,7 @@ impl PluginSelection {
         // One at a time, each with the selection of that moment: "Enable all" changes it several
         // times in a row, and the last state has to win.
         let _applying = self.applying.lock().await;
-        let ids = self.ids.lock().unwrap().clone();
+        let ids = self.ids.locked().clone();
         // Plugins of the previous process stay in gdb until they are replaced, also when the user
         // has disabled all of them since.
         if ids.is_empty() && !debugger.has_active_plugins() {
@@ -666,6 +668,7 @@ impl Default for DebugSessionRust {
             script_abort: Arc::default(),
             plugins: Arc::default(),
             plugin_stats: Arc::default(),
+            closing: Arc::default(),
         }
     }
 }
@@ -735,66 +738,128 @@ impl qobject::DebugSession {
         let thread = self.qt_thread();
         let views = self.rust().views.clone();
         let plugins = self.rust().plugins.clone();
+        let closing = self.rust().closing.clone();
         self.rust().runtime.spawn(async move {
-            let (debugger, mut events) = match Debugger::spawn(GdbOptions::default()).await {
-                Ok(pair) => pair,
-                Err(e) => return log_later(&thread, format!("Failed to start gdb: {e}")),
-            };
-            let version = debugger
-                .gdb()
-                .console_quiet("show version")
-                .await
-                .ok()
-                .and_then(|v| v.lines().next().map(str::to_owned))
-                .unwrap_or_default();
-            let shared = debugger.clone();
-            let _ = thread.queue(move |mut obj| {
-                obj.as_mut().rust_mut().debugger = Some(shared);
-                obj.as_mut().log_message(QString::from(version.as_str()));
-                obj.gdb_ready(QString::from(version.as_str()));
-            });
-            // The IDA Pro sync plugin needs no inferior, so connect as soon as gdb
-            // is up; the anti-* plugins are applied later, once a process is stopped.
-            if plugins.ids.lock().unwrap().iter().any(|id| id == "ida_sync") {
-                debugger.set_ida_sync(true);
-            }
-            while let Some(event) = events.recv().await {
-                match &event {
-                    DebugEvent::Paused(snapshot) => {
-                        tokio::spawn(refresh_views(debugger.clone(), views.clone(), thread.clone()));
-                        // A new process is now stopped with libc mapped but its own code not run:
-                        // install the user's enabled countermeasures before it continues.
-                        let new_process = matches!(
-                            snapshot.reason,
-                            StopReason::EntryBreakpoint | StopReason::Attach | StopReason::Connected
-                        );
-                        if plugins.changed.swap(false, Ordering::SeqCst) || new_process {
-                            let (plugins, debugger, thread) = (plugins.clone(), debugger.clone(), thread.clone());
-                            tokio::spawn(async move { plugins.apply(&debugger, &thread).await });
-                        }
-                    }
-                    DebugEvent::State(DebugState::Terminated) => {
-                        {
-                            let mut cache = views.lock().unwrap();
-                            let signals = std::mem::take(&mut cache.signals);
-                            *cache = ViewCache { signals, ..ViewCache::default() };
-                        }
-                        let _ = thread.queue(|obj| obj.views_changed());
-                    }
-                    _ => {}
+            // gdb can crash; a new one is started then, with the same program loaded, so that the
+            // window stays usable. One that keeps dying right after starting is given up on.
+            let mut reload: Option<(std::path::PathBuf, Vec<String>)> = None;
+            let mut quick_exits = 0;
+            loop {
+                let started = std::time::Instant::now();
+                let ended = run_gdb(&thread, &views, &plugins, reload.take()).await;
+                let Some(previous) = ended else { return };
+                if closing.load(Ordering::SeqCst) {
+                    return;
                 }
-                let _ = thread.queue(move |obj| match event {
-                    DebugEvent::Log(text) | DebugEvent::Output(text) => obj.log_message(QString::from(text.as_str())),
-                    DebugEvent::State(state) => obj.state_changed(state_code(state)),
-                    DebugEvent::Paused(snapshot) => obj.paused(snapshot.pc),
-                    DebugEvent::SymbolsChanged => obj.symbols_changed(),
-                    DebugEvent::BreakpointsChanged => obj.breakpoints_changed(),
-                    DebugEvent::AnnotationsChanged | DebugEvent::MemoryWritten => obj.memory_changed(),
-                });
+                quick_exits = if started.elapsed() < Duration::from_secs(10) { quick_exits + 1 } else { 0 };
+                if quick_exits >= 3 {
+                    return log_later(&thread, "gdb keeps exiting right after it starts, so no new one is started. Restart cutegdb.");
+                }
+                reload = previous.executable().filter(|_| !previous.is_attached()).map(|path| (path, previous.program_args()));
+                log_later(
+                    &thread,
+                    match &reload {
+                        Some((path, _)) => format!(
+                            "gdb ended unexpectedly. Starting a new gdb and loading {} again; press F9 to run it.",
+                            path.display()
+                        ),
+                        None => "gdb ended unexpectedly. Starting a new gdb.".to_owned(),
+                    },
+                );
+                tokio::time::sleep(Duration::from_millis(500)).await;
             }
         });
     }
+}
 
+/// Starts gdb and passes its events to the window until it exits. Returns the debugger whose gdb
+/// exited, or None if gdb could not be started or the session is going away.
+async fn run_gdb(
+    thread: &Thread,
+    views: &Arc<Mutex<ViewCache>>,
+    plugins: &Arc<PluginSelection>,
+    reload: Option<(std::path::PathBuf, Vec<String>)>,
+) -> Option<Arc<Debugger>> {
+    let (thread, views, plugins) = (thread.clone(), views.clone(), plugins.clone());
+    let (debugger, mut events) = match Debugger::spawn(GdbOptions::default()).await {
+        Ok(pair) => pair,
+        Err(e) => {
+            log_later(&thread, format!("Failed to start gdb: {e}"));
+            return None;
+        }
+    };
+    let version = debugger
+        .gdb()
+        .console_quiet("show version")
+        .await
+        .ok()
+        .and_then(|v| v.lines().next().map(str::to_owned))
+        .unwrap_or_default();
+    let shared = debugger.clone();
+    let _ = thread.queue(move |mut obj| {
+        obj.as_mut().rust_mut().debugger = Some(shared);
+        obj.as_mut().log_message(QString::from(version.as_str()));
+        obj.gdb_ready(QString::from(version.as_str()));
+    });
+    // The IDA Pro sync plugin needs no inferior, so connect as soon as gdb
+    // is up; the anti-* plugins are applied later, once a process is stopped.
+    if plugins.ids.locked().iter().any(|id| id == "ida_sync") {
+        debugger.set_ida_sync(true);
+    }
+    if let Some((path, args)) = reload {
+        let (debugger, thread) = (debugger.clone(), thread.clone());
+        tokio::spawn(async move {
+            if let Err(e) = debugger.load(&path, &args).await {
+                log_later(&thread, format!("Failed to load {} again: {e}", path.display()));
+            }
+        });
+    }
+    while let Some(event) = events.recv().await {
+        let gdb_exited = matches!(event, DebugEvent::GdbExited);
+        match &event {
+            DebugEvent::Paused(snapshot) => {
+                tokio::spawn(refresh_views(debugger.clone(), views.clone(), thread.clone()));
+                // A new process is now stopped with libc mapped but its own code not run:
+                // install the user's enabled countermeasures before it continues.
+                // A static executable starts at its entry point, so its first stop is
+                // the only one before its code runs.
+                let new_process = matches!(
+                    snapshot.reason,
+                    StopReason::EntryBreakpoint | StopReason::Attach | StopReason::Connected
+                ) || (snapshot.reason == StopReason::SystemBreakpoint
+                    && debugger.entry_point() == Some(snapshot.pc));
+                if plugins.changed.swap(false, Ordering::SeqCst) || new_process {
+                    let (plugins, debugger, thread) = (plugins.clone(), debugger.clone(), thread.clone());
+                    tokio::spawn(async move { plugins.apply(&debugger, &thread).await });
+                }
+            }
+            DebugEvent::State(DebugState::Terminated) => {
+                {
+                    let mut cache = views.locked();
+                    let signals = std::mem::take(&mut cache.signals);
+                    *cache = ViewCache { signals, ..ViewCache::default() };
+                }
+                let _ = thread.queue(|obj| obj.views_changed());
+            }
+            _ => {}
+        }
+        let _ = thread.queue(move |obj| match event {
+            DebugEvent::Log(text) | DebugEvent::Output(text) => obj.log_message(QString::from(text.as_str())),
+            DebugEvent::State(state) => obj.state_changed(state_code(state)),
+            DebugEvent::Paused(snapshot) => obj.paused(snapshot.pc),
+            DebugEvent::SymbolsChanged => obj.symbols_changed(),
+            DebugEvent::BreakpointsChanged => obj.breakpoints_changed(),
+            DebugEvent::AnnotationsChanged | DebugEvent::MemoryWritten => obj.memory_changed(),
+            DebugEvent::GdbExited => {}
+        });
+        if gdb_exited {
+            return Some(debugger);
+        }
+    }
+    None
+}
+
+impl qobject::DebugSession {
     fn open_executable(self: Pin<&mut Self>, path: &QString, arguments: &QString) {
         let path = path.to_string();
         let args = split_program_arguments(&arguments.to_string());
@@ -886,6 +951,7 @@ impl qobject::DebugSession {
     }
 
     fn shutdown(self: Pin<&mut Self>) {
+        self.rust().closing.store(true, Ordering::SeqCst);
         let Some(debugger) = self.rust().debugger.clone() else { return };
         self.rust().script_abort.store(true, Ordering::SeqCst);
         self.rust().runtime.block_on(async {
@@ -1246,7 +1312,7 @@ impl qobject::DebugSession {
         let thread = self.qt_thread();
         self.spawn_action(move |d| async move {
             d.set_signal_handling(&name, stop, print, pass).await?;
-            views.lock().unwrap().signals = d.signals().await?;
+            views.locked().signals = d.signals().await?;
             let _ = thread.queue(|obj| obj.views_changed());
             Ok(())
         });
@@ -1282,6 +1348,8 @@ impl qobject::DebugSession {
             .map(|(condition, bp)| BreakpointRow {
                 number: bp.number,
                 kind: match &bp.kind {
+                    BreakpointKind::Software if bp.temporary => "Software (one-shot)".to_owned(),
+                    BreakpointKind::Hardware if bp.temporary => "Hardware (one-shot)".to_owned(),
                     BreakpointKind::Software => "Software".to_owned(),
                     BreakpointKind::Hardware => "Hardware".to_owned(),
                     BreakpointKind::Watchpoint(WatchAccess::Write) => "Watch (write)".to_owned(),
@@ -1349,7 +1417,7 @@ impl qobject::DebugSession {
             .unwrap()
             .map
             .iter()
-            .map(|m| MapRow { start: m.start, size: m.end - m.start, perms: m.perms.clone(), info: m.path.clone() })
+            .map(|m| MapRow { start: m.start, size: m.end.saturating_sub(m.start), perms: m.perms.clone(), info: m.path.clone() })
             .collect()
     }
 
@@ -1365,7 +1433,7 @@ impl qobject::DebugSession {
     }
 
     fn handle_rows(&self) -> Vec<HandleRow> {
-        let views = self.rust().views.lock().unwrap();
+        let views = self.rust().views.locked();
         views.handles.iter().map(|h| HandleRow { fd: h.fd, target: h.target.clone() }).collect()
     }
 
@@ -1377,7 +1445,7 @@ impl qobject::DebugSession {
                 name: m.name.clone(),
                 path: m.path.clone(),
                 base: m.base,
-                size: m.end - m.base,
+                size: m.end.saturating_sub(m.base),
                 entry: m.entry.unwrap_or(0),
             })
             .collect()
@@ -1637,7 +1705,7 @@ impl qobject::DebugSession {
         }
         match Script::parse(&text.to_string()) {
             Ok(script) => {
-                *self.rust().script.lock().unwrap() = Some(script);
+                *self.rust().script.locked() = Some(script);
                 self.script_state_changed(0, false);
                 QString::default()
             }
@@ -1656,7 +1724,7 @@ impl qobject::DebugSession {
         }
         abort.store(false, Ordering::SeqCst);
         // Running a finished script runs it again from the top.
-        if let Some(loaded) = script.lock().unwrap().as_mut()
+        if let Some(loaded) = script.locked().as_mut()
             && loaded.is_finished()
         {
             loaded.reset();
@@ -1715,7 +1783,7 @@ impl qobject::DebugSession {
         let ids: Vec<String> = ids.to_string().split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect();
         let ida_sync = ids.iter().any(|id| id == "ida_sync");
         let plugins = self.rust().plugins.clone();
-        *plugins.ids.lock().unwrap() = ids;
+        *plugins.ids.locked() = ids;
         let Some(debugger) = self.rust().debugger.clone() else { return };
         // The IDA Pro sync client runs in-process; toggle it now, even with no target.
         debugger.set_ida_sync(ida_sync);
@@ -1737,7 +1805,7 @@ impl qobject::DebugSession {
         let store = self.rust().plugin_stats.clone();
         self.rust().runtime.spawn(async move {
             if let Ok(stats) = debugger.plugin_stats().await {
-                *store.lock().unwrap() = stats;
+                *store.locked() = stats;
                 let _ = thread.queue(|obj| obj.plugin_stats_changed());
             }
         });
@@ -1797,7 +1865,7 @@ impl qobject::DebugSession {
     fn reference_rows(&self) -> Vec<ReferenceRow> {
         let Some(debugger) = self.rust().debugger.clone() else { return Vec::new() };
         let Some(arch) = debugger.arch() else { return Vec::new() };
-        let rows = self.rust().references.lock().unwrap().clone();
+        let rows = self.rust().references.locked().clone();
         let (symbols, database) = (debugger.symbols(), debugger.database());
         rows.into_iter()
             .map(|(address, info)| {
@@ -1842,7 +1910,7 @@ impl qobject::DebugSession {
         let missing = debugger.missing_pages(address, len);
         if !missing.is_empty() {
             let fresh: Vec<u64> = {
-                let mut fetching = self.rust().fetching.lock().unwrap();
+                let mut fetching = self.rust().fetching.locked();
                 missing.into_iter().filter(|page| fetching.insert(*page)).collect()
             };
             if !fresh.is_empty() {
@@ -1851,7 +1919,7 @@ impl qobject::DebugSession {
                     for page in &fresh {
                         debugger.read_memory(*page, PAGE_SIZE).await;
                     }
-                    fetching.lock().unwrap().retain(|page| !fresh.contains(page));
+                    fetching.locked().retain(|page| !fresh.contains(page));
                     let _ = thread.queue(|obj| obj.memory_changed());
                 });
             }
@@ -1920,7 +1988,7 @@ async fn refresh_views(debugger: Arc<Debugger>, views: Arc<Mutex<ViewCache>>, th
         signals: debugger.signals().await.unwrap_or_default(),
         handles: debugger.open_files().await.unwrap_or_default(),
     };
-    *views.lock().unwrap() = cache;
+    *views.locked() = cache;
     let _ = thread.queue(|obj| obj.views_changed());
 }
 
@@ -1999,7 +2067,7 @@ async fn run_script_steps(
 ) -> Result<(), (usize, String)> {
     // A line the host could not carry out runs again next time.
     let failed = |line: usize, message: String| {
-        if let Some(loaded) = script.lock().unwrap().as_mut() {
+        if let Some(loaded) = script.locked().as_mut() {
             loaded.retry(line);
         }
         (line, message)
@@ -2010,7 +2078,7 @@ async fn run_script_steps(
             return Ok(());
         }
         let step = {
-            let mut guard = script.lock().unwrap();
+            let mut guard = script.locked();
             let loaded = guard.as_mut().ok_or((0, "no script loaded".to_owned()))?;
             loaded.step().map_err(|e| (e.line, e.message))?
         };
@@ -2042,7 +2110,7 @@ async fn run_script_steps(
                 let resolver = SessionResolver::new(debugger);
                 let left = evaluate(debugger, &resolver, &left).await.map_err(|e| failed(line, e))?;
                 let right = evaluate(debugger, &resolver, &right).await.map_err(|e| failed(line, e))?;
-                if let Some(loaded) = script.lock().unwrap().as_mut() {
+                if let Some(loaded) = script.locked().as_mut() {
                     loaded.set_comparison(left, right);
                 }
             }
@@ -2110,7 +2178,7 @@ async fn find_references_to(debugger: &Debugger, resolver: &SessionResolver, add
 
 /// Stores search results for the References view and returns their title.
 fn publish_references(store: &References, thread: &Thread, (title, rows): Found) -> String {
-    *store.lock().unwrap() = rows;
+    *store.locked() = rows;
     let shown = title.clone();
     let _ = thread.queue(move |obj| obj.references_changed(QString::from(shown.as_str())));
     title
@@ -2321,6 +2389,16 @@ async fn run_command(
         Command::Attach(expression) => {
             let pid = evaluate(debugger, resolver, &expression).await?;
             let pid = u32::try_from(pid).map_err(|_| format!("invalid process id {pid:#x}"))?;
+            // As in x64dbg, the number is hex; a decimal id from ps or top is easily typed as is.
+            let text = expression.trim();
+            if !Path::new(&format!("/proc/{pid}")).exists()
+                && text.bytes().all(|b| b.is_ascii_digit())
+                && Path::new(&format!("/proc/{text}")).exists()
+            {
+                return Err(format!(
+                    "there is no process {pid} (0x{pid:x}): numbers are hex, as in x64dbg. For process {text}, write attach .{text}"
+                ));
+            }
             done(debugger.attach(pid).await)
         }
         Command::Detach => done(debugger.detach().await),

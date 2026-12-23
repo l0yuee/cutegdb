@@ -14,7 +14,13 @@ bar, scripting, and the anti-anti-debug / anti-anti-VM plugins.
 - **File → Connect to remote target** debugs over `gdbserver` or a QEMU gdb stub.
 
 Closing cutegdb ends a program it started. A process it attached or connected to
-is detached and keeps running.
+is detached and keeps running. **Detach** also works while the program runs, as in
+x64dbg. As in x64dbg, the process id for `attach` in the command bar is hex;
+write `attach .1234` for a decimal id.
+
+A refused remote connection fails at once, an unreachable host after 5 seconds.
+If GDB itself ends unexpectedly, cutegdb starts a new GDB and loads the same
+program again; press F9 to run it. Breakpoints from before are gone then.
 
 From the system breakpoint, **F9** runs to the *entry breakpoint* (the program's
 entry point) and then to your breakpoints.
@@ -40,7 +46,7 @@ cutegdb uses x64dbg's default keybindings. The most common:
 |---|---|
 | F9 | Run / continue |
 | F7 | Step into |
-| F8 | Step over |
+| F8 | Step over (on a `rep` instruction, all its repetitions) |
 | Ctrl+F9 | Execute till return |
 | F2 | Toggle breakpoint |
 | Shift+F2 | Edit the breakpoint's condition and log text (sets one if the line has none) |
@@ -48,7 +54,7 @@ cutegdb uses x64dbg's default keybindings. The most common:
 | Ctrl+G | Go to expression |
 | G | Function graph of the selection |
 | X | Find references to the selected address |
-| Ctrl+B | Find pattern (bytes, with `?` wildcards) |
+| Ctrl+B | Find pattern (bytes, with `?` wildcards); F12 stops a long search |
 | Space | Assemble at the selected instruction |
 | ; | Set a comment |
 | : | Set a label |
@@ -56,6 +62,15 @@ cutegdb uses x64dbg's default keybindings. The most common:
 | Alt+B / Alt+K / Alt+M | Breakpoints / Call stack / Memory map |
 
 The full table is defined in `crates/app/ui/shortcuts.cpp`.
+
+Breakpoints in a shared library stay set when you restart. Until the library
+is loaded they are held back, and they are armed as soon as it loads, before
+its constructors run. This also works for a library the program opens later with
+`dlopen`. A breakpoint at an address that isn't mapped is refused. If one can't
+be written when the program resumes, it is held back the same way, and the log
+says so. One-shot breakpoints (F3, or `tb` from IDA) are listed in the
+Breakpoints tab until they are hit. `break function` typed in the command bar for
+a library that isn't loaded yet sets a pending breakpoint, as in GDB.
 
 ## 4. The command bar
 

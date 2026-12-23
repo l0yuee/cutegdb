@@ -183,3 +183,26 @@ async fn one_shot_watchpoints_are_removed_when_hit() {
     assert_eq!(s.next_pause().await.reason, StopReason::Pause);
     s.dbg.stop().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_shot_breakpoints_are_listed_and_internal_ones_are_not() {
+    let exe = fixture("views_oneshot", "hello.c", "gcc", &[]).unwrap();
+    let mut s = Session::open(&exe, &[]).await;
+    s.next_pause().await;
+    // The entry breakpoint is cutegdb's own.
+    assert!(s.dbg.breakpoint_list().is_empty(), "{:?}", s.dbg.breakpoint_list());
+    s.dbg.run().await.unwrap();
+    assert_eq!(s.next_pause().await.reason, StopReason::EntryBreakpoint);
+
+    let symbols = s.dbg.symbols();
+    let (main, add) = (symbols.find("views_oneshot.main").unwrap(), symbols.find("views_oneshot.add").unwrap());
+    // A one-shot breakpoint set by the user (or by IDA) can be seen and removed.
+    s.dbg.execute_user_command(&format!("tbreak *0x{add:x}")).await.unwrap();
+    s.dbg.reload_breakpoints().await.unwrap();
+    assert!(s.dbg.breakpoint_list().iter().any(|b| b.address == Some(add) && b.temporary), "{:?}", s.dbg.breakpoint_list());
+    // Run to selection is not a breakpoint the user set.
+    s.dbg.run_to(main).await.unwrap();
+    assert_eq!(s.next_pause().await.pc, main);
+    assert!(!s.dbg.breakpoint_list().iter().any(|b| b.address == Some(main)), "{:?}", s.dbg.breakpoint_list());
+    s.dbg.stop().await.unwrap();
+}
