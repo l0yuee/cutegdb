@@ -38,10 +38,12 @@ async fn speaks_the_ret_sync_protocol_both_ways() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
 
-    let (client, mut inbound) = RetSyncClient::new(RetSyncConfig { host: "127.0.0.1".into(), port });
+    let (client, mut inbound, mut status) = RetSyncClient::new(RetSyncConfig { host: "127.0.0.1".into(), port });
     client.set_enabled(true);
 
     let (stream, _) = listener.accept().await.unwrap();
+    let connected = tokio::time::timeout(Duration::from_secs(5), status.recv()).await.unwrap().unwrap();
+    assert_eq!(connected, format!("IDA Pro sync: connected to 127.0.0.1:{port}"));
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 
@@ -99,7 +101,7 @@ async fn nothing_is_sent_while_disabled() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
 
-    let (client, _inbound) = RetSyncClient::new(RetSyncConfig { host: "127.0.0.1".into(), port });
+    let (client, _inbound, _status) = RetSyncClient::new(RetSyncConfig { host: "127.0.0.1".into(), port });
     // No set_enabled(true): the client must not connect or emit anything.
     client.on_pause("/tmp/hello64", BASE, PC1);
     client.on_breakpoint(BASE, BP);
@@ -108,4 +110,24 @@ async fn nothing_is_sent_while_disabled() {
     assert!(accept.is_err(), "the client connected while disabled");
     assert!(!client.is_enabled());
     assert_eq!(client.count(), 0);
+}
+
+#[tokio::test]
+async fn a_missing_ida_is_reported_once_and_retried() {
+    // A port nothing listens on: bound, then closed.
+    let port = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+    let (client, _inbound, mut status) = RetSyncClient::new(RetSyncConfig { host: "127.0.0.1".into(), port });
+    client.set_enabled(true);
+
+    let failed = tokio::time::timeout(Duration::from_secs(5), status.recv()).await.unwrap().unwrap();
+    assert!(failed.starts_with(&format!("IDA Pro sync: cannot connect to 127.0.0.1:{port} (")), "{failed}");
+    assert!(failed.contains("keeps trying"), "{failed}");
+    // Not again on every retry.
+    assert!(tokio::time::timeout(Duration::from_millis(4500), status.recv()).await.is_err());
+
+    // Once IDA is there, the retry connects and says so.
+    let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    let (_stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
+    let connected = tokio::time::timeout(Duration::from_secs(5), status.recv()).await.unwrap().unwrap();
+    assert_eq!(connected, format!("IDA Pro sync: connected to 127.0.0.1:{port}"));
 }

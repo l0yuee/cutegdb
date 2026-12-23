@@ -11,6 +11,17 @@
 - **File → Attach**（Alt+A）附加到正在运行的进程。
 - **File → Connect to remote target** 通过 `gdbserver` 或 QEMU 的 gdb stub 进行远程调试。
 
+命令行中程序之后的参数会传给该程序：`cutegdb ./prog one "two words"`。cutegdb 会为每个程序
+记住这些参数，**File → Change Command Line** 可修改下次启动时使用的参数（Ctrl+F2 重新启动）。
+
+程序的输入与输出在 **Log** 标签页中。程序输出以蓝色显示，cutegdb 自身的消息为黑色。要输入
+内容，按 Alt+L，然后在底部的 **Program input** 行中输入，按 Enter 发送这一行。在该行中按
+Ctrl+D 或点击 **Send EOF** 会结束输入，与终端中相同。在日志中按 Ctrl+F 查找文字，右键菜单可
+保存或清空日志。
+
+cutegdb 优先使用已安装的 `gdb-multiarch`，否则使用 `gdb`。设置 `CUTEGDB_GDB` 可指定其他
+GDB。如果找不到 GDB，cutegdb 会说明如何安装。
+
 关闭 cutegdb 会结束由它启动的程序；附加或远程连接的进程则会被分离并继续运行。与 x64dbg 一样，
 **Detach** 在程序运行时也可以使用。命令栏中 `attach` 的进程号与 x64dbg 一样按十六进制解析；
 十进制进程号请写成 `attach .1234`。
@@ -42,14 +53,14 @@ cutegdb 采用 x64dbg 的默认快捷键，最常用的有：
 | F2 | 切换断点 |
 | Shift+F2 | 编辑断点的条件与日志文本（该行没有断点时会先设置一个） |
 | F4 | 运行到所选行 |
-| Ctrl+G | 跳转到表达式 |
+| Ctrl+G | 跳转到表达式（输入时显示地址；输入有误时对话框保持打开） |
 | G | 所选函数的控制流图 |
 | X | 查找对所选地址的引用 |
 | Ctrl+B | 查找字节模式（支持 `?` 通配）；搜索较久时按 F12 停止 |
 | Space | 在所选指令处汇编 |
 | ; | 添加注释 |
 | : | 添加标签 |
-| Ctrl+P | 补丁管理器 |
+| Ctrl+P | 补丁管理器：每个补丁一行；可还原所选补丁或全部补丁，还原前会确认 |
 | Alt+B / Alt+K / Alt+M | 断点 / 调用栈 / 内存映射 |
 
 完整列表定义在 `crates/app/ui/shortcuts.cpp`。
@@ -150,7 +161,7 @@ cutegdb 采用 x64dbg 的默认快捷键，最常用的有：
 - 挂钩针对的是 libc 封装，因此静态链接、在入口点之前直接发起 `syscall`/`cpuid` 的目标可能
   绕过它们。
 - 默认不跟随 fork 子进程，因此从子进程发起的检测不在覆盖范围内。
-- 两个尽力而为的插件在菜单中标有 ⚠，并会在日志中记录未能完全隐藏的部分。
+- 两个尽力而为的插件在菜单中标有 “(best-effort)”，并会在日志中记录未能完全隐藏的部分。
 
 ## 8. IDA Pro 同步（ret-sync）
 
@@ -165,7 +176,8 @@ IDA 插件** 通信——IDA 一侧无需安装任何额外东西，本地或远
    对应的 IDB；若 IDB 名称不同，可使用 ret-sync 的 *Overwrite idb name* 或 `.sync` 的
    `[ALIASES]`。
 2. 在 cutegdb 中勾选 **Plugins（插件）→ Debugger integration（调试器集成）→ IDA Pro
-   sync**。该选择会被保存，并在下次启动时自动启用。
+   sync**。该选择会被保存，并在下次启动时自动启用。连接成功时日志会给出提示；如果 IDA 尚未
+   监听，日志只提示一次，cutegdb 会每 2 秒重试一次。
 3. 加载并运行目标。一旦暂停，IDA 的光标就会跳到当前指令。
 
 ### 同步内容

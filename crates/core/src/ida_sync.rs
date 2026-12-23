@@ -257,16 +257,17 @@ pub struct RetSyncClient {
 
 impl RetSyncClient {
     /// Spawns the connection worker and returns the client together with the
-    /// stream of requests from IDA for the caller to carry out. Must be called
-    /// inside a Tokio runtime.
-    pub fn new(config: RetSyncConfig) -> (Arc<Self>, mpsc::Receiver<IdaRequest>) {
+    /// stream of requests from IDA for the caller to carry out, and the messages
+    /// about the connection for the log. Must be called inside a Tokio runtime.
+    pub fn new(config: RetSyncConfig) -> (Arc<Self>, mpsc::Receiver<IdaRequest>, mpsc::UnboundedReceiver<String>) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         // Bounded: a peer that sends faster than the debugger can follow is slowed down.
         let (inbound_tx, inbound_rx) = mpsc::channel(32);
+        let (status_tx, status_rx) = mpsc::unbounded_channel();
         let count = Arc::new(AtomicU64::new(0));
-        tokio::spawn(worker(config.clone(), cmd_rx, inbound_tx, count.clone()));
+        tokio::spawn(worker(config.clone(), cmd_rx, inbound_tx, status_tx, count.clone()));
         let client = Arc::new(Self { cmd_tx, enabled: AtomicBool::new(false), count, config });
-        (client, inbound_rx)
+        (client, inbound_rx, status_rx)
     }
 
     /// Turns syncing on or off; returns whether the state actually changed.
@@ -323,9 +324,13 @@ async fn worker(
     config: RetSyncConfig,
     mut cmd_rx: mpsc::UnboundedReceiver<Cmd>,
     inbound_tx: mpsc::Sender<IdaRequest>,
+    status: mpsc::UnboundedSender<String>,
     count: Arc<AtomicU64>,
 ) {
+    let endpoint = format!("{}:{}", config.host, config.port);
     let mut enabled = false;
+    // A failed connection is retried every 2 seconds, and reported once until one succeeds.
+    let mut failure_reported = false;
     // The latest location, kept while (re)connecting so a stop that happened
     // before the tunnel was up is still delivered once it is.
     let mut pending: Option<(String, u64, u64)> = None;
@@ -334,29 +339,53 @@ async fn worker(
         if !enabled {
             match cmd_rx.recv().await {
                 None => return,
-                Some(Cmd::Enable) => enabled = true,
+                Some(Cmd::Enable) => {
+                    enabled = true;
+                    failure_reported = false;
+                }
                 Some(Cmd::Pause { module_path, base, pc }) => pending = Some((module_path, base, pc)),
                 Some(Cmd::Disable | Cmd::Breakpoint { .. }) => {}
             }
             continue;
         }
 
-        let stream = match TcpStream::connect((config.host.as_str(), config.port)).await {
-            Ok(stream) => stream,
-            Err(_) => {
+        let stream = match tokio::time::timeout(
+            Duration::from_secs(5),
+            TcpStream::connect((config.host.as_str(), config.port)),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => stream,
+            failed => {
+                if !failure_reported {
+                    failure_reported = true;
+                    let reason = match failed {
+                        Ok(Err(e)) => e.to_string(),
+                        _ => "no answer in 5 seconds".to_owned(),
+                    };
+                    let _ = status.send(format!(
+                        "IDA Pro sync: cannot connect to {endpoint} ({reason}). Start ret-sync in IDA (Alt+Shift+S) and \
+                         enable syncing; cutegdb keeps trying every 2 seconds."
+                    ));
+                }
                 if !idle_wait(&mut cmd_rx, &mut enabled, &mut pending, Duration::from_secs(2)).await {
                     return;
                 }
                 continue;
             }
         };
+        failure_reported = false;
+        let _ = status.send(format!("IDA Pro sync: connected to {endpoint}"));
 
         match serve(stream, &mut cmd_rx, &inbound_tx, &count, &mut enabled, &mut pending).await {
             ServeEnd::ChannelClosed => return,
             ServeEnd::Disabled => {}
             ServeEnd::Disconnected => {
-                if enabled && !idle_wait(&mut cmd_rx, &mut enabled, &mut pending, Duration::from_secs(1)).await {
-                    return;
+                if enabled {
+                    let _ = status.send(format!("IDA Pro sync: the connection to {endpoint} ended; reconnecting"));
+                    if !idle_wait(&mut cmd_rx, &mut enabled, &mut pending, Duration::from_secs(1)).await {
+                        return;
+                    }
                 }
             }
         }

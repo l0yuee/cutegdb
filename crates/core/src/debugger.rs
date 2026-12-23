@@ -142,6 +142,8 @@ struct Inner {
     loop_pauses: u64,
     /// The arguments the loaded program is started with.
     program_args: Vec<String>,
+    /// The debugged process, from gdb's thread-group-started notification.
+    pid: Option<u32>,
     /// The thread `last_values` were read from: another thread's values are not "changed".
     last_values_thread: Option<u32>,
     /// gdb's breakpoint table by number, including internal temporary breakpoints.
@@ -232,6 +234,7 @@ impl Inner {
         self.pause_requested = false;
         self.remote = false;
         self.attached = false;
+        self.pid = None;
     }
 }
 
@@ -255,7 +258,7 @@ impl Debugger {
         // gdb's own console, instead of an automatic "no" to its question and nothing.
         gdb.execute_quiet("-gdb-set breakpoint pending on").await?;
 
-        let (ida_sync, mut ida_inbound) = RetSyncClient::new(RetSyncConfig::load());
+        let (ida_sync, mut ida_inbound, mut ida_status) = RetSyncClient::new(RetSyncConfig::load());
         let debugger = Arc::new(Self {
             gdb: Arc::new(gdb),
             inner: Mutex::default(),
@@ -275,6 +278,15 @@ impl Debugger {
                 while let Some(request) = ida_inbound.recv().await {
                     let Some(debugger) = weak.upgrade() else { return };
                     debugger.handle_ida_request(request).await;
+                }
+            }
+        });
+        tokio::spawn({
+            let weak = Arc::downgrade(&debugger);
+            async move {
+                while let Some(message) = ida_status.recv().await {
+                    let Some(debugger) = weak.upgrade() else { return };
+                    debugger.log(message);
                 }
             }
         });
@@ -378,9 +390,21 @@ impl Debugger {
         self.breakpoint_list().into_iter().find(|b| b.is_code() && b.address == Some(address))
     }
 
+    /// The id of the debugged process, while there is one.
+    pub fn pid(&self) -> Option<u32> {
+        self.inner.locked().pid
+    }
+
     /// The arguments given to `load`.
     pub fn program_args(&self) -> Vec<String> {
         self.inner.locked().program_args.clone()
+    }
+
+    /// Changes the arguments the program gets the next time it starts (x64dbg: Change Command Line).
+    pub async fn set_program_args(&self, args: &[String]) -> Result<()> {
+        self.gdb.execute_quiet(&format!("-exec-arguments {}", shell_join(args))).await?;
+        self.inner.locked().program_args = args.to_vec();
+        Ok(())
     }
 
     /// Whether the process was attached to or connected to, rather than started here.
@@ -400,7 +424,7 @@ impl Debugger {
     }
 
     async fn load_file(&self, path: &Path, args: &[String]) -> Result<()> {
-        let path = std::fs::canonicalize(path).map_err(|e| DebugError::Invalid(format!("{}: {e}", path.display())))?;
+        let path = std::fs::canonicalize(path).map_err(|e| DebugError::Invalid(format!("{}: {}", path.display(), io_message(&e))))?;
         if matches!(self.state(), DebugState::Running | DebugState::Paused) {
             self.kill().await?;
         }
@@ -501,7 +525,7 @@ impl Debugger {
         let executable = std::fs::read_link(format!("/proc/{pid}/exe")).map_err(|e| {
             DebugError::Invalid(match e.kind() {
                 std::io::ErrorKind::NotFound => format!("there is no process {pid}"),
-                _ => format!("process {pid}: {e}"),
+                _ => format!("process {pid}: {}", io_message(&e)),
             })
         })?;
         self.load_file(&executable, &[]).await?;
@@ -757,7 +781,7 @@ impl Debugger {
                 changes.join(" ")
             );
         }
-        std::fs::write(path, text).map_err(|e| DebugError::Invalid(format!("{}: {e}", path.display())))?;
+        std::fs::write(path, text).map_err(|e| DebugError::Invalid(format!("{}: {}", path.display(), io_message(&e))))?;
         Ok(entries.len())
     }
 
@@ -1590,6 +1614,26 @@ impl Debugger {
         }
     }
 
+    /// Writes back the original bytes of every patched byte in `range`, a run at a time; returns how
+    /// many bytes were restored. Restoring part of a multi-byte patch would leave broken code.
+    pub async fn restore_patches(&self, range: std::ops::Range<u64>) -> Result<usize> {
+        let mut originals: Vec<(u64, u8)> =
+            self.patches().into_iter().filter(|(a, _)| range.contains(a)).map(|(a, p)| (a, p.original)).collect();
+        originals.sort_unstable();
+        originals.dedup_by_key(|(a, _)| *a);
+        let mut at = 0;
+        while at < originals.len() {
+            let start = originals[at].0;
+            let mut bytes = vec![originals[at].1];
+            while at + bytes.len() < originals.len() && originals[at + bytes.len()].0 == start + bytes.len() as u64 {
+                bytes.push(originals[at + bytes.len()].1);
+            }
+            self.write_memory(start, &bytes).await?;
+            at += bytes.len();
+        }
+        Ok(originals.len())
+    }
+
     /// Saves a copy of the executable with this session's patches applied; returns the bytes changed.
     pub fn export_patches(&self, output: &Path) -> Result<usize> {
         let (executable, module, patches) = {
@@ -1875,7 +1919,7 @@ impl Debugger {
     pub fn set_ida_sync(&self, enabled: bool) {
         if self.ida_sync.set_enabled(enabled) {
             if enabled {
-                self.log(format!("IDA Pro sync: connecting to {}", self.ida_sync.endpoint()));
+                self.log(format!("IDA Pro sync: connecting to {}…", self.ida_sync.endpoint()));
             } else {
                 self.log("IDA Pro sync: disconnected");
             }
@@ -2096,7 +2140,9 @@ impl Debugger {
     fn on_notify(&self, class: &str, results: &Tuple) -> bool {
         match class {
             "thread-group-started" => {
-                self.inner.locked().thread_groups.extend(results.get_str("id").map(str::to_owned));
+                let mut inner = self.inner.locked();
+                inner.thread_groups.extend(results.get_str("id").map(str::to_owned));
+                inner.pid = results.get_str("pid").and_then(|p| p.parse().ok()).or(inner.pid);
                 return false;
             }
             // While paused, the process ended or was detached without a stop: a gdb command
@@ -2329,25 +2375,32 @@ impl Debugger {
     fn stop_message(&self, snap: &Snapshot) -> Option<String> {
         let symbols = self.symbols();
         let address = snap.arch.format_address(snap.pc);
-        let label = symbols.label(snap.pc).map(|l| format!("<{l}> ")).unwrap_or_default();
+        // "<hello.add> (0000555555555149)", or the address alone.
+        let place = match symbols.label(snap.pc) {
+            Some(label) => format!("<{label}> ({address})"),
+            None => address.clone(),
+        };
+        // INT3 is x86's breakpoint instruction.
+        let software = if snap.arch == Arch::AArch64 { "Breakpoint" } else { "INT3 breakpoint" };
         Some(match &snap.reason {
             StopReason::SystemBreakpoint => "System breakpoint reached!".to_owned(),
             StopReason::EntryBreakpoint => {
                 let module = symbols.module_at(snap.pc).map(|m| m.name.as_str()).unwrap_or("?");
-                format!("INT3 breakpoint \"entry breakpoint\" at <{module}.EntryPoint> ({address})!")
+                format!("{software} \"entry breakpoint\" at <{module}.EntryPoint> ({address})!")
             }
             StopReason::Breakpoint(number) => {
-                let hardware = self
-                    .inner
-                    .lock()
-                    .unwrap()
-                    .breakpoints
-                    .get(number)
-                    .is_some_and(|b| b.kind == BreakpointKind::Hardware);
-                if hardware {
-                    format!("Hardware breakpoint (execute) at {label}({address})!")
+                let (hardware, internal) = {
+                    let inner = self.inner.locked();
+                    let hardware = inner.breakpoints.get(number).is_some_and(|b| b.kind == BreakpointKind::Hardware);
+                    (hardware, inner.internal.contains(number))
+                };
+                if internal {
+                    // Run to selection (F4) and the like, through a breakpoint of cutegdb's own.
+                    format!("Reached {place}")
+                } else if hardware {
+                    format!("Hardware breakpoint (execute) at {place}!")
                 } else {
-                    format!("INT3 breakpoint at {label}({address})!")
+                    format!("{software} at {place}!")
                 }
             }
             StopReason::Watchpoint { number, old, new } => {
@@ -2356,13 +2409,15 @@ impl Debugger {
                     (None, Some(value)) => format!(": {value}"),
                     _ => String::new(),
                 };
-                format!("Hardware watchpoint {number} triggered at {label}({address}){change}")
+                format!("Hardware watchpoint {number} triggered at {place}{change}")
             }
             StopReason::Attach => "Attach breakpoint reached!".to_owned(),
-            StopReason::Connected => format!("Connected to remote target at {label}({address})"),
+            StopReason::Connected => format!("Connected to the remote target, stopped at {place}"),
             StopReason::Pause => "Program paused!".to_owned(),
-            StopReason::Signal(name) => format!("Signal {name} at {label}({address})"),
-            StopReason::Other(reason) => format!("Stopped ({reason}) at {label}({address})"),
+            StopReason::Signal(name) => format!("Signal {name} at {place}"),
+            // gdb gives no reason when a finish or return ends (Ctrl+F9, Alt+F9).
+            StopReason::Other(reason) if reason.is_empty() => format!("Paused at {place}"),
+            StopReason::Other(reason) => format!("Stopped ({reason}) at {place}"),
             StopReason::Step => return None,
         })
     }
@@ -2550,6 +2605,37 @@ impl Debugger {
     }
 }
 
+/// The lines gdb prints when the debuggee stops, which cutegdb's own stop message replaces:
+/// "Breakpoint 2, add (a=2, b=3) at hello.c:7", the frame, the source line, blank lines.
+fn is_stop_banner(line: &str) -> bool {
+    let text = line.trim();
+    let numbered = |rest: Option<&str>| {
+        rest.and_then(|r| r.split_once([',', ':'])).is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    text.is_empty()
+        || text == "Program stopped."
+        || text == "Program received signal SIGINT, Interrupt."
+        || text.starts_with("Run till exit from ")
+        || ["Breakpoint ", "Temporary breakpoint ", "Hardware assisted breakpoint ", "Hardware watchpoint ", "Hardware read watchpoint ", "Hardware access (read/write) watchpoint "]
+            .iter()
+            .any(|prefix| numbered(text.strip_prefix(prefix)))
+        || (text.starts_with("Thread ") && text.contains(" hit ") && (text.contains("reakpoint ") || text.contains("atchpoint ")))
+        || ["Old value = ", "New value = ", "Value = "].iter().any(|prefix| text.starts_with(prefix))
+        // A frame: "0x00007ffff7fe3d40 in ?? () from /lib64/ld-linux-x86-64.so.2".
+        || (text.starts_with("0x") && text.contains(" in "))
+        // A source line: "13\t    int x = add(2, 3);".
+        || line.split_once('\t').is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// An I/O error as a sentence, without Rust's " (os error 2)".
+fn io_message(error: &std::io::Error) -> String {
+    let text = error.to_string();
+    match text.rfind(" (os error ") {
+        Some(at) if text.ends_with(')') => text[..at].to_owned(),
+        _ => text,
+    }
+}
+
 /// A Python string literal.
 fn python_string(text: &str) -> String {
     let mut out = String::from("'");
@@ -2589,14 +2675,18 @@ fn supervise(task: tokio::task::JoinHandle<()>, what: &'static str, events: mpsc
 
 async fn event_loop(debugger: Weak<Debugger>, mut events: mpsc::UnboundedReceiver<Event>) {
     let (mut console, mut target, mut log) = (LineBuffer::default(), LineBuffer::default(), LineBuffer::default());
+    let mut unrequested = LineBuffer::default();
     loop {
-        let partial = !(console.is_empty() && target.is_empty() && log.is_empty());
+        let partial = !(console.is_empty() && target.is_empty() && log.is_empty() && unrequested.is_empty());
         let event = if partial {
             match tokio::time::timeout(PARTIAL_LINE_DELAY, events.recv()).await {
                 Ok(event) => event,
                 Err(_) => {
                     let Some(d) = debugger.upgrade() else { break };
-                    [&mut console, &mut target, &mut log].into_iter().filter_map(LineBuffer::flush).for_each(|l| d.log(l));
+                    [&mut console, &mut target, &mut log, &mut unrequested]
+                        .into_iter()
+                        .filter_map(LineBuffer::flush)
+                        .for_each(|l| d.log(l));
                     continue;
                 }
             }
@@ -2616,6 +2706,10 @@ async fn event_loop(debugger: Weak<Debugger>, mut events: mpsc::UnboundedReceive
                 }
             }
             Event::Console(text) => console.push(&text).into_iter().for_each(|l| d.log(l)),
+            // cutegdb words each stop itself (stop_message); gdb's banner would repeat it.
+            Event::Unrequested(text) => {
+                unrequested.push(&text).into_iter().filter(|l| !is_stop_banner(l)).for_each(|l| d.log(l))
+            }
             Event::Target(text) => target.push(&text).into_iter().for_each(|l| d.log(l)),
             Event::Log(text) => log.push(&text).into_iter().for_each(|l| {
                 d.note_gdb_line(&l);
@@ -2730,6 +2824,28 @@ fn shell_join(args: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gdb_stop_banners_are_recognised() {
+        for line in [
+            "",
+            "Program stopped.",
+            "Breakpoint 2, add (a=2, b=3) at /tmp/hello.c:7",
+            "Temporary breakpoint 1, 0x0000555555555060 in _start ()",
+            "Thread 2 \"worker\" hit Breakpoint 3, worker (arg=0x0) at t.c:9",
+            "Hardware watchpoint 4: counter",
+            "Old value = 1",
+            "New value = 2",
+            "0x00007ffff7fe3d40 in ?? () from /lib64/ld-linux-x86-64.so.2",
+            "7\t{",
+            "Program received signal SIGINT, Interrupt.",
+        ] {
+            assert!(is_stop_banner(line), "{line:?}");
+        }
+        for line in ["x=5", "a=2 b=3", "Breakpoint at 0000555555555149 set!", "[New Thread 0x7ffff7d8a6c0 (LWP 5)]", "Program received signal SIGSEGV, Segmentation fault.", "count\tvalue"] {
+            assert!(!is_stop_banner(line), "{line:?}");
+        }
+    }
 
     #[test]
     fn python_strings_are_quoted() {

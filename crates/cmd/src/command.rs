@@ -471,10 +471,33 @@ pub fn split_program_arguments(text: &str) -> Vec<String> {
     args
 }
 
+/// The inverse of `split_program_arguments`: arguments quoted where needed, for showing and editing.
+pub fn join_program_arguments(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            if !arg.is_empty() && arg.chars().all(|c| c.is_ascii_alphanumeric() || "-_./=:,+@%".contains(c)) {
+                arg.clone()
+            } else {
+                format!("'{}'", arg.replace('\'', "'\\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::expr::tests::Fake;
+
+    #[test]
+    fn program_arguments_survive_joining_and_splitting() {
+        let args: Vec<String> =
+            ["plain", "two words", "", "it's", "back\\slash", "\"quoted\"", "--flag=1"].iter().map(|s| s.to_string()).collect();
+        let joined = join_program_arguments(&args);
+        assert_eq!(split_program_arguments(&joined), args, "{joined}");
+        assert_eq!(join_program_arguments(&["a".into(), "b c".into()]), "a 'b c'");
+    }
     use cutegdb_core::Arch;
 
     fn parse(line: &str) -> Command {

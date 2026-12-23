@@ -13,6 +13,20 @@ bar, scripting, and the anti-anti-debug / anti-anti-VM plugins.
 - **File → Attach** (Alt+A) attaches to a running process.
 - **File → Connect to remote target** debugs over `gdbserver` or a QEMU gdb stub.
 
+Arguments after the program on the command line are passed to it:
+`cutegdb ./prog one "two words"`. cutegdb remembers them for each program, and
+**File → Change Command Line** changes them for the next start (Ctrl+F2 restarts).
+
+The program's input and output are in the **Log** tab. Its output is shown in
+blue, cutegdb's own messages in black. To type input, press Alt+L and type in the
+**Program input** line at the bottom; Enter sends the line. Ctrl+D in that line,
+or **Send EOF**, ends the input, as in a terminal. In the log, Ctrl+F finds text,
+and the right-click menu saves or clears it.
+
+cutegdb uses `gdb-multiarch` if it is installed, otherwise `gdb`. Set
+`CUTEGDB_GDB` to use another GDB. If none is found, cutegdb says how to install
+one.
+
 Closing cutegdb ends a program it started. A process it attached or connected to
 is detached and keeps running. **Detach** also works while the program runs, as in
 x64dbg. As in x64dbg, the process id for `attach` in the command bar is hex;
@@ -51,14 +65,14 @@ cutegdb uses x64dbg's default keybindings. The most common:
 | F2 | Toggle breakpoint |
 | Shift+F2 | Edit the breakpoint's condition and log text (sets one if the line has none) |
 | F4 | Run to selection |
-| Ctrl+G | Go to expression |
+| Ctrl+G | Go to expression (shows the address while you type; a mistake keeps the dialog open) |
 | G | Function graph of the selection |
 | X | Find references to the selected address |
 | Ctrl+B | Find pattern (bytes, with `?` wildcards); F12 stops a long search |
 | Space | Assemble at the selected instruction |
 | ; | Set a comment |
 | : | Set a label |
-| Ctrl+P | Patch manager |
+| Ctrl+P | Patch manager: one row per patch; restore the selected ones or all, after a confirmation |
 | Alt+B / Alt+K / Alt+M | Breakpoints / Call stack / Memory map |
 
 The full table is defined in `crates/app/ui/shortcuts.cpp`.
@@ -189,7 +203,7 @@ written to the Log (`[cutegdb-plugin] …`):
   `syscall`/`cpuid` before its entry point can bypass them.
 - Fork children are not followed by default, so checks run from a child process
   are not covered.
-- The two best-effort plugins are marked ⚠ in the menu and log what they could
+- The two best-effort plugins are marked "(best-effort)" in the menu and log what they could
   not fully hide.
 
 ## 8. IDA Pro sync (ret-sync)
@@ -208,7 +222,9 @@ IDA.
    name; if the IDB name differs, use ret-sync's *Overwrite idb name* / `.sync`
    `[ALIASES]`.
 2. In cutegdb, tick **Plugins → Debugger integration → IDA Pro sync**. The
-   choice is saved and re-enabled on the next launch.
+   choice is saved and re-enabled on the next launch. The log says when it has
+   connected. If IDA isn't listening yet, it says so once and keeps trying every
+   2 seconds.
 3. Load and run the target. As soon as it pauses, IDA's cursor jumps to the
    current instruction.
 

@@ -57,9 +57,9 @@ async fn assemble_patch_export_and_persistent_annotations() {
     let replaced = frame_setup.address..frame_setup.address + 3;
     let originals: Vec<u8> = s.dbg.patches().iter().filter(|(a, _)| replaced.contains(a)).map(|(_, p)| p.original).collect();
     assert_eq!(originals, frame_setup.bytes);
-    for offset in 0..3 {
-        assert!(s.dbg.restore_patch(frame_setup.address + offset).await.unwrap());
-    }
+    assert!(s.dbg.restore_patch(frame_setup.address).await.unwrap());
+    // The rest of the patch at once: restoring it a byte at a time leaves broken code in between.
+    assert_eq!(s.dbg.restore_patches(frame_setup.address..frame_setup.address + 16).await.unwrap(), 2);
     assert_eq!(s.dbg.patches().len(), 1);
     assert_eq!(s.dbg.read_memory(frame_setup.address, 3).await.iter().map(|b| b.unwrap()).collect::<Vec<_>>(), frame_setup.bytes);
     assert!(s.dbg.assemble_at(mov.address, "mov esi,", false).await.is_err());

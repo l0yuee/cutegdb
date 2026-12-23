@@ -12,6 +12,8 @@ namespace theme {
 
 inline const QColor Background{0xff, 0xf8, 0xf0};
 inline const QColor Text{0x00, 0x00, 0x00};
+// What the debuggee wrote, told apart from cutegdb's own messages in the log.
+inline const QColor ProgramOutput{0x00, 0x60, 0x90};
 inline const QColor Selection{0xc0, 0xc0, 0xc0};
 inline const QColor AddressText{0x80, 0x80, 0x80};
 inline const QColor LabelText{0xff, 0x00, 0x00};

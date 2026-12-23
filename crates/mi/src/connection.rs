@@ -29,7 +29,11 @@ pub enum Event {
     Exec { class: String, results: Tuple },
     Status { class: String, results: Tuple },
     Notify { class: String, results: Tuple },
+    /// Console output of a command that is not quiet.
     Console(String),
+    /// Console output no command asked for: what gdb prints about the debuggee on its own, such
+    /// as the banner of a stop, a signal, or a dprintf.
+    Unrequested(String),
     Target(String),
     Log(String),
     /// Non-MI output on gdb's stdout or stderr.
@@ -63,8 +67,12 @@ impl Default for GdbOptions {
     }
 }
 
-/// Prefers `gdb-multiarch` (needed for foreign-architecture remote targets), falling back to `gdb`.
+/// `CUTEGDB_GDB` if set; otherwise `gdb-multiarch` (needed for foreign-architecture remote
+/// targets), falling back to `gdb`.
 fn default_gdb() -> String {
+    if let Some(program) = std::env::var_os("CUTEGDB_GDB").filter(|p| !p.is_empty()) {
+        return program.to_string_lossy().into_owned();
+    }
     let found = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).any(|d| d.join("gdb-multiarch").is_file()))
         .unwrap_or(false);
@@ -342,11 +350,13 @@ async fn read_stdout(
                 // Notices such as "[New Thread ...]" come from the debuggee, not from a command, and
                 // so may anything gdb prints while it runs: those are always shown.
                 let notice = kind != StreamKind::Log && is_notice(&text);
+                let mut for_command = false;
                 let credited = !notice
                     && match pending.locked().front_mut() {
                         Some(p) => match kind {
                             StreamKind::Console => {
                                 p.console.push(text.clone());
+                                for_command = !p.quiet;
                                 !p.quiet
                             }
                             StreamKind::Log => {
@@ -362,7 +372,8 @@ async fn read_stdout(
                 let emit = notice || credited || (running && kind != StreamKind::Log);
                 if emit {
                     let _ = ev.send(match kind {
-                        StreamKind::Console => Event::Console(text),
+                        StreamKind::Console if for_command => Event::Console(text),
+                        StreamKind::Console => Event::Unrequested(text),
                         StreamKind::Target => Event::Target(text),
                         StreamKind::Log => Event::Log(text),
                     });

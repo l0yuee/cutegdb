@@ -6,7 +6,7 @@
 use core::pin::Pin;
 use cutegdb_cmd::{
     Command, HardwareAccess, LogPart, Resolver, Script, ScriptStep, SearchScope, check_label_name, parse_command,
-    parse_log_text, split_program_arguments, translate_assignment, translate_expression, translate_log_text, translate_value,
+    join_program_arguments, parse_log_text, split_program_arguments, translate_assignment, translate_expression, translate_log_text, translate_value,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -145,6 +145,14 @@ pub mod qobject {
         error: String,
     }
 
+    /// An expression's value as the dialogs that ask for one show it while it is typed.
+    struct Evaluation {
+        ok: bool,
+        value: u64,
+        /// The address and its label when `ok`, otherwise what is wrong.
+        text: String,
+    }
+
     struct PatchRow {
         address: u64,
         module: String,
@@ -216,6 +224,11 @@ pub mod qobject {
         #[cxx_name = "logMessage"]
         fn log_message(self: Pin<&mut Self>, text: QString);
 
+        /// Lines the program wrote, several at once when it writes quickly.
+        #[qsignal]
+        #[cxx_name = "programOutput"]
+        fn program_output(self: Pin<&mut Self>, text: QString);
+
         /// 0 = terminated / no process, 1 = paused, 2 = running.
         #[qsignal]
         #[cxx_name = "stateChanged"]
@@ -239,6 +252,11 @@ pub mod qobject {
         #[qsignal]
         #[cxx_name = "gdbReady"]
         fn gdb_ready(self: Pin<&mut Self>, version: QString);
+
+        /// gdb could not be started; `message` says which program and why.
+        #[qsignal]
+        #[cxx_name = "gdbFailed"]
+        fn gdb_failed(self: Pin<&mut Self>, message: QString);
 
         /// `view`: 0 disassembly, 1 dump, 2 stack.
         #[qsignal]
@@ -348,6 +366,11 @@ pub mod qobject {
         #[cxx_name = "restorePatch"]
         fn restore_patch(self: Pin<&mut Self>, address: u64);
 
+        /// Restores every patched byte in `[start, start + length)`.
+        #[qinvokable]
+        #[cxx_name = "restorePatches"]
+        fn restore_patches(self: Pin<&mut Self>, start: u64, length: u64);
+
         #[qinvokable]
         #[cxx_name = "exportPatches"]
         fn export_patches(self: Pin<&mut Self>, path: &QString);
@@ -391,6 +414,29 @@ pub mod qobject {
 
         #[qinvokable]
         fn attach(self: Pin<&mut Self>, pid: u32);
+
+        /// Types `text` and Enter into the program's terminal; with `eof`, ends its input instead
+        /// (Ctrl+D).
+        #[qinvokable]
+        #[cxx_name = "sendInput"]
+        fn send_input(self: Pin<&mut Self>, text: &QString, eof: bool);
+
+        /// The loaded program's path; empty without one.
+        #[cxx_name = "executablePath"]
+        fn executable_path(self: &Self) -> QString;
+
+        /// The debugged process's id, or 0 without a process.
+        #[cxx_name = "processId"]
+        fn process_id(self: &Self) -> u32;
+
+        /// The arguments the program starts with, quoted as a shell would need them.
+        #[cxx_name = "programArguments"]
+        fn program_arguments(self: &Self) -> QString;
+
+        /// Changes them for the next start (x64dbg: File → Change Command Line).
+        #[qinvokable]
+        #[cxx_name = "setProgramArguments"]
+        fn set_program_arguments(self: Pin<&mut Self>, arguments: &QString);
 
         #[qinvokable]
         fn detach(self: Pin<&mut Self>);
@@ -567,6 +613,14 @@ pub mod qobject {
         #[cxx_name = "hexByteCount"]
         fn hex_byte_count(self: &Self, hex: &QString) -> i32;
 
+        /// Evaluates an x64dbg expression now, waiting up to a second for gdb.
+        #[cxx_name = "evaluateExpression"]
+        fn evaluate_expression(self: &Self, expression: &QString) -> Evaluation;
+
+        /// Why `pattern` is not a byte pattern for Find Pattern; empty if it is one.
+        #[cxx_name = "patternError"]
+        fn pattern_error(self: &Self, pattern: &QString) -> QString;
+
         #[cxx_name = "previousInstruction"]
         fn previous_instruction(self: &Self, address: u64) -> u64;
 
@@ -590,7 +644,7 @@ pub mod qobject {
 }
 
 use qobject::{
-    AnnotationRow, BreakpointRow, DisasmRow, Encoding, FrameRow, GraphBlock, HandleRow, MapRow, ModuleRow, PatchRow,
+    AnnotationRow, BreakpointRow, DisasmRow, Encoding, Evaluation, FrameRow, GraphBlock, HandleRow, MapRow, ModuleRow, PatchRow,
     PluginRow, PluginStatRow, ProcessRow, ReferenceRow, RegisterRow, SignalRow, StackRow, SymbolRow, ThreadRow, TraceRow,
 };
 
@@ -772,6 +826,27 @@ impl qobject::DebugSession {
     }
 }
 
+/// Says once, at the start, what will not work with this gdb and these tools.
+async fn report_missing_tools(debugger: &Debugger, thread: &Thread) {
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+    if REPORTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if debugger.gdb().console_quiet("python print(1)").await.is_err() {
+        log_later(
+            thread,
+            "This GDB has no Python, so the anti-debug plugins are unavailable and breakpoints in libraries are \
+             armed only at the next pause after the library loads.",
+        );
+    }
+    let in_path = |tool: &str| {
+        std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(tool).is_file()))
+    };
+    if !in_path("as") {
+        log_later(thread, "GNU as was not found, so assembling (Space) will not work. Install binutils to use it.");
+    }
+}
+
 /// Starts gdb and passes its events to the window until it exits. Returns the debugger whose gdb
 /// exited, or None if gdb could not be started or the session is going away.
 async fn run_gdb(
@@ -781,13 +856,28 @@ async fn run_gdb(
     reload: Option<(std::path::PathBuf, Vec<String>)>,
 ) -> Option<Arc<Debugger>> {
     let (thread, views, plugins) = (thread.clone(), views.clone(), plugins.clone());
-    let (debugger, mut events) = match Debugger::spawn(GdbOptions::default()).await {
+    let options = GdbOptions::default();
+    let (debugger, mut events) = match Debugger::spawn(options.clone()).await {
         Ok(pair) => pair,
         Err(e) => {
-            log_later(&thread, format!("Failed to start gdb: {e}"));
+            let reason = match &e {
+                DebugError::Mi(cutegdb_mi::MiError::Io(io)) if io.kind() == std::io::ErrorKind::NotFound => {
+                    "it is not installed".to_owned()
+                }
+                other => other.to_string(),
+            };
+            let message = format!(
+                "cutegdb could not start {}: {reason}.\n\nInstall GDB (Debian, Ubuntu and Kali: sudo apt install gdb, \
+                 or gdb-multiarch for other architectures), or set CUTEGDB_GDB to the GDB to use, then start \
+                 cutegdb again.",
+                options.program
+            );
+            log_later(&thread, message.replace("\n\n", " "));
+            let _ = thread.queue(move |obj| obj.gdb_failed(QString::from(message.as_str())));
             return None;
         }
     };
+    report_missing_tools(&debugger, &thread).await;
     let version = debugger
         .gdb()
         .console_quiet("show version")
@@ -814,7 +904,34 @@ async fn run_gdb(
             }
         });
     }
-    while let Some(event) = events.recv().await {
+    // An event taken while collecting program output, to be handled next.
+    let mut next: Option<DebugEvent> = None;
+    loop {
+        let event = match next.take() {
+            Some(event) => event,
+            None => match events.recv().await {
+                Some(event) => event,
+                None => break,
+            },
+        };
+        // Lines that are already waiting go to the window together: one update per line made a
+        // program that prints a lot freeze the window.
+        if let DebugEvent::Output(first) = event {
+            let mut lines = vec![first];
+            while lines.len() < 5000 {
+                match events.try_recv() {
+                    Ok(DebugEvent::Output(line)) => lines.push(line),
+                    Ok(other) => {
+                        next = Some(other);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            let text = lines.join("\n");
+            let _ = thread.queue(move |obj| obj.program_output(QString::from(text.as_str())));
+            continue;
+        }
         let gdb_exited = matches!(event, DebugEvent::GdbExited);
         match &event {
             DebugEvent::Paused(snapshot) => {
@@ -844,7 +961,8 @@ async fn run_gdb(
             _ => {}
         }
         let _ = thread.queue(move |obj| match event {
-            DebugEvent::Log(text) | DebugEvent::Output(text) => obj.log_message(QString::from(text.as_str())),
+            DebugEvent::Log(text) => obj.log_message(QString::from(text.as_str())),
+            DebugEvent::Output(text) => obj.program_output(QString::from(text.as_str())),
             DebugEvent::State(state) => obj.state_changed(state_code(state)),
             DebugEvent::Paused(snapshot) => obj.paused(snapshot.pc),
             DebugEvent::SymbolsChanged => obj.symbols_changed(),
@@ -1056,6 +1174,35 @@ impl qobject::DebugSession {
                 error: String::new(),
             },
             Err(e) => failed(e.to_string()),
+        }
+    }
+
+    fn evaluate_expression(&self, expression: &QString) -> Evaluation {
+        let failed = |text: String| Evaluation { ok: false, value: 0, text };
+        let Some(debugger) = self.rust().debugger.clone() else { return failed("gdb is not running".into()) };
+        let text = expression.to_string();
+        if text.trim().is_empty() {
+            return failed(String::new());
+        }
+        let resolver = SessionResolver::new(&debugger);
+        let evaluated = self.rust().runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(1), evaluate(&debugger, &resolver, &text)).await
+        });
+        match evaluated {
+            Ok(Ok(value)) => {
+                let arch = debugger.arch().unwrap_or(Arch::X86_64);
+                let label = display_label(&debugger.symbols(), &debugger.database(), value);
+                Evaluation { ok: true, value, text: format!("{} {label}", arch.format_address(value)).trim_end().to_owned() }
+            }
+            Ok(Err(e)) => failed(e),
+            Err(_) => failed("gdb did not answer in time".into()),
+        }
+    }
+
+    fn pattern_error(&self, pattern: &QString) -> QString {
+        match Pattern::parse(&pattern.to_string()) {
+            Ok(_) => QString::default(),
+            Err(e) => QString::from(e.as_str()),
         }
     }
 
@@ -1498,6 +1645,16 @@ impl qobject::DebugSession {
         self.spawn_action(move |d| async move { d.restore_patch(address).await.map(|_| ()) });
     }
 
+    fn restore_patches(self: Pin<&mut Self>, start: u64, length: u64) {
+        let thread = self.qt_thread();
+        self.spawn_action(move |d| async move {
+            let restored = d.restore_patches(start..start.saturating_add(length)).await?;
+            let at = d.arch().unwrap_or(Arch::X86_64).format_address(start);
+            log_later(&thread, format!("Restored {restored} patched byte(s) at {at}"));
+            Ok(())
+        });
+    }
+
     fn export_patches(self: Pin<&mut Self>, path: &QString) {
         let path = path.to_string();
         let thread = self.qt_thread();
@@ -1827,6 +1984,38 @@ impl qobject::DebugSession {
 
     fn attach(self: Pin<&mut Self>, pid: u32) {
         self.spawn_action(move |d| async move { d.attach(pid).await });
+    }
+
+    fn send_input(self: Pin<&mut Self>, text: &QString, eof: bool) {
+        let thread = self.qt_thread();
+        let Some(debugger) = self.rust().debugger.clone() else { return log_later(&thread, "gdb is not running") };
+        if !matches!(debugger.state(), DebugState::Running | DebugState::Paused) {
+            return log_later(&thread, "The program is not running, so it can't take input");
+        }
+        // The terminal echoes what is typed, so it shows in the log like a console would.
+        let bytes = if eof { vec![0x04] } else { format!("{}\n", text).into_bytes() };
+        if let Err(e) = debugger.write_input(&bytes) {
+            log_later(&thread, format!("Failed to send input to the program: {e}"));
+        }
+    }
+
+    fn executable_path(&self) -> QString {
+        let path = self.rust().debugger.as_ref().and_then(|d| d.executable()).unwrap_or_default();
+        QString::from(path.to_string_lossy().as_ref())
+    }
+
+    fn process_id(&self) -> u32 {
+        self.rust().debugger.as_ref().and_then(|d| d.pid()).unwrap_or(0)
+    }
+
+    fn program_arguments(&self) -> QString {
+        let args = self.rust().debugger.as_ref().map(|d| d.program_args()).unwrap_or_default();
+        QString::from(join_program_arguments(&args).as_str())
+    }
+
+    fn set_program_arguments(self: Pin<&mut Self>, arguments: &QString) {
+        let args = split_program_arguments(&arguments.to_string());
+        self.spawn_action(move |d| async move { d.set_program_args(&args).await });
     }
 
     fn detach(self: Pin<&mut Self>) {

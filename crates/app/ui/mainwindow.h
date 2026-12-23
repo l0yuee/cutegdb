@@ -18,8 +18,9 @@ public:
     explicit MainWindow(QWidget* parent = nullptr);
     ~MainWindow() override;
 
-    // Opens and starts debugging `path` (x64dbg: File → Open), once gdb is ready.
-    void openExecutable(const QString& path);
+    // Opens and starts debugging `path` (x64dbg: File → Open), once gdb is ready. A bare name is
+    // looked up in PATH. Without `argumentsGiven`, the arguments last used for the program apply.
+    void openExecutable(const QString& path, const QStringList& arguments = {}, bool argumentsGiven = false);
     // Runs to the entry breakpoint, saves a screenshot of the CPU tab to `screenshotPath` and exits.
     void runSmokeTest(const QString& screenshotPath);
     // Key sequences bound to more than one action or menu mnemonic, as "key: owner, owner".
@@ -36,8 +37,15 @@ private:
     QAction* addAction(QMenu* menu, const QString& text, const char* shortcutId);
     void showTab(QWidget* tab);
     void setDebugState(int state);
+    void updateTitle();
     void appendLog(const QString& text);
+    void appendOutput(const QString& text);
+    void flushLog();
+    void findInLog(bool backward);
+    void saveLog();
     void openFileDialog();
+    void changeCommandLine();
+    QWidget* createLogTab();
     void askGotoExpression(int view);
     void onGotoRequested(int view, std::uint64_t address);
     void editBreakpoint(std::uint64_t address);
@@ -67,6 +75,12 @@ private:
     class QComboBox* m_commandType;
     QTabWidget* m_tabs;
     QPlainTextEdit* m_log;
+    QLineEdit* m_input;
+    QWidget* m_logFindRow = nullptr;
+    QLineEdit* m_logFind = nullptr;
+    // Log text waiting to be added, with whether the program wrote it; added together by a timer.
+    QList<QPair<QString, bool>> m_pendingLog;
+    class QTimer* m_logTimer = nullptr;
     QLineEdit* m_command;
     QStringList m_history;
     int m_historyIndex = 0;
@@ -76,5 +90,6 @@ private:
     QLabel* m_messageLabel;
     QList<class QAction*> m_pluginActions;
     QString m_gdbVersion;
+    bool m_gdbReady = false;
     QString m_pendingExecutable;
 };

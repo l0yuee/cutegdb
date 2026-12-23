@@ -35,7 +35,14 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QMenuBar>
+#include <QFile>
 #include <QPlainTextEdit>
+#include <QScrollBar>
+#include <QTextBlock>
+#include <QTextCursor>
+#include <QTextDocument>
+#include <QRegularExpression>
+#include <QStandardPaths>
 #include <QStatusBar>
 #include <QTabWidget>
 #include <QTimer>
@@ -56,6 +63,23 @@ void traceAction(const char* name)
         std::printf("[action] %s\n", name);
         std::fflush(stdout);
     }
+}
+
+// Quotes an argument the way the session splits them again: 'it'\''s'.
+QString quoteArgument(const QString& argument)
+{
+    static const QRegularExpression plain(QStringLiteral("^[A-Za-z0-9_./=:,+@%-]+$"));
+    if (plain.match(argument).hasMatch())
+        return argument;
+    QString quoted = argument;
+    quoted.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
+    return QLatin1Char('\'') + quoted + QLatin1Char('\'');
+}
+
+// The settings key under which a program's arguments are remembered.
+QString argumentsKey(const QString& program)
+{
+    return QStringLiteral("arguments/") + QString::fromLatin1(program.toUtf8().toPercentEncoding());
 }
 
 QWidget* placeholderTab(const QString& name)
@@ -80,11 +104,28 @@ MainWindow::MainWindow(QWidget* parent)
     createStatusBar();
 
     connect(m_session, &DebugSession::logMessage, this, &MainWindow::appendLog);
+    connect(m_session, &DebugSession::programOutput, this, &MainWindow::appendOutput);
     connect(m_session, &DebugSession::stateChanged, this, &MainWindow::setDebugState);
-    connect(m_session, &DebugSession::gdbReady, this, [this](QString version) { m_gdbVersion = version; });
+    // From what was actually loaded and started, not from what was asked for.
+    connect(m_session, &DebugSession::stateChanged, this, &MainWindow::updateTitle);
+    connect(m_session, &DebugSession::symbolsChanged, this, &MainWindow::updateTitle);
+    connect(m_session, &DebugSession::paused, this, &MainWindow::updateTitle);
+    connect(m_session, &DebugSession::gdbReady, this, [this](QString version) {
+        m_gdbVersion = version;
+        m_gdbReady = true;
+    });
+    connect(m_session, &DebugSession::gdbFailed, this, [this](const QString& message) {
+        QString text = message;
+        if (!m_pendingExecutable.isEmpty())
+            text += QStringLiteral("\n\n") + tr("%1 was not opened.").arg(m_pendingExecutable);
+        QMessageBox::critical(this, tr("GDB is missing"), text);
+    });
     connect(m_session, &DebugSession::paused, this, [this](std::uint64_t) { showTab(m_cpu); });
     connect(m_session, &DebugSession::gotoRequested, this, &MainWindow::onGotoRequested);
-    connect(m_session, &DebugSession::clearLogRequested, m_log, &QPlainTextEdit::clear);
+    connect(m_session, &DebugSession::clearLogRequested, this, [this] {
+        m_pendingLog.clear();
+        m_log->clear();
+    });
     connect(m_cpu, &CpuWidget::gotoExpressionRequested, this, &MainWindow::askGotoExpression);
 
     QSettings settings;
@@ -107,15 +148,9 @@ void MainWindow::createTabs()
     m_cpu = new CpuWidget(m_session);
     m_cpu->setObjectName(QStringLiteral("CPU"));
 
-    m_log = new QPlainTextEdit;
-    m_log->setObjectName(QStringLiteral("Log"));
-    m_log->setReadOnly(true);
-    m_log->setFont(theme::monospaceFont());
-    m_log->setMaximumBlockCount(100000);
-
     // Same order as x64dbg's main tab bar.
     m_tabs->addTab(m_cpu, tr("CPU"));
-    m_tabs->addTab(m_log, tr("Log"));
+    m_tabs->addTab(createLogTab(), tr("Log"));
     m_tabs->addTab(placeholderTab(QStringLiteral("Notes")), tr("Notes"));
     const auto named = [](QWidget* widget, const char* name) {
         widget->setObjectName(QString::fromLatin1(name));
@@ -187,6 +222,123 @@ void MainWindow::createTabs()
     setCentralWidget(m_tabs);
 }
 
+QWidget* MainWindow::createLogTab()
+{
+    auto* tab = new QWidget;
+    tab->setObjectName(QStringLiteral("Log"));
+    m_log = new QPlainTextEdit;
+    m_log->setObjectName(QStringLiteral("LogText"));
+    m_log->setReadOnly(true);
+    m_log->setFont(theme::monospaceFont());
+    m_log->setMaximumBlockCount(100000);
+    m_log->setUndoRedoEnabled(false);
+    // The same colours as the CPU views, also on a dark desktop.
+    QPalette colors = m_log->palette();
+    colors.setColor(QPalette::Base, theme::Background);
+    colors.setColor(QPalette::Text, theme::Text);
+    colors.setColor(QPalette::Highlight, theme::Selection);
+    colors.setColor(QPalette::HighlightedText, theme::Text);
+    m_log->setPalette(colors);
+    m_logTimer = new QTimer(this);
+    m_logTimer->setSingleShot(true);
+    m_logTimer->setInterval(30);
+    connect(m_logTimer, &QTimer::timeout, this, &MainWindow::flushLog);
+
+    m_log->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_log, &QWidget::customContextMenuRequested, this, [this](const QPoint& at) {
+        QMenu* menu = m_log->createStandardContextMenu();
+        menu->addSeparator();
+        connect(menu->addAction(tr("&Find...")), &QAction::triggered, this, [this] {
+            m_logFindRow->show();
+            m_logFind->setFocus();
+            m_logFind->selectAll();
+        });
+        connect(menu->addAction(tr("&Save...")), &QAction::triggered, this, &MainWindow::saveLog);
+        connect(menu->addAction(tr("C&lear")), &QAction::triggered, m_log, &QPlainTextEdit::clear);
+        menu->exec(m_log->mapToGlobal(at));
+        delete menu;
+    });
+
+    // Find bar: Ctrl+F opens it, Enter finds the next match, Shift+Enter the previous, Esc closes.
+    m_logFindRow = new QWidget;
+    m_logFind = new QLineEdit;
+    m_logFind->setPlaceholderText(tr("Find in the log"));
+    auto* findNext = new QPushButton(tr("Next"));
+    auto* findPrevious = new QPushButton(tr("Previous"));
+    auto* findClose = new QPushButton(tr("Close"));
+    for (QPushButton* button : {findNext, findPrevious, findClose})
+        button->setAutoDefault(false);
+    auto* findLayout = new QHBoxLayout(m_logFindRow);
+    findLayout->setContentsMargins(4, 2, 4, 2);
+    findLayout->addWidget(new QLabel(tr("Find:")));
+    findLayout->addWidget(m_logFind, 1);
+    findLayout->addWidget(findNext);
+    findLayout->addWidget(findPrevious);
+    findLayout->addWidget(findClose);
+    m_logFindRow->hide();
+    connect(m_logFind, &QLineEdit::returnPressed, this, [this] {
+        findInLog(QApplication::keyboardModifiers() & Qt::ShiftModifier);
+    });
+    connect(findNext, &QPushButton::clicked, this, [this] { findInLog(false); });
+    connect(findPrevious, &QPushButton::clicked, this, [this] { findInLog(true); });
+    connect(findClose, &QPushButton::clicked, m_logFindRow, &QWidget::hide);
+    auto* closeFind = new QAction(m_logFindRow);
+    closeFind->setShortcut(Qt::Key_Escape);
+    closeFind->setShortcutContext(Qt::WidgetWithChildrenShortcut);
+    connect(closeFind, &QAction::triggered, this, [this] {
+        m_logFindRow->hide();
+        m_log->setFocus();
+    });
+    m_logFindRow->addAction(closeFind);
+    auto* openFind = new QAction(tab);
+    openFind->setShortcut(QKeySequence::Find);
+    openFind->setShortcutContext(Qt::WidgetWithChildrenShortcut);
+    connect(openFind, &QAction::triggered, this, [this] {
+        m_logFindRow->show();
+        m_logFind->setFocus();
+        m_logFind->selectAll();
+    });
+    tab->addAction(openFind);
+
+    // The program's terminal: what is typed here is its input, as in a console window.
+    m_input = new QLineEdit;
+    m_input->setObjectName(QStringLiteral("ProgramInput"));
+    m_input->setFont(theme::monospaceFont());
+    m_input->setPlaceholderText(tr("Input for the program; Enter sends the line"));
+    // No mnemonic: every free Alt+letter is one of x64dbg's view shortcuts.
+    auto* eof = new QPushButton(tr("Send EOF"));
+    eof->setToolTip(tr("Ends the program's input (Ctrl+D in the input line, as in a terminal)"));
+    auto* eofKey = new QAction(m_input);
+    eofKey->setShortcut(QKeySequence(QStringLiteral("Ctrl+D")));
+    eofKey->setShortcutContext(Qt::WidgetShortcut);
+    m_input->addAction(eofKey);
+    connect(eofKey, &QAction::triggered, eof, &QPushButton::click);
+    connect(m_input, &QLineEdit::returnPressed, this, [this] {
+        traceAction("Program input");
+        m_session->sendInput(m_input->text(), false);
+        m_input->clear();
+    });
+    connect(eof, &QPushButton::clicked, this, [this] {
+        traceAction("Send EOF");
+        m_session->sendInput(QString(), true);
+    });
+    auto* inputRow = new QHBoxLayout;
+    inputRow->setContentsMargins(4, 2, 4, 2);
+    inputRow->addWidget(new QLabel(tr("Program input:")));
+    inputRow->addWidget(m_input, 1);
+    inputRow->addWidget(eof);
+
+    auto* layout = new QVBoxLayout(tab);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+    // The log is read-only: Alt+L puts the cursor in the input line, ready to type.
+    tab->setFocusProxy(m_input);
+    layout->addWidget(m_logFindRow);
+    layout->addWidget(m_log, 1);
+    layout->addLayout(inputRow);
+    return tab;
+}
+
 QAction* MainWindow::addAction(QMenu* menu, const QString& text, const char* shortcutId)
 {
     QAction* action = menu->addAction(text);
@@ -213,6 +365,8 @@ void MainWindow::createMenus()
     });
     connect(addAction(file, tr("Connect to &remote target..."), nullptr), &QAction::triggered, this,
         &MainWindow::showRemoteDialog);
+    connect(addAction(file, tr("Change Command &Line..."), nullptr), &QAction::triggered, this,
+        &MainWindow::changeCommandLine);
     file->addSeparator();
     connect(addAction(file, tr("E&xit"), "FileExit"), &QAction::triggered, this, &QWidget::close);
 
@@ -314,7 +468,8 @@ void MainWindow::createPluginsMenu()
                             menu->addMenu(tr("Debugger &integration"))};
     for (const PluginRow& row : m_session->pluginCatalog()) {
         QMenu* parent = categories[(row.category >= 0 && row.category <= 2) ? row.category : 0];
-        QString label = qs(row.name);
+        // A plain & would be taken as a mnemonic ("procfs & environment cloak").
+        QString label = qs(row.name).replace(QLatin1Char('&'), QStringLiteral("&&"));
         if (row.best_effort)
             label += tr(" (best-effort)");
         QAction* action = parent->addAction(label);
@@ -327,6 +482,9 @@ void MainWindow::createPluginsMenu()
     }
     for (QMenu* category : categories) {
         category->setToolTipsVisible(true);
+        // Not for a single plugin.
+        if (category->actions().size() < 2)
+            continue;
         category->addSeparator();
         connect(category->addAction(tr("Enable all")), &QAction::triggered, this, [category] {
             for (QAction* a : category->actions())
@@ -506,6 +664,17 @@ void MainWindow::setDebugState(int state)
     m_stateLabel->setStyleSheet(QStringLiteral("QLabel { background-color: %1; color: black; padding: 0 6px; }").arg(color));
 }
 
+void MainWindow::updateTitle()
+{
+    QString title = QStringLiteral("cutegdb");
+    const QString program = m_session->executablePath();
+    if (!program.isEmpty())
+        title += QStringLiteral(" - ") + QFileInfo(program).fileName();
+    if (const std::uint32_t pid = m_session->processId())
+        title += tr(" - PID: %1").arg(pid);
+    setWindowTitle(title);
+}
+
 void MainWindow::appendLog(const QString& text)
 {
     static const bool echo = qEnvironmentVariableIsSet("CUTEGDB_UI_LOG");
@@ -513,10 +682,77 @@ void MainWindow::appendLog(const QString& text)
         std::printf("%s\n", qPrintable(text));
         std::fflush(stdout);
     }
-    m_log->appendPlainText(text);
+    m_pendingLog.append({text, false});
+    if (!m_logTimer->isActive())
+        m_logTimer->start();
+    // The status bar shows cutegdb's messages; the program's output stays in the log.
     const QString last = text.section(QLatin1Char('\n'), -1).trimmed();
     if (!last.isEmpty())
         m_messageLabel->setText(last);
+}
+
+void MainWindow::appendOutput(const QString& text)
+{
+    static const bool echo = qEnvironmentVariableIsSet("CUTEGDB_UI_LOG");
+    if (echo) {
+        std::printf("%s\n", qPrintable(text));
+        std::fflush(stdout);
+    }
+    m_pendingLog.append({text, true});
+    if (!m_logTimer->isActive())
+        m_logTimer->start();
+}
+
+void MainWindow::flushLog()
+{
+    if (m_pendingLog.isEmpty())
+        return;
+    // Kept at the end only if it was there: someone reading further up is not pulled down.
+    QScrollBar* bar = m_log->verticalScrollBar();
+    const bool atEnd = bar->value() == bar->maximum();
+    QTextCharFormat message;
+    message.setForeground(theme::Text);
+    QTextCharFormat output;
+    output.setForeground(theme::ProgramOutput);
+    QTextCursor cursor(m_log->document());
+    cursor.beginEditBlock();
+    for (const auto& [text, fromProgram] : std::as_const(m_pendingLog)) {
+        cursor.movePosition(QTextCursor::End);
+        if (!m_log->document()->isEmpty())
+            cursor.insertBlock();
+        cursor.insertText(text, fromProgram ? output : message);
+    }
+    cursor.endEditBlock();
+    m_pendingLog.clear();
+    if (atEnd)
+        bar->setValue(bar->maximum());
+}
+
+void MainWindow::findInLog(bool backward)
+{
+    const QString text = m_logFind->text();
+    if (text.isEmpty())
+        return;
+    const QTextDocument::FindFlags flags = backward ? QTextDocument::FindBackward : QTextDocument::FindFlags();
+    if (!m_log->find(text, flags)) {
+        // From the other end, once.
+        const QTextCursor kept = m_log->textCursor();
+        m_log->moveCursor(backward ? QTextCursor::End : QTextCursor::Start);
+        if (!m_log->find(text, flags)) {
+            m_log->setTextCursor(kept);
+            m_messageLabel->setText(tr("\"%1\" is not in the log").arg(text));
+        }
+    }
+}
+
+void MainWindow::saveLog()
+{
+    const QString path = QFileDialog::getSaveFileName(this, tr("Save log"), QStringLiteral("cutegdb-log.txt"));
+    if (path.isEmpty())
+        return;
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text) || file.write(m_log->toPlainText().toUtf8()) < 0)
+        QMessageBox::warning(this, tr("Save log"), tr("Could not write %1: %2").arg(path, file.errorString()));
 }
 
 void MainWindow::openFileDialog()
@@ -526,18 +762,70 @@ void MainWindow::openFileDialog()
         openExecutable(path);
 }
 
-void MainWindow::openExecutable(const QString& path)
+void MainWindow::openExecutable(const QString& path, const QStringList& arguments, bool argumentsGiven)
 {
-    const QString absolute = QFileInfo(path).absoluteFilePath();
+    // A bare name that isn't in the current directory is a command, as in a shell.
+    QString found = path;
+    if (!path.contains(QLatin1Char('/')) && !QFileInfo::exists(path)) {
+        const QString inPath = QStandardPaths::findExecutable(path);
+        if (!inPath.isEmpty())
+            found = inPath;
+    }
+    const QString absolute = QFileInfo(found).absoluteFilePath();
     m_pendingExecutable = absolute;
-    auto load = [this, absolute] {
-        setWindowTitle(QStringLiteral("cutegdb - %1").arg(QFileInfo(absolute).fileName()));
-        m_session->openExecutable(absolute, QString());
+    QSettings settings;
+    QString argumentText;
+    if (argumentsGiven) {
+        QStringList quoted;
+        for (const QString& argument : arguments)
+            quoted << quoteArgument(argument);
+        argumentText = quoted.join(QLatin1Char(' '));
+        settings.setValue(argumentsKey(absolute), argumentText);
+    } else {
+        argumentText = settings.value(argumentsKey(absolute)).toString();
+    }
+    auto load = [this, absolute, argumentText] {
+        if (!argumentText.isEmpty())
+            appendLog(tr("Arguments: %1").arg(argumentText));
+        m_session->openExecutable(absolute, argumentText);
     };
-    if (m_gdbVersion.isEmpty())
+    if (!m_gdbReady)
         connect(m_session, &DebugSession::gdbReady, this, load, Qt::SingleShotConnection);
     else
         load();
+}
+
+void MainWindow::changeCommandLine()
+{
+    const QString program = m_session->executablePath();
+    if (program.isEmpty()) {
+        QMessageBox::information(this, tr("Change Command Line"), tr("Open a program first."));
+        return;
+    }
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Change Command Line"));
+    auto* arguments = new QLineEdit(m_session->programArguments());
+    arguments->setFont(theme::monospaceFont());
+    arguments->setMinimumWidth(520);
+    arguments->setPlaceholderText(tr("Arguments, quoted as in a shell: one 'two words'"));
+    auto* form = new QFormLayout;
+    auto* programLabel = new QLabel(program);
+    programLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    form->addRow(tr("Program:"), programLabel);
+    form->addRow(tr("Arguments:"), arguments);
+    auto* note = new QLabel(tr("They apply the next time the program starts (Ctrl+F2 restarts it)."));
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    auto* layout = new QVBoxLayout(&dialog);
+    layout->addLayout(form);
+    layout->addWidget(note);
+    layout->addWidget(buttons);
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+    traceAction("Change command line");
+    QSettings().setValue(argumentsKey(program), arguments->text().trimmed());
+    m_session->setProgramArguments(arguments->text());
 }
 
 void MainWindow::askGotoExpression(int view)
@@ -547,11 +835,44 @@ void MainWindow::askGotoExpression(int view)
         QT_TR_NOOP("Enter expression to follow in Dump..."),
         QT_TR_NOOP("Enter expression to follow in Stack..."),
     };
-    bool ok = false;
-    const QString expression = QInputDialog::getText(this, tr(titles[qBound(0, view, 2)]), tr("Expression:"),
-        QLineEdit::Normal, QString(), &ok);
-    if (ok && !expression.trimmed().isEmpty())
-        m_session->evaluateGoto(view, expression);
+    // As in x64dbg, the value shows while typing, and a mistake keeps the dialog open.
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr(titles[qBound(0, view, 2)]));
+    auto* edit = new QLineEdit;
+    edit->setFont(theme::monospaceFont());
+    edit->setMinimumWidth(480);
+    auto* result = new QLabel;
+    result->setFont(theme::monospaceFont());
+    result->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    auto* layout = new QVBoxLayout(&dialog);
+    layout->addWidget(new QLabel(tr("Expression:")));
+    layout->addWidget(edit);
+    layout->addWidget(result);
+    layout->addWidget(buttons);
+    std::uint64_t address = 0;
+    const auto check = [this, edit, result, &address]() -> bool {
+        const Evaluation value = m_session->evaluateExpression(edit->text());
+        address = value.value;
+        result->setText(value.ok ? tr("Correct expression! -> %1").arg(qs(value.text))
+                                 : (value.text.empty() ? QString() : tr("Invalid: %1").arg(qs(value.text))));
+        return value.ok;
+    };
+    auto* typing = new QTimer(&dialog);
+    typing->setSingleShot(true);
+    typing->setInterval(200);
+    connect(typing, &QTimer::timeout, &dialog, [check] { check(); });
+    connect(edit, &QLineEdit::textChanged, typing, qOverload<>(&QTimer::start));
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [&dialog, check, typing] {
+        typing->stop();
+        if (check())
+            dialog.accept();
+    });
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+    traceAction("Go to");
+    onGotoRequested(view, address);
 }
 
 void MainWindow::onGotoRequested(int view, std::uint64_t address)
@@ -613,7 +934,7 @@ void MainWindow::showAttachDialog()
     layout->addWidget(table);
     layout->addWidget(buttons);
 
-    const auto refresh = [this, table, filter] {
+    const auto refresh = [this, table, filter, attachButton] {
         const QString text = filter->text().trimmed();
         QList<QStringList> rows;
         QList<std::uint64_t> keys;
@@ -625,9 +946,16 @@ void MainWindow::showAttachDialog()
             keys << row.pid;
         }
         table->setRows(rows, keys);
+        // Enter attaches to the first match, as soon as the filter leaves any.
+        if (table->currentRow() < 0 && table->rowCount() > 0)
+            table->setCurrentCell(0, 0);
+        attachButton->setEnabled(table->currentRow() >= 0);
     };
+    attachButton->setDefault(true);
     refresh();
     connect(filter, &QLineEdit::textChanged, &dialog, refresh);
+    connect(table, &QTableWidget::currentCellChanged, &dialog,
+        [table, attachButton] { attachButton->setEnabled(table->currentRow() >= 0); });
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     connect(attachButton, &QPushButton::clicked, &dialog, &QDialog::accept);
     connect(table, &TableView::rowActivated, &dialog, &QDialog::accept);
@@ -635,7 +963,6 @@ void MainWindow::showAttachDialog()
         return;
     traceAction("Attach");
     const auto pid = std::uint32_t(table->currentKey());
-    setWindowTitle(QStringLiteral("cutegdb - %1").arg(table->item(table->currentRow(), 1)->text()));
     m_session->attach(pid);
 }
 
@@ -643,8 +970,10 @@ void MainWindow::showRemoteDialog()
 {
     QDialog dialog(this);
     dialog.setWindowTitle(tr("Connect to remote target"));
-    auto* address = new QLineEdit(QStringLiteral("localhost:1234"));
-    auto* executable = new QLineEdit;
+    QSettings settings;
+    auto* address = new QLineEdit(settings.value(QStringLiteral("remote/address"), QStringLiteral("localhost:1234")).toString());
+    address->setMinimumWidth(420);
+    auto* executable = new QLineEdit(settings.value(QStringLiteral("remote/executable")).toString());
     executable->setPlaceholderText(tr("Executable with symbols (optional)"));
     auto* browse = new QPushButton(tr("&Browse..."));
     auto* executableRow = new QHBoxLayout;
@@ -666,8 +995,8 @@ void MainWindow::showRemoteDialog()
     if (dialog.exec() != QDialog::Accepted || address->text().trimmed().isEmpty())
         return;
     traceAction("Connect remote");
-    if (!executable->text().trimmed().isEmpty())
-        setWindowTitle(QStringLiteral("cutegdb - %1").arg(QFileInfo(executable->text().trimmed()).fileName()));
+    settings.setValue(QStringLiteral("remote/address"), address->text().trimmed());
+    settings.setValue(QStringLiteral("remote/executable"), executable->text().trimmed());
     m_session->connectRemote(address->text(), executable->text());
 }
 
@@ -681,14 +1010,25 @@ void MainWindow::findPattern(std::uint64_t address)
     pattern->setMinimumWidth(420);
     auto* scope = new QComboBox;
     scope->addItems({tr("Current module"), tr("Entire memory")});
+    auto* problem = new QLabel;
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     auto* layout = new QVBoxLayout(&dialog);
     layout->addWidget(pattern);
+    layout->addWidget(problem);
     layout->addWidget(scope);
     layout->addWidget(buttons);
-    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    const auto check = [this, pattern, problem]() -> bool {
+        const QString error = pattern->text().trimmed().isEmpty() ? QString() : m_session->patternError(pattern->text());
+        problem->setText(error);
+        return !pattern->text().trimmed().isEmpty() && error.isEmpty();
+    };
+    connect(pattern, &QLineEdit::textChanged, &dialog, [check] { check(); });
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [&dialog, check] {
+        if (check())
+            dialog.accept();
+    });
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    if (dialog.exec() != QDialog::Accepted || pattern->text().trimmed().isEmpty())
+    if (dialog.exec() != QDialog::Accepted)
         return;
     traceAction("Find pattern");
     m_session->searchPattern(address, pattern->text(), scope->currentIndex() == 1);
@@ -838,34 +1178,77 @@ void MainWindow::showPatches()
     traceAction("Patches");
     QDialog dialog(this);
     dialog.setWindowTitle(tr("Patches"));
-    dialog.resize(640, 400);
-    auto* table = new TableView({tr("Address"), tr("Module"), tr("Old"), tr("New")});
+    dialog.resize(760, 400);
+    auto* table = new TableView({tr("Address"), tr("Module"), tr("Size"), tr("Old"), tr("New")});
+    table->setSelectionMode(QAbstractItemView::ExtendedSelection);
     auto* restore = new QPushButton(tr("&Restore selected"));
+    auto* restoreAll = new QPushButton(tr("Restore &all"));
     auto* exportButton = new QPushButton(tr("&Export..."));
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close);
-    buttons->addButton(restore, QDialogButtonBox::ActionRole);
-    buttons->addButton(exportButton, QDialogButtonBox::ActionRole);
+    // Enter closes; restoring is never the default.
+    buttons->button(QDialogButtonBox::Close)->setDefault(true);
+    for (QPushButton* button : {restore, restoreAll, exportButton}) {
+        button->setAutoDefault(false);
+        buttons->addButton(button, QDialogButtonBox::ActionRole);
+    }
     auto* layout = new QVBoxLayout(&dialog);
     layout->addWidget(table);
     layout->addWidget(buttons);
 
-    const auto refresh = [this, table] {
+    // One row per patch: a run of patched bytes, which has to be restored as a whole.
+    auto sizes = std::make_shared<QMap<std::uint64_t, int>>();
+    const auto refresh = [this, table, sizes] {
+        QList<PatchRow> bytes;
+        for (const PatchRow& row : m_session->patchRows())
+            bytes << row;
+        std::sort(bytes.begin(), bytes.end(), [](const PatchRow& a, const PatchRow& b) { return a.address < b.address; });
+        const auto hexByte = [](std::uint8_t b) { return QStringLiteral("%1").arg(b, 2, 16, QLatin1Char('0')).toUpper(); };
         QList<QStringList> rows;
         QList<std::uint64_t> keys;
-        const auto hexByte = [](std::uint8_t b) { return QStringLiteral("%1").arg(b, 2, 16, QLatin1Char('0')).toUpper(); };
-        for (const PatchRow& row : m_session->patchRows()) {
-            rows << QStringList{m_session->formatAddress(row.address), qs(row.module), hexByte(row.original), hexByte(row.patched)};
-            keys << row.address;
+        sizes->clear();
+        for (qsizetype i = 0; i < bytes.size();) {
+            qsizetype end = i + 1;
+            while (end < bytes.size() && bytes[end].address == bytes[end - 1].address + 1
+                   && qs(bytes[end].module) == qs(bytes[i].module))
+                ++end;
+            QStringList before;
+            QStringList after;
+            for (qsizetype j = i; j < end; ++j) {
+                before << hexByte(bytes[j].original);
+                after << hexByte(bytes[j].patched);
+            }
+            rows << QStringList{m_session->formatAddress(bytes[i].address), qs(bytes[i].module),
+                QString::number(end - i), before.join(QLatin1Char(' ')), after.join(QLatin1Char(' '))};
+            keys << bytes[i].address;
+            sizes->insert(bytes[i].address, int(end - i));
+            i = end;
         }
         table->setRows(rows, keys);
+    };
+    const auto restorePatches = [this, &dialog, table, sizes](bool all) {
+        QList<std::uint64_t> starts;
+        if (all) {
+            starts = sizes->keys();
+        } else {
+            for (const QModelIndex& index : table->selectionModel()->selectedRows())
+                starts << table->item(index.row(), 0)->data(Qt::UserRole).toULongLong();
+        }
+        if (starts.isEmpty())
+            return;
+        const QString what = starts.size() == 1 ? tr("the patch at %1").arg(m_session->formatAddress(starts.first()))
+                                                : tr("%1 patches").arg(starts.size());
+        if (QMessageBox::question(&dialog, tr("Restore"), tr("Write back the original bytes of %1?").arg(what))
+            != QMessageBox::Yes)
+            return;
+        traceAction("Restore patches");
+        for (const std::uint64_t start : starts)
+            m_session->restorePatches(start, std::uint64_t(sizes->value(start, 1)));
     };
     refresh();
     connect(m_session, &DebugSession::memoryChanged, &dialog, refresh);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    connect(restore, &QPushButton::clicked, &dialog, [this, table] {
-        if (table->currentKey() != TableView::NoKey)
-            m_session->restorePatch(table->currentKey());
-    });
+    connect(restore, &QPushButton::clicked, &dialog, [restorePatches] { restorePatches(false); });
+    connect(restoreAll, &QPushButton::clicked, &dialog, [restorePatches] { restorePatches(true); });
     connect(exportButton, &QPushButton::clicked, &dialog, [this, &dialog] {
         const QString path = QFileDialog::getSaveFileName(&dialog, tr("Save patched file"));
         if (!path.isEmpty())
@@ -881,12 +1264,19 @@ void MainWindow::showPatches()
 void MainWindow::showAnnotations(int kind)
 {
     static const char* titles[] = {QT_TR_NOOP("Comments"), QT_TR_NOOP("Labels"), QT_TR_NOOP("Bookmarks")};
+    kind = qBound(0, kind, 2);
     QDialog dialog(this);
-    dialog.setWindowTitle(tr(titles[qBound(0, kind, 2)]));
+    dialog.setWindowTitle(tr(titles[kind]));
     dialog.resize(640, 400);
-    auto* table = new TableView({tr("Address"), tr("Module"), kind == 2 ? tr("Label") : tr("Text")});
+    // A bookmark has no text of its own; its row shows the label of its address.
+    auto* table = new TableView({tr("Address"), tr("Module"), kind == 0 ? tr("Comment") : tr("Label")});
+    auto* remove = new QPushButton(tr("&Delete"));
+    remove->setAutoDefault(false);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+    buttons->addButton(remove, QDialogButtonBox::ActionRole);
     auto* layout = new QVBoxLayout(&dialog);
     layout->addWidget(table);
+    layout->addWidget(buttons);
     const auto refresh = [this, table, kind] {
         QList<QStringList> rows;
         QList<std::uint64_t> keys;
@@ -896,8 +1286,22 @@ void MainWindow::showAnnotations(int kind)
         }
         table->setRows(rows, keys);
     };
+    const auto removeCurrent = [this, table, kind](std::uint64_t address) {
+        if (address == TableView::NoKey)
+            return;
+        traceAction("Delete annotation");
+        if (kind == 0)
+            m_session->setComment(address, QString());
+        else if (kind == 1)
+            m_session->setLabel(address, QString());
+        else
+            m_session->toggleBookmark(address);
+    };
+    table->addRowAction(QKeySequence::Delete, tr("Delete"), removeCurrent);
     refresh();
     connect(m_session, &DebugSession::memoryChanged, &dialog, refresh);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(remove, &QPushButton::clicked, &dialog, [table, removeCurrent] { removeCurrent(table->currentKey()); });
     connect(table, &TableView::rowActivated, &dialog, [this, &dialog](std::uint64_t address) {
         dialog.accept();
         onGotoRequested(CpuWidget::Disassembly, address);
@@ -934,7 +1338,7 @@ void MainWindow::editBreakpoint(std::uint64_t address)
     layout->addLayout(form);
     layout->addWidget(note);
     layout->addWidget(buttons);
-    dialog.resize(460, dialog.sizeHint().height());
+    dialog.resize(qMax(560, dialog.sizeHint().width()), dialog.sizeHint().height());
     if (dialog.exec() != QDialog::Accepted)
         return;
     traceAction("Edit breakpoint");
