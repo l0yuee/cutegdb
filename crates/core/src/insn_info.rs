@@ -189,6 +189,123 @@ pub fn jump_taken(mnemonic: &str, flags: u64, count: Option<u64>) -> Option<bool
     })
 }
 
+/// What an automatic comment may look at.
+pub struct CommentContext<'a> {
+    pub arch: Arch,
+    /// Bytes at an address; `None` where they are not known (yet).
+    pub memory: &'a dyn Fn(u64, usize) -> Vec<Option<u8>>,
+    /// A label for an address where a symbol or user label starts (`hello.main`).
+    pub symbol: &'a dyn Fn(u64) -> Option<String>,
+}
+
+/// How many bytes a string in a comment may span.
+pub const MAX_STRING_BYTES: usize = 512;
+
+/// x64dbg's automatic comment for an instruction: the string (`"x=%d\n"`), symbol (`hello.main`)
+/// or import (`&libc.puts`) one of its operands refers to.
+pub fn auto_comment(insn: &Instruction, ctx: &CommentContext) -> Option<String> {
+    referenced_addresses(insn, ctx.arch).into_iter().find_map(|(address, loaded)| describe_reference(address, loaded, ctx))
+}
+
+/// Addresses an instruction names outright (rip-relative or absolute memory operands and
+/// immediates other than its branch destination), each with whether it reads what is there.
+fn referenced_addresses(insn: &Instruction, arch: Arch) -> Vec<(u64, bool)> {
+    let mnemonic = base_mnemonic(&insn.mnemonic);
+    let next = insn.address.wrapping_add(insn.len() as u64);
+    let (no_register, no_memory, no_label) = (|_: &str| None, |_: u64, _: usize| None, |_: u64| None);
+    let ctx = InfoContext { arch, register: &no_register, memory: &no_memory, label: &no_label };
+    let address_only = mnemonic == "lea" || mnemonic == "nop" || mnemonic.starts_with("prefetch");
+    let mut found = Vec::new();
+    for part in split_top_level(&insn.operands) {
+        let part = part.trim();
+        if part.contains('[') {
+            if let Some(operand) = memory_operands(part).into_iter().next()
+                && let Some(address) = effective_address(operand.expression, next, &ctx)
+            {
+                found.push((address, !address_only));
+            }
+            continue;
+        }
+        let number = part.strip_prefix('#').unwrap_or(part);
+        let Some(value) = number.strip_prefix("0x").and_then(|hex| u64::from_str_radix(hex, 16).ok()) else { continue };
+        if insn.target == Some(value) {
+            continue;
+        }
+        // AArch64's `ldr x0, #0x4010` loads from that address.
+        let loaded = arch == Arch::AArch64 && mnemonic.starts_with("ldr");
+        found.push((value, loaded));
+    }
+    found
+}
+
+fn describe_reference(address: u64, loaded: bool, ctx: &CommentContext) -> Option<String> {
+    if let Some(symbol) = (ctx.symbol)(address) {
+        return Some(symbol);
+    }
+    if loaded {
+        let size = ctx.arch.pointer_size();
+        let bytes: Option<Vec<u8>> = (ctx.memory)(address, size).into_iter().collect();
+        let pointer = bytes.map(|bytes| bytes.iter().rev().fold(0u64, |acc, b| (acc << 8) | u64::from(*b)));
+        if let Some(symbol) = pointer.and_then(ctx.symbol) {
+            return Some(format!("&{symbol}"));
+        }
+    }
+    string_at(&(ctx.memory)(address, MAX_STRING_BYTES))
+}
+
+/// The text of a NUL-terminated string in `bytes`, quoted as x64dbg shows it: `"x=%d\n"`, or
+/// `L"..."` for UTF-16. `None` unless it is at least two printable characters, ending inside the
+/// known bytes or running past `MAX_STRING_BYTES` (then shown with `...`).
+pub fn string_at(bytes: &[Option<u8>]) -> Option<String> {
+    let known: Vec<u8> = bytes.iter().map_while(|b| *b).collect();
+    let printable = |c: char| !c.is_control() || matches!(c, '\n' | '\r' | '\t');
+    if known.len() >= 4 && known[1] == 0 && known[3] == 0 && known[0] != 0 && known[2] != 0 {
+        let units: Vec<u16> = known.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+        let end = units.iter().position(|&u| u == 0);
+        let complete = end.is_some();
+        if complete || known.len() >= MAX_STRING_BYTES {
+            let text = String::from_utf16(&units[..end.unwrap_or(units.len())]).ok()?;
+            if text.chars().count() >= 2 && text.chars().all(printable) {
+                return Some(quote("L", &text, complete));
+            }
+        }
+        return None;
+    }
+    let end = known.iter().position(|&b| b == 0);
+    let complete = end.is_some();
+    // It runs into bytes not read yet, or that can't be read: no telling where it ends.
+    if !complete && known.len() < MAX_STRING_BYTES {
+        return None;
+    }
+    let raw = &known[..end.unwrap_or(known.len())];
+    let text = match std::str::from_utf8(raw) {
+        Ok(text) => text,
+        // Cut in the middle of a character.
+        Err(e) if !complete && e.error_len().is_none() => std::str::from_utf8(&raw[..e.valid_up_to()]).ok()?,
+        Err(_) => return None,
+    };
+    (text.chars().count() >= 2 && text.chars().all(printable)).then(|| quote("", text, complete))
+}
+
+fn quote(prefix: &str, text: &str, complete: bool) -> String {
+    let mut quoted = format!("{prefix}\"");
+    for c in text.chars() {
+        match c {
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    if !complete {
+        quoted.push_str("...");
+    }
+    quoted
+}
+
 struct MemoryOperand<'a> {
     text: &'a str,
     size: Option<usize>,
@@ -330,6 +447,76 @@ fn subregister(arch: Arch, name: &str) -> Option<(String, u32, u64)> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    fn comment(insn: &Instruction, arch: Arch, memory: &HashMap<u64, Vec<u8>>, symbols: &[(u64, &str)]) -> Option<String> {
+        let read = |at: u64, len: usize| -> Vec<Option<u8>> {
+            (0..len as u64)
+                .map(|i| {
+                    let at = at + i;
+                    memory.iter().find_map(|(base, bytes)| at.checked_sub(*base).and_then(|o| bytes.get(o as usize).copied()))
+                })
+                .collect()
+        };
+        let symbol = |at: u64| symbols.iter().find(|(a, _)| *a == at).map(|(_, name)| (*name).to_owned());
+        auto_comment(insn, &CommentContext { arch, memory: &read, symbol: &symbol })
+    }
+
+    #[test]
+    fn operands_are_commented_with_strings_symbols_and_imports() {
+        let mut memory = HashMap::new();
+        memory.insert(0x2004, b"x=%d\n\0".to_vec());
+        memory.insert(0x3000, 0x7000u64.to_le_bytes().to_vec());
+        memory.insert(0x4000, b"w\0i\0d\0e\0\0\0".to_vec());
+        let symbols = [(0x1149, "hello.main"), (0x7000, "libc.puts"), (0x5000, "hello.counter")];
+        let at = |mnemonic: &str, operands: &str, kind, target| Instruction {
+            address: 0x1000,
+            bytes: vec![0; 7],
+            mnemonic: mnemonic.into(),
+            operands: operands.into(),
+            kind,
+            target,
+        };
+        // 0x1007 + 0xffd = 0x2004.
+        let lea = at("lea", "rdi, [rip + 0xffd]", InsnKind::Normal, None);
+        assert_eq!(comment(&lea, Arch::X86_64, &memory, &symbols).as_deref(), Some("\"x=%d\\n\""));
+        let lea_main = at("lea", "rdi, [rip + 0x142]", InsnKind::Normal, None);
+        assert_eq!(comment(&lea_main, Arch::X86_64, &memory, &symbols).as_deref(), Some("hello.main"));
+        let got = at("call", "qword ptr [rip + 0x1ff9]", InsnKind::Call, None);
+        assert_eq!(comment(&got, Arch::X86_64, &memory, &symbols).as_deref(), Some("&libc.puts"));
+        let load = at("mov", "eax, dword ptr [rip + 0x3ff9]", InsnKind::Normal, None);
+        assert_eq!(comment(&load, Arch::X86_64, &memory, &symbols).as_deref(), Some("hello.counter"));
+        let immediate = at("mov", "edi, 0x2004", InsnKind::Normal, None);
+        assert_eq!(comment(&immediate, Arch::X86, &memory, &symbols).as_deref(), Some("\"x=%d\\n\""));
+        let wide = at("push", "0x4000", InsnKind::Normal, None);
+        assert_eq!(comment(&wide, Arch::X86, &memory, &symbols).as_deref(), Some("L\"wide\""));
+        let adr = at("adr", "x0, #0x2004", InsnKind::Normal, None);
+        assert_eq!(comment(&adr, Arch::AArch64, &memory, &symbols).as_deref(), Some("\"x=%d\\n\""));
+        // The branch destination is named in the operands already; small numbers are not addresses.
+        let call = at("call", "0x1149", InsnKind::Call, Some(0x1149));
+        assert_eq!(comment(&call, Arch::X86_64, &memory, &symbols), None);
+        let small = at("mov", "eax, 0x10", InsnKind::Normal, None);
+        assert_eq!(comment(&small, Arch::X86_64, &memory, &symbols), None);
+        // Registers aren't known here.
+        let register = at("mov", "eax, dword ptr [rbx + 0x10]", InsnKind::Normal, None);
+        assert_eq!(comment(&register, Arch::X86_64, &memory, &symbols), None);
+    }
+
+    #[test]
+    fn only_whole_printable_strings_are_shown() {
+        let known = |bytes: &[u8]| bytes.iter().map(|&b| Some(b)).collect::<Vec<_>>();
+        assert_eq!(string_at(&known(b"say \"hi\"\t\\\0")).as_deref(), Some("\"say \\\"hi\\\"\\t\\\\\""));
+        assert_eq!(string_at(&known("héllo\0".as_bytes())).as_deref(), Some("\"héllo\""));
+        // Too short, binary, or running into memory not read yet.
+        assert_eq!(string_at(&known(b"a\0")), None);
+        assert_eq!(string_at(&known(b"\x04\x60\x55\x55\0")), None);
+        assert_eq!(string_at(&known(b"UH\x89\xe5\0")), None);
+        let mut unfinished = known(b"abc");
+        unfinished.push(None);
+        assert_eq!(string_at(&unfinished), None);
+        // Longer than the limit: cut, with an ellipsis.
+        let long = known(&[b'a'; MAX_STRING_BYTES]);
+        assert_eq!(string_at(&long), Some(format!("\"{}\"...", "a".repeat(MAX_STRING_BYTES))));
+    }
 
     fn insn(mnemonic: &str, operands: &str, kind: InsnKind, target: Option<u64>) -> Instruction {
         Instruction {

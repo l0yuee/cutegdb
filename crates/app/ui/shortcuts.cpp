@@ -9,12 +9,14 @@ struct ShortcutDef {
     const char* key;
 };
 
-// Only keys bound to an action: docs/usage.md lists the same table.
+// Only keys bound to an action: docs/usage.md lists the same table. Linux switches to a text
+// console on Ctrl+Alt+F1..F12, so x64dbg's keys of that form never arrive; each comes after a
+// Ctrl+Shift key that does.
 const ShortcutDef kDefaults[] = {
     // File
     {"FileOpen", "F3"},
     {"FileAttach", "Alt+A"},
-    {"FileDetach", "Ctrl+Alt+F2"},
+    {"FileDetach", "Ctrl+Shift+F2; Ctrl+Alt+F2"},
     {"FileExit", "Alt+X"},
     // View
     {"ViewCpu", "Alt+C"},
@@ -51,8 +53,8 @@ const ShortcutDef kDefaults[] = {
     {"DebugRtr", "Ctrl+F9"},
     {"DebugRtu", "Alt+F9"},
     {"DebugCommand", "Ctrl+Return"},
-    {"DebugTraceIntoConditional", "Ctrl+Alt+F7"},
-    {"DebugTraceOverConditional", "Ctrl+Alt+F8"},
+    {"DebugTraceIntoConditional", "Ctrl+Shift+F7; Ctrl+Alt+F7"},
+    {"DebugTraceOverConditional", "Ctrl+Shift+F8; Ctrl+Alt+F8"},
     // Options / Help
     {"OptionsTopmost", "Ctrl+F5"},
     {"HelpManual", "F1"},
@@ -60,12 +62,12 @@ const ShortcutDef kDefaults[] = {
 
 } // namespace
 
-QKeySequence shortcutFor(const char* id)
+QList<QKeySequence> shortcutsFor(const char* id)
 {
-    static const QHash<QString, QKeySequence> table = [] {
-        QHash<QString, QKeySequence> t;
+    static const QHash<QString, QList<QKeySequence>> table = [] {
+        QHash<QString, QList<QKeySequence>> t;
         for (const auto& d : kDefaults)
-            t.insert(QString::fromLatin1(d.id), QKeySequence(QString::fromLatin1(d.key)));
+            t.insert(QString::fromLatin1(d.id), QKeySequence::listFromString(QString::fromLatin1(d.key)));
         return t;
     }();
     return table.value(QString::fromLatin1(id));

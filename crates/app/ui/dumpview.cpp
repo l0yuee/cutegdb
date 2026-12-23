@@ -12,6 +12,7 @@
 DumpView::DumpView(DebugSession* session, QWidget* parent)
     : BaseView(session, parent)
 {
+    setColumns(QStringLiteral("dump"), {tr("Address"), tr("Hex"), tr("ASCII")}, {18, BytesPerRow * 3 + 1});
     addViewAction(QKeySequence::Copy, [this] { copySelection(0); });
     addViewAction(QKeySequence(QStringLiteral("Ctrl+E")), [this] {
         if (m_loaded && m_selected)
@@ -24,11 +25,11 @@ std::optional<std::uint64_t> DumpView::byteAt(const QPoint& point) const
     if (!m_loaded)
         return std::nullopt;
     const int cw = charWidth();
-    const int hexX = cw * (session()->pointerSize() * 2 + 2);
-    const int asciiX = hexX + BytesPerRow * 3 * cw + cw;
+    const int hexX = columnX(1);
+    const int asciiX = columnX(2);
     const int row = point.y() / rowHeight();
     int column = -1;
-    if (point.x() >= hexX && point.x() < hexX + BytesPerRow * 3 * cw)
+    if (point.x() >= hexX && point.x() < qMin(hexX + BytesPerRow * 3 * cw, asciiX))
         column = (point.x() - hexX) / (3 * cw);
     else if (point.x() >= asciiX && point.x() < asciiX + BytesPerRow * cw)
         column = (point.x() - asciiX) / cw;
@@ -199,35 +200,42 @@ void DumpView::paintEvent(QPaintEvent*)
 
     const int rh = rowHeight();
     const int cw = charWidth();
-    const int addressWidth = cw * (session()->pointerSize() * 2 + 2);
-    const int hexX = addressWidth;
-    const int asciiX = hexX + BytesPerRow * 3 * cw + cw;
+    const int addressWidth = columnWidth(0);
+    const int hexX = columnX(1);
+    const int asciiX = columnX(2);
     const int rows = int(m_bytes.size()) / BytesPerRow;
+    const rust::Vec<bool> patched = session()->patchedBytes(m_top, rows * BytesPerRow);
+    const QRect hexArea(hexX, 0, columnWidth(1), viewport()->height());
 
     for (int r = 0; r < rows; ++r) {
         const int y = r * rh;
         p.setPen(theme::AddressText);
-        p.drawText(QRect(cw / 2, y, addressWidth, rh), Qt::AlignVCenter | Qt::AlignLeft,
+        p.drawText(QRect(cw / 2, y, addressWidth - cw / 2, rh), Qt::AlignVCenter | Qt::AlignLeft,
             session()->formatAddress(m_top + std::uint64_t(r * BytesPerRow)));
         QString ascii;
+        p.setClipRect(hexArea);
         for (int c = 0; c < BytesPerRow; ++c) {
             const std::int16_t byte = m_bytes[std::size_t(r * BytesPerRow + c)];
             const QRect cell(hexX + c * 3 * cw, y, 3 * cw, rh);
             const std::uint64_t address = m_top + std::uint64_t(r * BytesPerRow + c);
             if (m_selected && address >= selectionStart() && address < selectionStart() + std::uint64_t(selectionSize())) {
                 p.fillRect(QRect(cell.x(), y, 2 * cw + (c + 1 < BytesPerRow ? cw : 0), rh), theme::Selection);
+                p.setClipping(false);
                 p.fillRect(QRect(asciiX + c * cw, y, cw, rh), theme::Selection);
+                p.setClipRect(hexArea);
             }
             if (byte < 0) {
                 p.setPen(theme::Unreadable);
                 p.drawText(cell, Qt::AlignVCenter | Qt::AlignLeft, QStringLiteral("??"));
                 ascii += QLatin1Char('?');
             } else {
-                p.setPen(theme::Text);
+                const std::size_t index = std::size_t(r * BytesPerRow + c);
+                p.setPen(index < patched.size() && patched[index] ? theme::PatchedText : theme::Text);
                 p.drawText(cell, Qt::AlignVCenter | Qt::AlignLeft, QStringLiteral("%1").arg(byte, 2, 16, QLatin1Char('0')).toUpper());
                 ascii += (byte >= 0x20 && byte < 0x7f) ? QChar(byte) : QLatin1Char('.');
             }
         }
+        p.setClipping(false);
         p.setPen(theme::Text);
         p.drawText(QRect(asciiX, y, viewport()->width() - asciiX, rh), Qt::AlignVCenter | Qt::AlignLeft, ascii);
     }

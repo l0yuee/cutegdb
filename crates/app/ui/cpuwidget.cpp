@@ -116,25 +116,57 @@ CpuWidget::CpuWidget(DebugSession* session, QWidget* parent)
     connect(m_stack, &BaseView::gotoExpressionRequested, this, [this] { emit gotoExpressionRequested(Stack); });
 }
 
+// Pane sizes are kept as shares of each splitter: pixel sizes saved at one screen scale or window
+// size clipped the dump at another.
+namespace {
+constexpr quint32 LayoutVersion = 2;
+constexpr int LayoutScale = 10000;
+}
+
 QByteArray CpuWidget::saveLayout() const
 {
     QByteArray layout;
     QDataStream stream(&layout, QIODevice::WriteOnly);
-    for (const QSplitter* splitter : m_splitters)
-        stream << splitter->saveState();
+    stream << LayoutVersion;
+    for (const QSplitter* splitter : m_splitters) {
+        const QList<int> sizes = splitter->sizes();
+        qint64 total = 0;
+        for (int size : sizes)
+            total += size;
+        QList<qint32> shares;
+        for (int size : sizes)
+            shares << qint32(total > 0 ? size * qint64(LayoutScale) / total : 0);
+        stream << shares;
+    }
     return layout;
 }
 
 void CpuWidget::restoreLayout(const QByteArray& layout)
 {
     QDataStream stream(layout);
+    quint32 version = 0;
+    stream >> version;
+    if (stream.status() != QDataStream::Ok || version != LayoutVersion)
+        return;
+    QList<QList<int>> all;
     for (QSplitter* splitter : m_splitters) {
-        QByteArray state;
-        stream >> state;
-        if (stream.status() != QDataStream::Ok)
+        QList<qint32> shares;
+        stream >> shares;
+        if (stream.status() != QDataStream::Ok || shares.size() != splitter->count())
             return;
-        splitter->restoreState(state);
+        QList<int> sizes;
+        qint64 total = 0;
+        for (qint32 share : shares) {
+            sizes << qBound(0, int(share), LayoutScale);
+            total += sizes.last();
+        }
+        if (total == 0)
+            return;
+        all << sizes;
     }
+    // setSizes shares the splitter's real size out in these proportions.
+    for (int i = 0; i < m_splitters.size(); ++i)
+        m_splitters[i]->setSizes(all[i]);
 }
 
 void CpuWidget::gotoView(int view, std::uint64_t address)

@@ -10,6 +10,7 @@ use crate::breakpoints::{Breakpoint, BreakpointKind, WatchAccess, parse_breakpoi
 use crate::ida_sync::{IdaRequest, RetSyncClient, RetSyncConfig};
 use crate::database::{Database, ModuleAddress, OpenProblem, Patch, database_path, export_patched_file};
 use crate::disasm::Reference;
+use crate::format::display_operands;
 use crate::search::{Pattern, StringReference, referenced_string};
 use crate::inspect::{FileHandle, Frame, SignalInfo, ThreadInfo, parse_frames, parse_process_id, parse_signals, parse_threads};
 use crate::symbols::{Mapping, Module, SymbolTable, build_id_in_header, parse_mappings_process, parse_proc_mappings};
@@ -149,12 +150,15 @@ struct Inner {
     /// gdb's breakpoint table by number, including internal temporary breakpoints.
     breakpoints: BTreeMap<u32, Breakpoint>,
     /// Annotations of the loaded executable; `patches` only describe the current process.
-    database: Database,
+    // Shared with the views, which read it for every row they draw; a change copies it.
+    database: Arc<Database>,
     database_path: Option<PathBuf>,
     /// Code references per module (path, base); cleared whenever code may have changed.
     reference_cache: HashMap<(String, u64), CachedReferences>,
     /// Instructions recorded by the last trace.
     trace: Vec<TraceEntry>,
+    /// Steps the running trace has taken.
+    trace_steps: usize,
     expect_system_breakpoint: bool,
     expect_attach: bool,
     expect_connect: bool,
@@ -386,6 +390,22 @@ impl Debugger {
     }
 
     /// The user code breakpoint at `address`.
+    /// The state of the code breakpoint at `address`, if one is shown there: whether it is
+    /// enabled and whether it is a hardware breakpoint. Cheap enough for every row the
+    /// disassembly draws, unlike `breakpoint_at`.
+    pub fn breakpoint_state_at(&self, address: u64) -> Option<(bool, bool)> {
+        let inner = self.inner.locked();
+        inner
+            .breakpoints
+            .values()
+            .filter(|b| b.is_code() && b.address == Some(address))
+            .find(|b| {
+                !(b.temporary
+                    && (inner.entry_breakpoint == Some(b.number) || inner.internal.contains(&b.number) || b.address.is_none()))
+            })
+            .map(|b| (b.enabled || inner.deferred.contains_key(&b.number), b.kind == BreakpointKind::Hardware))
+    }
+
     pub fn breakpoint_at(&self, address: u64) -> Option<Breakpoint> {
         self.breakpoint_list().into_iter().find(|b| b.is_code() && b.address == Some(address))
     }
@@ -442,8 +462,8 @@ impl Debugger {
         let symbols = SymbolTable::from_executable(&path);
         {
             let mut inner = self.inner.locked();
-            inner.database = database;
-            inner.database.patches.clear();
+            inner.database = Arc::new(database);
+            Arc::make_mut(&mut inner.database).patches.clear();
             inner.reference_cache.clear();
             // A file that could not be read or moved aside is never saved over.
             inner.database_path =
@@ -501,7 +521,7 @@ impl Debugger {
             let mut inner = self.inner.locked();
             inner.expect_system_breakpoint = true;
             // A new process starts from the unmodified file.
-            inner.database.patches.clear();
+            Arc::make_mut(&mut inner.database).patches.clear();
             inner.reference_cache.clear();
         }
         self.emit(DebugEvent::AnnotationsChanged);
@@ -734,7 +754,11 @@ impl Debugger {
                 .map_err(|e| DebugError::Invalid(format!("the trace condition cannot be evaluated: {e}")))?;
         }
         let _step_loop = self.begin_quiet(pauses).await?;
-        self.inner.locked().trace.clear();
+        {
+            let mut inner = self.inner.locked();
+            inner.trace.clear();
+            inner.trace_steps = 0;
+        }
         let result = async {
             let mut steps = 0;
             while steps < options.max_steps {
@@ -742,14 +766,29 @@ impl Debugger {
                 let instruction = self.instruction_at(before.pc).await;
                 let Some(after) = self.step_and_wait(command).await? else { break };
                 steps += 1;
+                // The instruction pointer changes at every step.
+                let pc = before.arch.pc_register();
                 let entry = TraceEntry {
                     address: before.pc,
                     bytes: instruction.as_ref().map(|i| i.bytes.clone()).unwrap_or_default(),
-                    text: instruction.as_ref().map_or_else(|| "???".to_owned(), Instruction::text),
-                    changes: changed_registers(&before.registers, &after.registers),
+                    // As the CPU view shows it, so that the view and the export agree.
+                    text: instruction.as_ref().map_or_else(
+                        || "???".to_owned(),
+                        |insn| {
+                            let symbols = self.symbols();
+                            let label = insn.target.and_then(|target| symbols.label(target));
+                            let operands = display_operands(insn, label.as_deref(), before.arch);
+                            if operands.is_empty() { insn.mnemonic.clone() } else { format!("{} {operands}", insn.mnemonic) }
+                        },
+                    ),
+                    changes: changed_registers(&before.registers, &after.registers)
+                        .into_iter()
+                        .filter(|(name, _)| name != pc)
+                        .collect(),
                 };
                 {
                     let mut inner = self.inner.locked();
+                    inner.trace_steps = steps;
                     if inner.trace.len() < MAX_TRACE_ENTRIES {
                         inner.trace.push(entry);
                     }
@@ -777,6 +816,11 @@ impl Debugger {
         }
         self.end_quiet();
         result
+    }
+
+    /// Steps the current or last trace has taken; more than it keeps past `MAX_TRACE_ENTRIES`.
+    pub fn trace_steps(&self) -> usize {
+        self.inner.locked().trace_steps
     }
 
     pub fn trace_entries(&self) -> Vec<TraceEntry> {
@@ -1360,7 +1404,7 @@ impl Debugger {
             let symbols = inner.symbols.clone();
             for (i, (&new, &old)) in bytes.iter().zip(&original).enumerate() {
                 if let Some(location) = ModuleAddress::from_address(&symbols, address + i as u64) {
-                    inner.database.record_patch(location, old, new);
+                    Arc::make_mut(&mut inner.database).record_patch(location, old, new);
                 }
             }
         }
@@ -1726,7 +1770,7 @@ impl Debugger {
     }
 
     /// All annotations; locations resolve against `symbols()`.
-    pub fn database(&self) -> Database {
+    pub fn database(&self) -> Arc<Database> {
         self.inner.locked().database.clone()
     }
 
@@ -1747,7 +1791,7 @@ impl Debugger {
                 let shown = inner.arch.unwrap_or(Arch::X86_64).format_address(address);
                 DebugError::Invalid(format!("{shown} is not inside a module"))
             })?;
-            change(&mut inner.database, location)?
+            change(Arc::make_mut(&mut inner.database), location)?
         };
         self.save_database();
         Ok(result)
@@ -1756,7 +1800,7 @@ impl Debugger {
     fn save_database(&self) {
         let (mut database, path) = {
             let inner = self.inner.locked();
-            (inner.database.clone(), inner.database_path.clone())
+            (Database::clone(&inner.database), inner.database_path.clone())
         };
         // Patches describe the running process and are not persisted.
         database.patches.clear();

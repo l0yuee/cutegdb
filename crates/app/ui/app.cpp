@@ -2,8 +2,37 @@
 #include "mainwindow.h"
 
 #include <QApplication>
+#include <QPalette>
+#include <QStyle>
+#include <QStyleHints>
 #include <string>
 #include <vector>
+
+// The CPU views draw x64dbg's light colours. On a dark desktop the log, tables and dialogs around
+// them came out dark, so the whole window uses one light palette.
+static void useLightPalette()
+{
+    QGuiApplication::styleHints()->setColorScheme(Qt::ColorScheme::Light);
+    if (QApplication::palette().color(QPalette::Window).lightness() >= 128)
+        return;
+    QApplication::setStyle(QStringLiteral("Fusion"));
+    const QColor window(0xef, 0xef, 0xef);
+    QPalette light(window, window);
+    light.setColor(QPalette::Base, Qt::white);
+    light.setColor(QPalette::AlternateBase, QColor(0xf7, 0xf7, 0xf7));
+    light.setColor(QPalette::Text, Qt::black);
+    light.setColor(QPalette::WindowText, Qt::black);
+    light.setColor(QPalette::ButtonText, Qt::black);
+    light.setColor(QPalette::ToolTipBase, QColor(0xff, 0xff, 0xdc));
+    light.setColor(QPalette::ToolTipText, Qt::black);
+    light.setColor(QPalette::PlaceholderText, QColor(0x80, 0x80, 0x80));
+    light.setColor(QPalette::Highlight, QColor(0x30, 0x8c, 0xc6));
+    light.setColor(QPalette::HighlightedText, Qt::white);
+    light.setColor(QPalette::Link, QColor(0x00, 0x00, 0xff));
+    for (const auto role : {QPalette::Text, QPalette::WindowText, QPalette::ButtonText})
+        light.setColor(QPalette::Disabled, role, QColor(0x90, 0x90, 0x90));
+    QApplication::setPalette(light);
+}
 
 int run_app(rust::Vec<rust::String> args)
 {
@@ -51,6 +80,7 @@ int run_app(rust::Vec<rust::String> args)
     QApplication app(argc, argv.data());
     QApplication::setApplicationName(QStringLiteral("cutegdb"));
     QApplication::setOrganizationName(QStringLiteral("cutegdb"));
+    useLightPalette();
 
     MainWindow window;
     window.show();

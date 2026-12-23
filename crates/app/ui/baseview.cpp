@@ -2,7 +2,11 @@
 #include "theme.h"
 
 #include <QAction>
+#include <QHeaderView>
+#include <QResizeEvent>
 #include <QScrollBar>
+#include <QSettings>
+#include <QStandardItemModel>
 #include <QWheelEvent>
 
 BaseView::BaseView(DebugSession* session, QWidget* parent)
@@ -84,6 +88,64 @@ void BaseView::wheelEvent(QWheelEvent* event)
     if (rows != 0)
         scrollLines(-rows);
     event->accept();
+}
+
+void BaseView::resizeEvent(QResizeEvent* event)
+{
+    QAbstractScrollArea::resizeEvent(event);
+    placeHeader();
+}
+
+void BaseView::setColumns(const QString& key, const QStringList& titles, const QList<int>& widths)
+{
+    auto* model = new QStandardItemModel(0, int(titles.size()), this);
+    model->setHorizontalHeaderLabels(titles);
+    m_header = new QHeaderView(Qt::Horizontal, this);
+    m_header->setModel(model);
+    m_header->setFocusPolicy(Qt::NoFocus);
+    m_header->setSectionsClickable(false);
+    m_header->setHighlightSections(false);
+    m_header->setSectionResizeMode(QHeaderView::Interactive);
+    m_header->setStretchLastSection(true);
+    m_header->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    m_header->setMinimumSectionSize(charWidth());
+    // Kept in characters, so that they still fit after the font or the screen scale changes.
+    m_columnsKey = QStringLiteral("columns/") + key;
+    const QVariantList saved = QSettings().value(m_columnsKey).toList();
+    for (int i = 0; i < widths.size(); ++i) {
+        const int chars = saved.size() == widths.size() ? qMax(1, saved[i].toInt()) : widths[i];
+        m_header->resizeSection(i, chars * charWidth());
+    }
+    connect(m_header, &QHeaderView::sectionResized, this, [this](int column) {
+        viewport()->update();
+        if (column + 1 >= m_header->count())
+            return;
+        QVariantList chars;
+        for (int i = 0; i + 1 < m_header->count(); ++i)
+            chars << qMax(1, qRound(double(m_header->sectionSize(i)) / charWidth()));
+        QSettings().setValue(m_columnsKey, chars);
+    });
+    setViewportMargins(0, m_header->sizeHint().height(), 0, 0);
+    placeHeader();
+}
+
+void BaseView::placeHeader()
+{
+    if (!m_header)
+        return;
+    const QRect area = viewport()->geometry();
+    const int height = m_header->sizeHint().height();
+    m_header->setGeometry(area.x(), area.y() - height, area.width(), height);
+}
+
+int BaseView::columnX(int column) const
+{
+    return m_header ? m_header->sectionPosition(column) : 0;
+}
+
+int BaseView::columnWidth(int column) const
+{
+    return m_header ? m_header->sectionSize(column) : 0;
 }
 
 void BaseView::addViewAction(const QKeySequence& key, std::function<void()> handler)

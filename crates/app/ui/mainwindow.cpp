@@ -12,6 +12,9 @@
 #include <QComboBox>
 #include <QDialog>
 #include <QCloseEvent>
+#include <QDragEnterEvent>
+#include <QDropEvent>
+#include <QMimeData>
 #include <QDialogButtonBox>
 #include <QHBoxLayout>
 #include <QPushButton>
@@ -92,6 +95,7 @@ MainWindow::MainWindow(QWidget* parent)
 {
     setWindowTitle(QStringLiteral("cutegdb"));
     resize(1280, 800);
+    setAcceptDrops(true);
 
     createTabs();
     createMenus();
@@ -117,7 +121,12 @@ MainWindow::MainWindow(QWidget* parent)
         QMessageBox::critical(this, tr("GDB is missing"), text);
     });
     connect(m_session, &DebugSession::paused, this, [this](std::uint64_t) {
-        // As in x64dbg a pause shows the CPU, except to someone stepping in the Source tab.
+        // As in x64dbg a pause shows the CPU, except to someone stepping in the Source tab, and
+        // except the pause that ends a trace, whose results are in the Trace tab.
+        const bool traceEnded = m_traceEnded.isValid() && m_traceEnded.elapsed() < 2000;
+        m_traceEnded.invalidate();
+        if (traceEnded && m_tabs->currentWidget() == m_trace)
+            return;
         if (m_tabs->currentWidget()->objectName() != QLatin1String("Source"))
             showTab(m_cpu);
     });
@@ -221,7 +230,14 @@ void MainWindow::createTabs()
     connect(m_graph, &GraphView::followInDisassembler, this, [this](std::uint64_t address) {
         onGotoRequested(CpuWidget::Disassembly, address);
     });
-    connect(m_session, &DebugSession::traceChanged, this, [this] { showTab(m_trace); });
+    connect(m_session, &DebugSession::traceChanged, this, [this] {
+        m_traceEnded.start();
+        showTab(m_trace);
+    });
+    connect(m_session, &DebugSession::traceProgress, this, [this](std::uint64_t steps) {
+        if (m_session->debugState() == Running)
+            m_stateLabel->setText(tr("Tracing: %L1 steps").arg(steps));
+    });
     setCentralWidget(m_tabs);
 }
 
@@ -346,7 +362,7 @@ QAction* MainWindow::addAction(QMenu* menu, const QString& text, const char* sho
 {
     QAction* action = menu->addAction(text);
     if (shortcutId) {
-        action->setShortcut(shortcutFor(shortcutId));
+        action->setShortcuts(shortcutsFor(shortcutId));
         action->setShortcutContext(Qt::ApplicationShortcut);
     }
     return action;
@@ -361,6 +377,8 @@ void MainWindow::createMenus()
 {
     QMenu* file = menuBar()->addMenu(tr("&File"));
     connect(addAction(file, tr("&Open"), "FileOpen"), &QAction::triggered, this, &MainWindow::openFileDialog);
+    m_recentMenu = file->addMenu(tr("&Recent Files"));
+    connect(m_recentMenu, &QMenu::aboutToShow, this, &MainWindow::fillRecentMenu);
     connect(addAction(file, tr("&Attach"), "FileAttach"), &QAction::triggered, this, &MainWindow::showAttachDialog);
     connect(addAction(file, tr("&Detach"), "FileDetach"), &QAction::triggered, this, [this] {
         traceAction("Detach");
@@ -935,6 +953,58 @@ void MainWindow::saveLog()
         QMessageBox::warning(this, tr("Save log"), tr("Could not write %1: %2").arg(path, file.errorString()));
 }
 
+namespace {
+const QString RecentFilesKey = QStringLiteral("recentFiles");
+constexpr int MaxRecentFiles = 10;
+
+QString localFile(const QMimeData* data)
+{
+    if (!data || !data->hasUrls())
+        return {};
+    for (const QUrl& url : data->urls()) {
+        if (url.isLocalFile() && QFileInfo(url.toLocalFile()).isFile())
+            return url.toLocalFile();
+    }
+    return {};
+}
+} // namespace
+
+void MainWindow::fillRecentMenu()
+{
+    m_recentMenu->clear();
+    const QStringList files = QSettings().value(RecentFilesKey).toStringList();
+    if (files.isEmpty()) {
+        m_recentMenu->addAction(tr("(none)"))->setEnabled(false);
+        return;
+    }
+    for (int i = 0; i < files.size(); ++i) {
+        const QString path = files[i];
+        QString text = path;
+        text.replace(QLatin1Char('&'), QStringLiteral("&&"));
+        if (i < 9)
+            text = QStringLiteral("&%1 %2").arg(i + 1).arg(text);
+        connect(m_recentMenu->addAction(text), &QAction::triggered, this, [this, path] { openExecutable(path); });
+    }
+    m_recentMenu->addSeparator();
+    connect(m_recentMenu->addAction(tr("Clear list")), &QAction::triggered, this, [] { QSettings().remove(RecentFilesKey); });
+}
+
+void MainWindow::dragEnterEvent(QDragEnterEvent* event)
+{
+    if (!localFile(event->mimeData()).isEmpty())
+        event->acceptProposedAction();
+}
+
+void MainWindow::dropEvent(QDropEvent* event)
+{
+    const QString path = localFile(event->mimeData());
+    if (path.isEmpty())
+        return;
+    event->acceptProposedAction();
+    traceAction("Drop");
+    openExecutable(path);
+}
+
 void MainWindow::openFileDialog()
 {
     const QString path = QFileDialog::getOpenFileName(this, tr("Open File"));
@@ -954,6 +1024,10 @@ void MainWindow::openExecutable(const QString& path, const QStringList& argument
     const QString absolute = QFileInfo(found).absoluteFilePath();
     m_pendingExecutable = absolute;
     QSettings settings;
+    QStringList recent = settings.value(RecentFilesKey).toStringList();
+    recent.removeAll(absolute);
+    recent.prepend(absolute);
+    settings.setValue(RecentFilesKey, recent.mid(0, MaxRecentFiles));
     QString argumentText;
     if (argumentsGiven) {
         QStringList quoted;
@@ -1076,7 +1150,7 @@ void MainWindow::showTraceDialog(bool over)
     auto* layout = new QVBoxLayout(&dialog);
     layout->addWidget(new QLabel(tr("Break condition:")));
     layout->addWidget(condition);
-    layout->addWidget(new QLabel(tr("Maximum trace count:")));
+    layout->addWidget(new QLabel(tr("Maximum trace count (decimal):")));
     layout->addWidget(maxSteps);
     layout->addWidget(buttons);
     connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);

@@ -9,7 +9,8 @@ bar, scripting, and the anti-anti-debug / anti-anti-VM plugins.
 
 - **File → Open** (or a path argument on the command line) loads and starts a
   program. Execution stops at the *system breakpoint* (the loader's first
-  instruction), exactly like x64dbg.
+  instruction), exactly like x64dbg. **File → Recent Files** lists the last ten
+  programs, and a program dropped on the window is opened too.
 - **File → Attach** (Alt+A) attaches to a running process.
 - **File → Connect to remote target** debugs over `gdbserver` or a QEMU gdb stub.
 
@@ -28,8 +29,9 @@ cutegdb uses `gdb-multiarch` if it is installed, otherwise `gdb`. Set
 one.
 
 Closing cutegdb ends a program it started. A process it attached or connected to
-is detached and keeps running. **Detach** also works while the program runs, as in
-x64dbg. As in x64dbg, the process id for `attach` in the command bar is hex;
+is detached and keeps running. **Detach** (Ctrl+Shift+F2) also works while the
+program runs, as in x64dbg. x64dbg's Ctrl+Alt+F2, F7 and F8 switch to a text
+console on Linux, so cutegdb uses Ctrl+Shift with those keys. As in x64dbg, the process id for `attach` in the command bar is hex;
 write `attach .1234` for a decimal id.
 
 A refused remote connection fails at once, an unreachable host after 5 seconds.
@@ -45,6 +47,14 @@ The default tab mirrors x64dbg: disassembly (top-left), registers (top-right),
 an info box and arguments panel, memory dumps and the stack (bottom). Jump arrows
 are drawn in the disassembly, changed registers and flags are highlighted, and
 the info box explains the selected instruction.
+
+As in x64dbg, the comment column names what an operand refers to when you
+haven't commented the line: a string (`"x=%d\n"`), a symbol (`hello.counter`) or
+an imported function (`&libc.puts`). These comments are brown; yours are black.
+The stack and the arguments panel show strings the same way. Patched bytes are
+red in the disassembly and the dumps, and a bookmarked address is yellow. Drag a
+column's edge in the header to resize it; the widths are remembered. cutegdb
+keeps its light colours on a dark desktop.
 
 Double-click a register to change it (the value is an x64dbg expression), or a
 flag to flip it; its right-click menu also increments, zeroes, copies and follows
@@ -89,6 +99,7 @@ cutegdb uses x64dbg's default keybindings. The most common:
 | ; | Set a comment |
 | : | Set a label |
 | Ctrl+P | Patch manager: one row per patch; restore the selected ones or all, after a confirmation |
+| Ctrl+Shift+F7 / Ctrl+Shift+F8 | Trace into / over (x64dbg: Ctrl+Alt+F7 / F8) |
 | Ctrl+C | Copy the selection |
 | Alt+B / Alt+K / Alt+M | Breakpoints / Call stack / Memory map |
 | Alt+Q / Alt+N / Alt+L | Source / Notes / Log |
@@ -175,10 +186,11 @@ For heavier automation, use Python from the command bar or GDB's `source`.
 
 ## 6. Trace & graph
 
-- **Tracing → Trace into / over** (or `ticnd`/`tocnd`) records executed
-  instructions until a break condition holds or the step limit is reached. The
-  **Trace** tab lists each instruction with the registers it changed, and can
-  export the trace.
+- **Tracing → Trace into / over** (Ctrl+Shift+F7 / Ctrl+Shift+F8, or
+  `ticnd`/`tocnd`) records executed instructions until a break condition holds or
+  the step limit is reached. The status bar counts the steps while it runs, and F12
+  stops it. The **Trace** tab then lists each instruction, written as in the CPU
+  view, with the registers it changed, and can export the trace in the same form.
 - **G** in the disassembly builds the **Graph** of the current function: basic
   blocks with taken (green), not-taken (red) and unconditional (blue) edges.
   Ctrl+wheel zooms; double-click follows a block in the disassembly.

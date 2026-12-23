@@ -13,6 +13,7 @@
 StackView::StackView(DebugSession* session, QWidget* parent)
     : BaseView(session, parent)
 {
+    setColumns(QStringLiteral("stack"), {tr("Address"), tr("Value"), tr("Comments")}, {18, 18});
     addViewAction(QKeySequence::Copy, [this] { copySelection(0); });
 }
 
@@ -189,7 +190,10 @@ void StackView::paintEvent(QPaintEvent*)
 
     const int rh = rowHeight();
     const int cw = charWidth();
-    const int columnWidth = cw * (session()->pointerSize() * 2 + 2);
+    const int addressWidth = columnWidth(0);
+    const int valueX = columnX(1);
+    const int valueWidth = columnWidth(1);
+    const int commentX = columnX(2);
     const std::uint64_t sp = session()->stackPointer();
     const bool paused = session()->debugState() == 1;
 
@@ -198,7 +202,7 @@ void StackView::paintEvent(QPaintEvent*)
         const int y = int(i) * rh;
         if (m_selected && row.address == m_selection)
             p.fillRect(QRect(0, y, viewport()->width(), rh), theme::Selection);
-        QRect addressRect(0, y, columnWidth, rh);
+        QRect addressRect(0, y, addressWidth, rh);
         if (paused && row.address == sp) {
             p.fillRect(addressRect, theme::CipBackground);
             p.setPen(theme::CipText);
@@ -211,10 +215,9 @@ void StackView::paintEvent(QPaintEvent*)
         p.setPen(row.readable ? theme::Text : theme::Unreadable);
         const QString value = row.readable ? session()->formatAddress(row.value)
                                            : QString(session()->pointerSize() * 2, QLatin1Char('?'));
-        p.drawText(QRect(columnWidth, y, columnWidth, rh), Qt::AlignVCenter | Qt::AlignLeft, value);
+        p.drawText(QRect(valueX, y, valueWidth, rh), Qt::AlignVCenter | Qt::AlignLeft, value);
 
         p.setPen(theme::Text);
-        p.drawText(QRect(columnWidth * 2, y, viewport()->width() - columnWidth * 2, rh),
-            Qt::AlignVCenter | Qt::AlignLeft, qs(row.comment));
+        p.drawText(QRect(commentX, y, viewport()->width() - commentX, rh), Qt::AlignVCenter | Qt::AlignLeft, qs(row.comment));
     }
 }

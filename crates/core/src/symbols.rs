@@ -447,8 +447,12 @@ impl SymbolTable {
             // A module's segments are mapped in file order, back to back or across small alignment
             // gaps. Another mapping of the same file elsewhere, such as a program mapping its own
             // executable, is not part of the module.
+            // The read-only-after-relocation page holding the import table starts at the same file
+            // offset as the page before it, directly after it.
             let continues = runs.iter_mut().rev().find(|r| r.path == m.path).filter(|r| {
-                m.start >= r.end && m.start - r.end <= MAX_SEGMENT_GAP && m.offset > r.last_offset
+                m.start >= r.end
+                    && m.start - r.end <= MAX_SEGMENT_GAP
+                    && (m.offset > r.last_offset || (m.offset == r.last_offset && m.start == r.end))
             });
             match continues {
                 Some(run) => {
@@ -680,7 +684,10 @@ Mapped address spaces:
         let mappings = [
             map(0x5555_0000_0000, 0x5555_0000_1000, 0, "r--p", exe),
             map(0x5555_0000_1000, 0x5555_0000_2000, 0x1000, "r-xp", exe),
-            map(0x5555_0000_2000, 0x5555_0000_3000, 0x2000, "rw-p", exe),
+            map(0x5555_0000_2000, 0x5555_0000_3000, 0x2000, "r--p", exe),
+            // RELRO, then the data, as a PIE built by GCC is mapped.
+            map(0x5555_0000_3000, 0x5555_0000_4000, 0x2000, "r--p", exe),
+            map(0x5555_0000_4000, 0x5555_0000_5000, 0x3000, "rw-p", exe),
             map(0x7fff_f7d0_0000, 0x7fff_f7d0_3000, 0, "r--s", exe),
             map(0x7fff_f7e0_0000, 0x7fff_f7e2_0000, 0, "r--p", "/no/such/libc.so.6"),
             map(0x7fff_f7e2_0000, 0x7fff_f7f0_0000, 0x20000, "r-xp", "/no/such/libc.so.6"),
@@ -690,7 +697,7 @@ Mapped address spaces:
         let ranges: Vec<_> = table.modules().iter().map(|m| (m.name.as_str(), m.base, m.end)).collect();
         assert_eq!(
             ranges,
-            [("prog", 0x5555_0000_0000, 0x5555_0000_3000), ("libc", 0x7fff_f7e0_0000, 0x7fff_f7f0_0000), ("vdso", 0x7fff_f7ff_0000, 0x7fff_f7ff_2000)]
+            [("prog", 0x5555_0000_0000, 0x5555_0000_5000), ("libc", 0x7fff_f7e0_0000, 0x7fff_f7f0_0000), ("vdso", 0x7fff_f7ff_0000, 0x7fff_f7ff_2000)]
         );
         assert_eq!(table.module_at(0x7fff_f7e2_1000).map(|m| m.name.as_str()), Some("libc"));
     }

@@ -29,6 +29,11 @@ async fn conditional_trace_records_instructions() {
     assert_eq!(entries[0].address, add);
     assert!(entries[0].text.starts_with("push"), "{:?}", entries[0]);
     assert!(entries[0].changes.iter().any(|(name, _)| name == "rsp"), "{:?}", entries[0].changes);
+    // rip changes at every step: listing it says nothing.
+    assert!(entries.iter().all(|e| e.changes.iter().all(|(name, _)| name != "rip")), "{entries:#?}");
+    // Written as the CPU view writes it.
+    assert_eq!(entries[1].text, "mov rbp,rsp", "{entries:#?}");
+    assert_eq!(s.dbg.trace_steps(), steps);
     let last = entries.last().unwrap();
     assert_eq!(last.address + last.bytes.len() as u64, stopped.pc);
     assert!(s.logs.iter().any(|l| *l == format!("Trace finished after {steps} steps!")), "{:#?}", s.logs);
@@ -44,5 +49,7 @@ async fn conditional_trace_records_instructions() {
     let text = std::fs::read_to_string(&path).unwrap();
     assert_eq!(text.lines().count(), 2);
     assert_eq!(text.lines().next().unwrap().matches(" | ").count(), 3);
+    let first = &s.dbg.trace_entries()[0];
+    assert!(text.lines().next().unwrap().contains(&format!(" | {} | ", first.text)), "{text}");
     s.dbg.stop().await.unwrap();
 }

@@ -16,6 +16,8 @@ inline const QColor Text{0x00, 0x00, 0x00};
 inline const QColor ProgramOutput{0x00, 0x60, 0x90};
 inline const QColor Selection{0xc0, 0xc0, 0xc0};
 inline const QColor AddressText{0x80, 0x80, 0x80};
+// x64dbg's colour for comments it writes itself.
+inline const QColor AutoCommentText{0xaa, 0x55, 0x00};
 inline const QColor LabelText{0xff, 0x00, 0x00};
 inline const QColor CipBackground{0x00, 0x00, 0x00};
 inline const QColor CipText{0xff, 0xff, 0xff};
@@ -24,6 +26,9 @@ inline const QColor BreakpointText{0x00, 0x00, 0x00};
 inline const QColor HardwareBreakpoint{0xff, 0x80, 0x00};
 inline const QColor DisabledBreakpoint{0xa0, 0xa0, 0xa0};
 inline const QColor Bookmark{0x00, 0x80, 0xff};
+// x64dbg's colours for a bookmarked address and for bytes that were changed.
+inline const QColor BookmarkBackground{0xfe, 0xe9, 0x70};
+inline const QColor PatchedText{0xff, 0x00, 0x00};
 inline const QColor BytesText{0x80, 0x80, 0x80};
 inline const QColor CallBackground{0x00, 0xff, 0xff};
 inline const QColor JumpBackground{0xff, 0xff, 0x00};

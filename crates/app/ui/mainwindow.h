@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QElapsedTimer>
 #include <QMainWindow>
 #include <cstdint>
 
@@ -48,6 +49,7 @@ private:
     void findInLog(bool backward);
     void saveLog();
     void openFileDialog();
+    void fillRecentMenu();
     void changeCommandLine();
     QWidget* createLogTab();
     void askGotoExpression(int view);
@@ -67,6 +69,9 @@ private:
 
 protected:
     void closeEvent(QCloseEvent* event) override;
+    // A program dropped on the window is opened, as in x64dbg.
+    void dragEnterEvent(QDragEnterEvent* event) override;
+    void dropEvent(QDropEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
 
 private:
@@ -76,6 +81,9 @@ private:
     QWidget* m_references;
     class GraphView* m_graph;
     QWidget* m_trace;
+    class QMenu* m_recentMenu = nullptr;
+    // When the last trace ended.
+    QElapsedTimer m_traceEnded;
     class QComboBox* m_commandType;
     QTabWidget* m_tabs;
     enum ActionNeeds { Always, CanRun, NeedsPause, NeedsRunning, NeedsProgram, NeedsProcess };

@@ -4,6 +4,7 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QContextMenuEvent>
+#include <QFileInfo>
 #include <QKeyEvent>
 #include <QMenu>
 #include <QMouseEvent>
@@ -34,6 +35,8 @@ bool isBranch(const DisasmRow& row)
 DisassemblyView::DisassemblyView(DebugSession* session, QWidget* parent)
     : BaseView(session, parent)
 {
+    setColumns(QStringLiteral("disassembly"), {QString(), tr("Address"), tr("Bytes"), tr("Disassembly"), tr("Comments")},
+        {6, 18, 21, 44});
     addViewAction(QKeySequence(Qt::Key_F2), [this] {
         if (m_loaded)
             this->session()->toggleBreakpoint(m_selection);
@@ -182,7 +185,7 @@ int DisassemblyView::rowIndex(std::uint64_t address) const
 
 int DisassemblyView::sidebarWidth() const
 {
-    return charWidth() * 6;
+    return columnWidth(0);
 }
 
 QString DisassemblyView::selectedInstructionText() const
@@ -378,19 +381,44 @@ void DisassemblyView::paintEvent(QPaintEvent*)
     QPainter p(viewport());
     p.setFont(font());
     p.fillRect(viewport()->rect(), theme::Background);
-    if (!m_loaded)
+    if (!m_loaded) {
+        // What to do next, instead of a blank pane.
+        const QString program = session()->executablePath();
+        QString hint;
+        if (program.isEmpty())
+            hint = tr("No program is open.\n\nOpen one with F3 (File → Open) or File → Recent Files,\n"
+                      "drop it on this window, or attach to a process with Alt+A.");
+        else if (session()->debugState() == 0)
+            hint = tr("%1 is loaded.\n\nF9 starts it.").arg(QFileInfo(program).fileName());
+        if (!hint.isEmpty()) {
+            p.setPen(theme::AddressText);
+            p.drawText(viewport()->rect().adjusted(charWidth(), rowHeight(), -charWidth(), 0),
+                Qt::AlignHCenter | Qt::AlignTop | Qt::TextWordWrap, hint);
+        }
         return;
+    }
 
     const int rh = rowHeight();
     const int cw = charWidth();
-    const int side = sidebarWidth();
-    const int addressWidth = cw * (session()->pointerSize() * 2 + 2);
-    const int bytesWidth = cw * 21;
-    const int disassemblyWidth = cw * 44;
+    const int side = columnX(1);
+    const int addressWidth = columnWidth(1);
+    const int bytesX = columnX(2);
+    const int bytesWidth = columnWidth(2);
+    const int disassemblyX = columnX(3);
+    const int disassemblyWidth = columnWidth(3);
+    const int commentX = columnX(4);
     const std::uint64_t cip = session()->currentAddress();
     const bool paused = session()->debugState() == 1;
     const int rows = qMin<int>(visibleRows(), int(m_rows.size()));
     const QFontMetrics metrics(font());
+    // Patched bytes are red, as in x64dbg.
+    std::uint64_t firstAddress = 0;
+    rust::Vec<bool> patched;
+    if (rows > 0) {
+        firstAddress = m_rows[0].address;
+        const DisasmRow& last = m_rows[std::size_t(rows - 1)];
+        patched = session()->patchedBytes(firstAddress, int(last.address - firstAddress + last.size));
+    }
 
     for (int i = 0; i < rows; ++i) {
         const DisasmRow& row = m_rows[std::size_t(i)];
@@ -406,6 +434,9 @@ void DisassemblyView::paintEvent(QPaintEvent*)
         } else if (const int state = session()->breakpointState(row.address); state == 1 || state == 3) {
             p.fillRect(addressRect, theme::BreakpointBackground);
             addressColor = theme::BreakpointText;
+        } else if (session()->isBookmarked(row.address)) {
+            p.fillRect(addressRect, theme::BookmarkBackground);
+            addressColor = theme::Text;
         }
         const QString label = qs(row.label);
         const QRect addressText = addressRect.adjusted(cw / 2, 0, -cw / 2, 0);
@@ -414,14 +445,31 @@ void DisassemblyView::paintEvent(QPaintEvent*)
             label.isEmpty() ? session()->formatAddress(row.address)
                             : metrics.elidedText(label, Qt::ElideRight, addressText.width()));
 
-        p.setPen(theme::BytesText);
-        const QRect bytesRect(side + addressWidth, y, bytesWidth - cw, rh);
-        p.drawText(bytesRect, Qt::AlignVCenter | Qt::AlignLeft,
-            metrics.elidedText(qs(row.bytes), Qt::ElideRight, bytesRect.width()));
+        const QRect bytesRect(bytesX, y, bytesWidth - cw, rh);
+        const QStringList bytes = qs(row.bytes).split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        bool anyPatched = false;
+        for (int b = 0; b < bytes.size(); ++b) {
+            const std::size_t at = std::size_t(row.address - firstAddress) + std::size_t(b);
+            anyPatched |= at < patched.size() && patched[at];
+        }
+        if (!anyPatched) {
+            p.setPen(theme::BytesText);
+            p.drawText(bytesRect, Qt::AlignVCenter | Qt::AlignLeft,
+                metrics.elidedText(qs(row.bytes), Qt::ElideRight, bytesRect.width()));
+        } else {
+            p.save();
+            p.setClipRect(bytesRect);
+            for (int b = 0; b < bytes.size(); ++b) {
+                const std::size_t at = std::size_t(row.address - firstAddress) + std::size_t(b);
+                p.setPen(at < patched.size() && patched[at] ? theme::PatchedText : theme::BytesText);
+                p.drawText(QRect(bytesX + b * 3 * cw, y, 3 * cw, rh), Qt::AlignVCenter | Qt::AlignLeft, bytes[b]);
+            }
+            p.restore();
+        }
 
-        int x = side + addressWidth + bytesWidth;
+        int x = disassemblyX;
         const QString mnemonic = qs(row.mnemonic);
-        const int mnemonicWidth = metrics.horizontalAdvance(mnemonic);
+        const int mnemonicWidth = qMin(metrics.horizontalAdvance(mnemonic), disassemblyWidth);
         QColor background;
         QColor foreground = theme::Text;
         switch (row.kind) {
@@ -452,10 +500,12 @@ void DisassemblyView::paintEvent(QPaintEvent*)
         p.setPen(foreground);
         p.drawText(QRect(x, y, mnemonicWidth, rh), Qt::AlignVCenter | Qt::AlignLeft, mnemonic);
         p.setPen(theme::Text);
-        p.drawText(QRect(x + mnemonicWidth + cw, y, disassemblyWidth - mnemonicWidth - cw, rh),
+        p.drawText(QRect(x + mnemonicWidth + cw, y, qMax(0, disassemblyWidth - mnemonicWidth - cw), rh),
             Qt::AlignVCenter | Qt::AlignLeft, qs(row.operands));
 
-        x = side + addressWidth + bytesWidth + disassemblyWidth;
+        x = commentX;
+        if (row.auto_comment)
+            p.setPen(theme::AutoCommentText);
         p.drawText(QRect(x, y, viewport()->width() - x, rh), Qt::AlignVCenter | Qt::AlignLeft, qs(row.comment));
     }
     paintSidebar(p, rows, cip, paused);
@@ -482,7 +532,7 @@ void DisassemblyView::paintSidebar(QPainter& p, int rows, std::uint64_t cip, boo
         if (session()->isBookmarked(row.address)) {
             p.setPen(Qt::NoPen);
             p.setBrush(theme::Bookmark);
-            p.drawRect(QRect(1, cy - rh / 4, rh / 5, rh / 2));
+            p.drawRect(QRect(0, cy - rh / 2 + 1, qMax(3, rh / 4), rh - 2));
         }
         if (paused && row.address == cip) {
             const int left = rh;

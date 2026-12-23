@@ -61,6 +61,9 @@ TableView::TableView(const QStringList& headers, QWidget* parent)
     horizontalHeader()->setStretchLastSection(true);
     horizontalHeader()->setHighlightSections(false);
     horizontalHeader()->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    // Fitting a column to its contents measures the first rows only: all of ten thousand search
+    // results took seconds.
+    horizontalHeader()->setResizeContentsPrecision(500);
     setContextMenuPolicy(Qt::ActionsContextMenu);
 
     QPalette colors = palette();
@@ -345,11 +348,6 @@ ReferencesView::ReferencesView(DebugSession* session, QWidget* parent)
     connect(session, &DebugSession::referencesChanged, this, [this](QString title) {
         m_title->setText(title);
         refresh();
-    });
-    // Disassembly text appears once the referenced pages have been fetched.
-    connect(session, &DebugSession::memoryChanged, this, [this] {
-        if (isVisible())
-            refresh();
     });
 }
 
