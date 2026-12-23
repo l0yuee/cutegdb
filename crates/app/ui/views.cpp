@@ -18,6 +18,7 @@
 #include <QPushButton>
 #include <QSplitter>
 #include <QTextBlock>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <QWheelEvent>
 #include <cmath>
@@ -424,10 +425,15 @@ GraphView::GraphView(DebugSession* session, QWidget* parent)
     setRenderHint(QPainter::Antialiasing);
     setDragMode(QGraphicsView::ScrollHandDrag);
     setBackgroundBrush(theme::Background);
-    connect(session, &DebugSession::memoryChanged, this, [this] {
+    // Pages arrive one by one while a graph is built; rebuild once they stop coming.
+    m_rebuildTimer = new QTimer(this);
+    m_rebuildTimer->setSingleShot(true);
+    m_rebuildTimer->setInterval(60);
+    connect(m_rebuildTimer, &QTimer::timeout, this, [this] {
         if (m_loaded && isVisible())
             rebuild();
     });
+    connect(session, &DebugSession::memoryChanged, m_rebuildTimer, qOverload<>(&QTimer::start));
 }
 
 void GraphView::showFunction(std::uint64_t address)
@@ -505,11 +511,22 @@ void GraphView::rebuild()
     static const QColor edgeColors[] = {QColor(0x00, 0x00, 0xff), QColor(0x00, 0x80, 0x00), QColor(0xff, 0x00, 0x00)};
     for (std::size_t i = 0; i < blocks.size(); ++i) {
         const auto& block = blocks[i];
+        int stubs = 0;
         for (std::size_t e = 0; e < block.edge_targets.size(); ++e) {
             const int target = indexOf.value(block.edge_targets[e], -1);
-            if (target < 0)
-                continue;
             const QColor color = edgeColors[qMin<int>(block.edge_kinds[e], 2)];
+            if (target < 0) {
+                // A successor outside the graph: a tail call, or code that was not decoded.
+                const QPointF from(rects[int(i)].right() - 12 - 90 * stubs++, rects[int(i)].bottom());
+                const QPointF to = from + QPointF(0, gapY / 2.0);
+                m_scene->addLine(QLineF(from, to), QPen(color, 1.5, Qt::DashLine));
+                m_scene->addPolygon(QPolygonF({to, to + QPointF(-4, -8), to + QPointF(4, -8)}), QPen(color), QBrush(color));
+                auto* text = m_scene->addSimpleText(qs(block.edge_labels[e]), font);
+                text->setBrush(color);
+                text->setPos(to + QPointF(4, -metrics.height() / 2.0));
+                text->setData(0, QVariant::fromValue<qulonglong>(block.edge_targets[e]));
+                continue;
+            }
             const QPointF from(rects[int(i)].center().x(), rects[int(i)].bottom());
             const QPointF to(rects[target].center().x(), rects[target].top());
             QPainterPath path(from);
@@ -538,6 +555,14 @@ void GraphView::rebuild()
         text->setPos(rects[int(i)].topLeft() + QPointF(padding, padding));
         text->setParentItem(rect);
         text->setPos(rects[int(i)].topLeft() + QPointF(padding, padding) - rect->pos());
+    }
+    if (blocks[0].truncated) {
+        auto* note = m_scene->addSimpleText(
+            tr("Part of this function was not decoded (too large, or its code could not be read). Dashed arrows "
+               "lead to code outside the graph; double-click one to follow it."),
+            font);
+        note->setBrush(theme::Text);
+        note->setPos(m_scene->itemsBoundingRect().left(), m_scene->itemsBoundingRect().top() - metrics.height() * 2);
     }
     m_scene->setSceneRect(m_scene->itemsBoundingRect().adjusted(-40, -40, 40, 40));
 }

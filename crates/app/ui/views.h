@@ -135,6 +135,7 @@ protected:
 private:
     DebugSession* m_session;
     QGraphicsScene* m_scene;
+    QTimer* m_rebuildTimer;
     std::uint64_t m_address = 0;
     bool m_loaded = false;
 };

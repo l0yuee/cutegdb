@@ -10,9 +10,9 @@ use crate::breakpoints::{Breakpoint, BreakpointKind, WatchAccess, parse_breakpoi
 use crate::ida_sync::{IdaRequest, RetSyncClient, RetSyncConfig};
 use crate::database::{Database, ModuleAddress, OpenProblem, Patch, database_path, export_patched_file};
 use crate::disasm::Reference;
-use crate::search::{Pattern, StringReference, find_strings};
+use crate::search::{Pattern, StringReference, referenced_string};
 use crate::inspect::{FileHandle, Frame, SignalInfo, ThreadInfo, parse_frames, parse_process_id, parse_signals, parse_threads};
-use crate::symbols::{Mapping, Module, SymbolTable, parse_proc_mappings};
+use crate::symbols::{Mapping, Module, SymbolTable, build_id_in_header, parse_mappings_process, parse_proc_mappings};
 use crate::util::parse_hex;
 use cutegdb_mi::{Event, Gdb, GdbOptions, LineBuffer, MiError, ResultClass, Tuple, quote};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -117,6 +117,15 @@ pub enum DebugEvent {
     MemoryWritten,
 }
 
+/// References of a module, with what they were computed from: after the debuggee has run, its code
+/// may have changed (an unpacker writing it), which a different hash of the code bytes shows.
+struct CachedReferences {
+    references: Arc<Vec<Reference>>,
+    code_hash: u64,
+    /// The stop counter when the code was last seen to be the same.
+    stop: u64,
+}
+
 #[derive(Default)]
 struct Inner {
     state: DebugState,
@@ -133,7 +142,7 @@ struct Inner {
     database: Database,
     database_path: Option<PathBuf>,
     /// Code references per module (path, base); cleared whenever code may have changed.
-    reference_cache: HashMap<(String, u64), Arc<Vec<Reference>>>,
+    reference_cache: HashMap<(String, u64), CachedReferences>,
     /// Instructions recorded by the last trace.
     trace: Vec<TraceEntry>,
     expect_system_breakpoint: bool,
@@ -165,6 +174,8 @@ struct Inner {
     /// Whether the `cutegdb` Python plugin namespace has been sourced into this gdb.
     plugins_ready: bool,
     plugins_active: bool,
+    /// The architecture gdb reported that cutegdb cannot disassemble, once it has said so.
+    unsupported_arch: Option<String>,
 }
 
 pub struct Debugger {
@@ -644,6 +655,20 @@ impl Debugger {
         }
     }
 
+    /// The code that runs for `address`: for a GNU indirect function (`strlen`, `memcpy`) the
+    /// implementation its resolver picks, which gdb finds by calling the resolver as it does for
+    /// `break strlen`; any other address is itself. Needs a paused process.
+    pub async fn code_address(&self, address: u64) -> u64 {
+        if !self.symbols().is_ifunc(address) || self.state() != DebugState::Paused {
+            return address;
+        }
+        let call = format!("(unsigned long)((void *(*)(void))0x{address:x})()");
+        match self.evaluate(&call).await {
+            Ok(target) if target != 0 => target,
+            _ => address,
+        }
+    }
+
     /// Software (`int3`) or hardware execution breakpoint; returns gdb's breakpoint number.
     pub async fn set_breakpoint(&self, address: u64, hardware: bool) -> Result<u32> {
         self.insert_breakpoint(address, hardware, false).await
@@ -948,6 +973,9 @@ impl Debugger {
 
     /// Open file descriptors of the (local) debuggee.
     pub async fn open_files(&self) -> Result<Vec<FileHandle>> {
+        if self.inner.lock().unwrap().remote {
+            return Err(DebugError::Invalid("open files are only listed for processes on this machine".into()));
+        }
         let pid = self.process_id().await?.ok_or_else(|| DebugError::Invalid("no running process".into()))?;
         tokio::task::spawn_blocking(move || crate::inspect::open_files(pid))
             .await
@@ -1075,35 +1103,69 @@ impl Debugger {
     pub async fn module_references(&self, module: &str) -> Result<Arc<Vec<Reference>>> {
         self.require_paused()?;
         let arch = self.arch().ok_or_else(|| DebugError::Invalid("no executable loaded".into()))?;
-        let (path, base, end) = {
+        let (path, base, end, sections, got) = {
             let symbols = self.symbols();
             let found = symbols.module(module).ok_or_else(|| DebugError::Invalid(format!("unknown module {module}")))?;
-            (found.path.clone(), found.base, found.end)
+            let sections: Vec<(u64, u64)> = found
+                .code_sections
+                .iter()
+                .map(|&(start, stop)| (start.max(found.base), stop.min(found.end)))
+                .filter(|(start, stop)| start < stop)
+                .collect();
+            (found.path.clone(), found.base, found.end, sections, found.got)
         };
         let key = (path.clone(), base);
-        if let Some(cached) = self.inner.lock().unwrap().reference_cache.get(&key).cloned() {
-            return Ok(cached);
+        let stop = *self.stops.borrow();
+        let cached = self
+            .inner
+            .lock()
+            .unwrap()
+            .reference_cache
+            .get(&key)
+            .map(|c| (c.references.clone(), c.code_hash, c.stop));
+        if let Some((references, _, seen)) = &cached
+            && *seen == stop
+        {
+            return Ok(references.clone());
         }
-        let code_ranges: Vec<(u64, u64)> = self
-            .memory_map()
-            .await?
-            .into_iter()
-            .filter(|m| m.path == path && m.perms.contains('x'))
-            .map(|m| (m.start, m.end))
-            .collect();
+        // Without section headers (a stripped or packed file), the executable mappings.
+        let code_ranges: Vec<(u64, u64)> = if sections.is_empty() {
+            self.memory_map().await?.into_iter().filter(|m| m.path == path && m.perms.contains('x')).map(|m| (m.start, m.end)).collect()
+        } else {
+            sections
+        };
         let mut code = Vec::new();
         for (start, stop) in code_ranges {
             code.extend(self.read_range(start, stop).await);
         }
-        let references = tokio::task::spawn_blocking(move || {
-            let disassembler = Disassembler::new(arch).ok()?;
-            Some(code.iter().flat_map(|(address, bytes)| disassembler.references(bytes, *address, base..end)).collect::<Vec<_>>())
-        })
-        .await
-        .map_err(|e| DebugError::Invalid(e.to_string()))?
-        .ok_or_else(|| DebugError::Invalid("disassembler unavailable".into()))?;
-        let references = Arc::new(references);
-        self.inner.lock().unwrap().reference_cache.insert(key, references.clone());
+        let code_hash = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            code.hash(&mut hasher);
+            hasher.finish()
+        };
+        let references = match cached {
+            Some((references, hash, _)) if hash == code_hash => references,
+            _ => {
+                let references = tokio::task::spawn_blocking(move || {
+                    let disassembler = Disassembler::new(arch).ok()?;
+                    Some(
+                        code.iter()
+                            .flat_map(|(address, bytes)| disassembler.references(bytes, *address, base..end, got))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .await
+                .map_err(|e| DebugError::Invalid(e.to_string()))?
+                .ok_or_else(|| DebugError::Invalid("disassembler unavailable".into()))?;
+                Arc::new(references)
+            }
+        };
+        self.inner
+            .lock()
+            .unwrap()
+            .reference_cache
+            .insert(key, CachedReferences { references: references.clone(), code_hash, stop });
         Ok(references)
     }
 
@@ -1118,7 +1180,7 @@ impl Debugger {
         Ok(references.iter().filter(|r| r.to == address).copied().collect())
     }
 
-    /// Instructions in `module` referring to strings of at least four characters.
+    /// Instructions in `module` referring to strings (see `referenced_string`).
     pub async fn string_references(&self, module: &str) -> Result<Vec<StringReference>> {
         let references = self.module_references(module).await?;
         let mut strings = Vec::new();
@@ -1133,8 +1195,8 @@ impl Debugger {
                 continue;
             }
             let bytes: Vec<u8> = self.read_memory(reference.to, 512).await.into_iter().map_while(|b| b).collect();
-            if let Some(found) = find_strings(&bytes, reference.to, 4).into_iter().find(|s| s.address == reference.to) {
-                strings.push(StringReference { from: reference.from, to: reference.to, text: found.text, wide: found.wide });
+            if let Some((text, wide)) = referenced_string(&bytes) {
+                strings.push(StringReference { from: reference.from, to: reference.to, text, wide });
             }
         }
         Ok(strings)
@@ -1168,8 +1230,14 @@ impl Debugger {
                 .modules()
                 .iter()
                 .find(|m| Path::new(&m.path) == executable)
-                .map(|m| m.name.clone())
                 .ok_or_else(|| DebugError::Invalid("the executable is not mapped".into()))?;
+            if module.deleted {
+                return Err(DebugError::Invalid(format!(
+                    "{} was replaced on disk after the program started; restart it before saving patches",
+                    executable.display()
+                )));
+            }
+            let module = module.name.clone();
             (executable, module, inner.database.patches.clone())
         };
         export_patched_file(&executable, &module, &patches, output).map_err(|e| DebugError::Invalid(e.to_string()))
@@ -1688,15 +1756,29 @@ impl Debugger {
         let bkptno = results.get_str("bkptno").and_then(|n| n.parse::<u32>().ok());
         let (arch, stop, refresh_symbols) = {
             let mut inner = self.inner.lock().unwrap();
-            let arch = frame
-                .and_then(|f| f.get_str("arch"))
-                .and_then(Arch::from_gdb)
-                .or(inner.arch)
-                .unwrap_or(Arch::X86_64);
-            if inner.arch != Some(arch) {
+            let reported = frame.and_then(|f| f.get_str("arch"));
+            let arch = match reported {
+                Some(name) => Arch::from_gdb(name),
+                None => inner.arch,
+            };
+            if inner.arch != arch {
                 inner.register_names.clear();
             }
-            inner.arch = Some(arch);
+            let unsupported = match (arch, reported) {
+                (None, Some(name)) if inner.unsupported_arch.as_deref() != Some(name) => {
+                    inner.unsupported_arch = Some(name.to_owned());
+                    Some(name.to_owned())
+                }
+                _ => None,
+            };
+            if let Some(name) = unsupported {
+                self.log(format!(
+                    "cutegdb cannot disassemble {name} code, so the CPU view stays empty. gdb's own commands still \
+                     work in the command bar."
+                ));
+            }
+            inner.arch = arch;
+            let arch = arch.unwrap_or(Arch::X86_64);
             inner.memory.clear();
             let pause_requested = std::mem::take(&mut inner.pause_requested);
             let stop = if std::mem::take(&mut inner.expect_system_breakpoint) {
@@ -1818,26 +1900,81 @@ impl Debugger {
 
     async fn refresh_symbols(&self) {
         let previous = self.symbols();
+        let remote = self.inner.lock().unwrap().remote;
         let table = match self.gdb.console_quiet("info proc mappings").await {
             Ok(text) => {
                 let mappings = parse_proc_mappings(&text);
+                // /proc/<pid>/map_files is this machine's; a remote pid means another process.
+                let pid = if remote { None } else { parse_mappings_process(&text) };
+                let reused = previous.clone();
                 if mappings.is_empty() {
                     None
                 } else {
-                    tokio::task::spawn_blocking(move || SymbolTable::from_mappings(&mappings, &previous)).await.ok()
+                    tokio::task::spawn_blocking(move || SymbolTable::from_mappings(&mappings, &reused, pid)).await.ok()
                 }
             }
             // Remote targets without /proc access keep the executable's static symbols.
             Err(_) => None,
         };
         let table = match table {
-            Some(table) => Some(table),
+            Some(table) => Some(self.check_new_modules(table, &previous, remote).await),
             None => self.relocated_executable_symbols().await,
         };
         if let Some(table) = table {
             self.inner.lock().unwrap().symbols = Arc::new(table);
             self.emit(DebugEvent::SymbolsChanged);
         }
+    }
+
+    /// Fills in what the files on this machine cannot say about modules new in `table`: the vdso's
+    /// symbols come from memory, and on a remote target a local file whose build id differs from
+    /// the one in the target's memory is a different file, so its symbols are not used.
+    async fn check_new_modules(&self, mut table: SymbolTable, previous: &SymbolTable, remote: bool) -> SymbolTable {
+        const MAX_VDSO: u64 = 1 << 20;
+        let new: Vec<Arc<Module>> =
+            table.modules().iter().filter(|m| !previous.modules().iter().any(|p| Arc::ptr_eq(p, m))).cloned().collect();
+        for module in new {
+            if module.path == "[vdso]" {
+                if module.symbols().is_empty() && module.end - module.base <= MAX_VDSO {
+                    let image: Option<Vec<u8>> =
+                        self.read_memory(module.base, (module.end - module.base) as usize).await.into_iter().collect();
+                    if let Some(image) = image {
+                        table.replace(Module::from_image(&module.path, &image, module.base, module.end));
+                    }
+                }
+                continue;
+            }
+            if !remote && !module.deleted {
+                continue;
+            }
+            let header: Option<Vec<u8>> = self.read_memory(module.base, PAGE_SIZE).await.into_iter().collect();
+            let running = header.as_deref().and_then(build_id_in_header);
+            let same = match (&running, &module.build_id) {
+                (Some(running), Some(file)) => running == file,
+                // Nothing to compare: a remote file is trusted as before, a replaced one is not.
+                _ => !module.deleted,
+            };
+            if same {
+                continue;
+            }
+            self.log(if module.deleted {
+                format!(
+                    "{} was replaced on disk after the program started, so its symbols are not used until the \
+                     program is restarted. Comments and labels are kept.",
+                    module.path
+                )
+            } else {
+                format!(
+                    "{} on this machine is not the file the target runs (their build ids differ), so its \
+                     symbols are not used.",
+                    module.path
+                )
+            });
+            let mut stripped = Module::new(&module.path, module.base, module.end, None, Vec::new());
+            stripped.deleted = module.deleted;
+            table.replace(stripped);
+        }
+        table
     }
 
     /// Without /proc mappings (QEMU's gdb stub), places the executable's symbols at the load address

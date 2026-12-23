@@ -186,6 +186,10 @@ pub mod qobject {
         text: String,
         edge_targets: Vec<u64>,
         edge_kinds: Vec<u8>,
+        /// What each edge's target is called (`hello.add`, or its address).
+        edge_labels: Vec<String>,
+        /// Set on every block when part of the function could not be decoded.
+        truncated: bool,
     }
 
     /// A built-in countermeasure plugin; category is 0 for anti-anti-debug, 1 for anti-anti-VM.
@@ -1132,7 +1136,8 @@ impl qobject::DebugSession {
 
     fn instruction_info(&self, address: u64) -> QString {
         let Some(debugger) = self.rust().debugger.clone() else { return QString::default() };
-        let arch = self.arch();
+        // Nothing to say about code of an architecture cutegdb cannot decode.
+        let Some(arch) = debugger.arch() else { return QString::default() };
         let symbols = debugger.symbols();
         let bytes = self.bytes(&debugger, address, arch.max_instruction_len());
         let readable: Vec<u8> = bytes.iter().map_while(|b| *b).collect();
@@ -1522,8 +1527,19 @@ impl qobject::DebugSession {
                 }
                 GraphBlock {
                     start: block.start,
+                    truncated: graph.truncated,
                     text: lines.join("\n"),
                     edge_targets: block.edges.iter().map(|(target, _)| *target).collect(),
+                    edge_labels: block
+                        .edges
+                        .iter()
+                        .map(|(target, _)| {
+                            symbols
+                                .label(*target)
+                                .or_else(|| Some(display_label(&symbols, &database, *target)).filter(|l| !l.is_empty()))
+                                .unwrap_or_else(|| arch.format_address(*target))
+                        })
+                        .collect(),
                     edge_kinds: block
                         .edges
                         .iter()
@@ -1693,6 +1709,7 @@ impl qobject::DebugSession {
         let Some(debugger) = self.rust().debugger.clone() else { return Vec::new() };
         let Some(arch) = debugger.arch() else { return Vec::new() };
         let rows = self.rust().references.lock().unwrap().clone();
+        let (symbols, database) = (debugger.symbols(), debugger.database());
         rows.into_iter()
             .map(|(address, info)| {
                 let bytes: Vec<u8> =
@@ -1700,9 +1717,10 @@ impl qobject::DebugSession {
                 let disassembly = self
                     .with_disassembler(arch, |d| d.disassemble(&bytes, address, 1).into_iter().next())
                     .flatten()
+                    // As the CPU view shows it, with `call hello.add` rather than an address.
                     .map(|insn| {
-                        let operands = format_operands(&insn.operands, insn.address, insn.len(), arch);
-                        if operands.is_empty() { insn.mnemonic } else { format!("{} {operands}", insn.mnemonic) }
+                        let row = disasm_row(&insn, &symbols, &database, arch);
+                        if row.operands.is_empty() { row.mnemonic } else { format!("{} {}", row.mnemonic, row.operands) }
                     })
                     .unwrap_or_else(|| "???".to_owned());
                 ReferenceRow { address, disassembly, info }
@@ -1867,6 +1885,13 @@ async fn evaluate(debugger: &Debugger, resolver: &SessionResolver, expression: &
     debugger.evaluate(&gdb_expression).await.map_err(|e| e.to_string())
 }
 
+/// Like `evaluate`, for an address code runs at: a GNU indirect function such as `strlen`
+/// becomes the implementation it resolves to, where a breakpoint is hit.
+async fn code_address(debugger: &Debugger, resolver: &SessionResolver, expression: &str) -> Result<u64, String> {
+    let address = evaluate(debugger, resolver, expression).await?;
+    Ok(debugger.code_address(address).await)
+}
+
 async fn goto(debugger: &Debugger, resolver: &SessionResolver, thread: &Thread, view: i32, expression: &str) -> Result<Option<String>, String> {
     let address = evaluate(debugger, resolver, expression).await?;
     let _ = thread.queue(move |obj| obj.goto_requested(view, address));
@@ -2012,7 +2037,7 @@ async fn set_breakpoints_enabled(
 ) -> Result<Option<String>, String> {
     let numbers: Vec<u32> = match target {
         Some(expression) => {
-            let address = evaluate(debugger, resolver, &expression).await?;
+            let address = code_address(debugger, resolver, &expression).await?;
             let bp = debugger
                 .breakpoint_at(address)
                 .ok_or_else(|| format!("No breakpoint at {}", resolver.arch.format_address(address)))?;
@@ -2083,7 +2108,7 @@ async fn run_command(
     match command {
         Command::Run(None) => done(debugger.run().await),
         Command::Run(Some(expression)) => {
-            let address = evaluate(debugger, resolver, &expression).await?;
+            let address = code_address(debugger, resolver, &expression).await?;
             done(debugger.run_to(address).await)
         }
         Command::Pause => done(debugger.pause().await),
@@ -2120,7 +2145,7 @@ async fn run_command(
             done(debugger.start().await)
         }
         Command::SetBreakpoint(expression) => {
-            let address = evaluate(debugger, resolver, &expression).await?;
+            let address = code_address(debugger, resolver, &expression).await?;
             if debugger.breakpoints().contains(&address) {
                 return Ok(Some(format!("Breakpoint already set at {}!", resolver.arch.format_address(address))));
             }
@@ -2128,7 +2153,7 @@ async fn run_command(
         }
         Command::DeleteBreakpoint(target) => {
             let addresses = match target {
-                Some(expression) => vec![evaluate(debugger, resolver, &expression).await?],
+                Some(expression) => vec![code_address(debugger, resolver, &expression).await?],
                 None => debugger.breakpoints(),
             };
             for address in addresses {
@@ -2141,7 +2166,7 @@ async fn run_command(
         Command::EnableBreakpoint(target) => set_breakpoints_enabled(debugger, resolver, target, true).await,
         Command::DisableBreakpoint(target) => set_breakpoints_enabled(debugger, resolver, target, false).await,
         Command::SetHardwareBreakpoint { address, access, size } => {
-            let address = evaluate(debugger, resolver, &address).await?;
+            let address = code_address(debugger, resolver, &address).await?;
             done(set_hardware_breakpoint(debugger, address, access, size).await)
         }
         Command::SetMemoryBreakpoint { address, access } => {
@@ -2166,14 +2191,14 @@ async fn run_command(
             Ok(None)
         }
         Command::SetBreakpointCondition { address, condition } => {
-            let address = evaluate(debugger, resolver, &address).await?;
+            let address = code_address(debugger, resolver, &address).await?;
             let bp = debugger
                 .breakpoint_at(address)
                 .ok_or_else(|| format!("No breakpoint at {}", resolver.arch.format_address(address)))?;
             done(set_breakpoint_condition(debugger, bp.number, &condition).await)
         }
         Command::SetBreakpointLog { address, text } => {
-            let address = evaluate(debugger, resolver, &address).await?;
+            let address = code_address(debugger, resolver, &address).await?;
             let (format, args) = translate_log_text(&text, resolver).map_err(|e| e.to_string())?;
             done(debugger.set_log_breakpoint(address, &format!("{format}\n"), &args).await.map(|_| ()))
         }

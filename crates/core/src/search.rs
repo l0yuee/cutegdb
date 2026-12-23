@@ -8,13 +8,22 @@ pub struct Pattern {
 }
 
 impl Pattern {
+    /// Hex bytes separated by spaces or not (`48 8B`, `488B`), with `?` for a wildcard nibble
+    /// (`4?`) and a lone `?` for a whole wildcard byte, as IDA writes signatures (`E8 ? ? ? ?`).
     pub fn parse(text: &str) -> Result<Pattern, String> {
-        let nibbles: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+        let mut nibbles: Vec<char> = Vec::new();
+        for token in text.split_whitespace() {
+            match token.chars().count() {
+                1 if token == "?" => nibbles.extend(['?', '?']),
+                // Joining `4 8` into 48 would search for something else than what was typed.
+                n if n % 2 == 1 => {
+                    return Err(format!("\"{token}\" in the pattern is not whole bytes; write a byte as two digits, like 0{token}"));
+                }
+                _ => nibbles.extend(token.chars()),
+            }
+        }
         if nibbles.is_empty() {
             return Err("empty pattern".into());
-        }
-        if !nibbles.len().is_multiple_of(2) {
-            return Err(format!("odd number of nibbles in pattern \"{text}\""));
         }
         let nibble = |c: char| -> Result<(u8, u8), String> {
             match c {
@@ -81,6 +90,81 @@ fn printable(b: u8) -> bool {
     (0x20..0x7f).contains(&b) || b == b'\t'
 }
 
+/// The string that code refers to at the start of `data`, shown with `\n`, `\r`, `\t` and `\\`
+/// escaped, and whether it is wide. Wide strings are UTF-32LE (`wchar_t` on Linux) or UTF-16LE and
+/// start with an ASCII character; other text is UTF-8. A string ends at a NUL, where two
+/// characters are enough (`OK`), or at the first other control character, where it takes four.
+pub fn referenced_string(data: &[u8]) -> Option<(String, bool)> {
+    const TERMINATED: usize = 2;
+    const UNTERMINATED: usize = 4;
+    let allowed = |c: char| !c.is_control() || matches!(c, '\t' | '\n' | '\r');
+    let finish = |chars: Vec<char>, terminated: bool, wide: bool| {
+        let enough = if terminated { TERMINATED } else { UNTERMINATED };
+        (chars.len() >= enough).then(|| (escape(&chars.iter().collect::<String>()), wide))
+    };
+    let ascii_start = data.first().is_some_and(|&b| b.is_ascii() && allowed(b as char));
+    for unit in [4, 2] {
+        let wide = ascii_start && data.len() >= unit && data[1..unit].iter().all(|&b| b == 0);
+        if !wide {
+            continue;
+        }
+        let units: Vec<u32> = data
+            .chunks_exact(unit)
+            .map(|c| if unit == 4 { u32::from_le_bytes([c[0], c[1], c[2], c[3]]) } else { u32::from(u16::from_le_bytes([c[0], c[1]])) })
+            .collect();
+        let mut chars = Vec::new();
+        let mut terminated = false;
+        let decoded: Vec<Option<char>> = if unit == 4 {
+            units.iter().map(|&u| char::from_u32(u)).collect()
+        } else {
+            char::decode_utf16(units.iter().map(|&u| u as u16)).map(Result::ok).collect()
+        };
+        for c in decoded {
+            match c {
+                Some('\0') => {
+                    terminated = true;
+                    break;
+                }
+                Some(c) if allowed(c) => chars.push(c),
+                _ => break,
+            }
+        }
+        return finish(chars, terminated, true);
+    }
+    let text = match std::str::from_utf8(data) {
+        Ok(text) => text,
+        Err(e) => std::str::from_utf8(&data[..e.valid_up_to()]).unwrap_or_default(),
+    };
+    let mut chars = Vec::new();
+    let mut terminated = false;
+    for c in text.chars() {
+        if c == '\0' {
+            terminated = true;
+            break;
+        }
+        if !allowed(c) {
+            break;
+        }
+        chars.push(c);
+    }
+    finish(chars, terminated, false)
+}
+
+/// `a\nb` → `a\\nb`, as x64dbg shows string text.
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\\' => out.push_str("\\\\"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// ASCII and UTF-16LE strings of at least `min_len` printable characters in `data` (at `base`).
 pub fn find_strings(data: &[u8], base: u64, min_len: usize) -> Vec<FoundString> {
     let min_len = min_len.max(1);
@@ -142,6 +226,10 @@ mod tests {
         assert!(Pattern::parse("10 20 30 40 50 60 70 80 90 a0 b0 c0 d0 e0").unwrap().find_all(&code, 0, 10).is_empty());
         assert!(Pattern::parse("").is_err());
         assert!(Pattern::parse("4").is_err());
+        assert!(Pattern::parse("4 8 8B").is_err(), "not 48 8B");
+        assert!(Pattern::parse("488").is_err());
+        assert_eq!(Pattern::parse("E8 ? ? ? ?").unwrap().find_all(&code, 0, 10), [4]);
+        assert_eq!(Pattern::parse("48 ? E5").unwrap().find_all(&code, 0x1000, 10), [0x1001]);
         assert!(Pattern::parse("zz").is_err());
         assert_eq!(Pattern::parse("?? ?? ??").unwrap().len(), 3);
     }
@@ -162,5 +250,23 @@ mod tests {
         assert_eq!(summary, [(2, "x=%d", false), (8, "hello world", false), (24, "Wide", true)]);
         assert_eq!(find_strings(b"x=%d", 0, 3)[0].text, "x=%d", "string at the end of the buffer");
         assert!(find_strings(b"abc", 0, 4).is_empty());
+    }
+
+    #[test]
+    fn referenced_strings() {
+        let s = |data: &[u8]| referenced_string(data);
+        assert_eq!(s(b"Usage:\n  prog FILE\0"), Some(("Usage:\\n  prog FILE".into(), false)));
+        assert_eq!(s(b"OK\0"), Some(("OK".into(), false)));
+        assert_eq!(s(b"%d\n\0"), Some(("%d\\n".into(), false)));
+        assert_eq!(s(b"C:\\x\0"), Some(("C:\\\\x".into(), false)));
+        assert_eq!(s("Grüße, 世界\0".as_bytes()), Some(("Grüße, 世界".into(), false)));
+        assert_eq!(s(b"A\0"), None, "one character");
+        assert_eq!(s(b"ab\x01"), None, "not terminated and short");
+        assert_eq!(s(b"abcd\x01"), Some(("abcd".into(), false)));
+        assert_eq!(s(b"\x48\x89\xe5\x00"), None, "code bytes");
+        let utf32: Vec<u8> = "wide\0".chars().flat_map(|c| (c as u32).to_le_bytes()).collect();
+        assert_eq!(s(&utf32), Some(("wide".into(), true)));
+        let utf16: Vec<u8> = "wïde\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(s(&utf16), Some(("wïde".into(), true)));
     }
 }

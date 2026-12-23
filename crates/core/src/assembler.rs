@@ -113,7 +113,9 @@ fn prepare_statement(arch: Arch, statement: &str, address: u64, resolve: &dyn Fn
     let is_x86 = arch != Arch::AArch64;
     let is_prefix = PREFIXES.contains(&mnemonic.as_str()) || mnemonic.starts_with('{'); // `{vex} vaddps ...`
     if is_x86 && is_prefix && !operands.is_empty() {
-        return Ok(format!("{mnemonic} {}", prepare_statement(arch, operands, address, resolve)?));
+        let statement = prepare_statement(arch, operands, address, resolve)?;
+        // GAS no longer knows MPX's `bnd`, which does nothing on processors without MPX.
+        return Ok(if mnemonic == "bnd" { statement } else { format!("{mnemonic} {statement}") });
     }
     if let Some(operands) = rewrite_branch_target(arch, &mnemonic, operands, address, resolve) {
         return Ok(format!("{mnemonic} {operands}"));
@@ -141,6 +143,9 @@ fn convert_words(operands: &str, resolve: &dyn Fn(&str) -> Option<u64>) -> Strin
         let word = &tail[..end];
         let replacement = if let Some(decimal) = word.strip_prefix('.').filter(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit())) {
             decimal.to_owned()
+        } else if word.eq_ignore_ascii_case("tword") || word.eq_ignore_ascii_case("xword") {
+            // x64dbg's and capstone's names for GAS's 80-bit `tbyte`.
+            "tbyte".to_owned()
         } else if word.starts_with("0x") || word.starts_with("0X") || is_reserved(word) {
             word.to_owned()
         } else if let Some(address) = resolve(word) {
@@ -278,6 +283,48 @@ mod tests {
         assert_eq!(asm(Arch::X86_64, "nop; ret", 0).unwrap(), [0x90, 0xc3]);
         assert_eq!(asm(Arch::X86_64, "push rbp", 0).unwrap(), [0x55]);
         assert_eq!(asm(Arch::X86_64, "mov qword ptr ss:[rbp-8], rax", 0).unwrap(), [0x48, 0x89, 0x45, 0xf8]);
+    }
+
+    /// Instructions whose displayed text GAS used to reject or read differently.
+    #[test]
+    fn awkward_displayed_instructions_assemble_back() {
+        use crate::disasm::Disassembler;
+        use crate::format::display_operands;
+        let cases: [(Arch, &[u8]); 20] = [
+            (Arch::X86_64, &[0xa4]),                               // movsb
+            (Arch::X86_64, &[0xf3, 0xa4]),                         // rep movsb
+            (Arch::X86_64, &[0xab]),                               // stosd
+            (Arch::X86_64, &[0xae]),                               // scasb
+            (Arch::X86_64, &[0xa6]),                               // cmpsb
+            (Arch::X86_64, &[0xac]),                               // lodsb
+            (Arch::X86_64, &[0xdb, 0x28]),                         // fld tbyte ptr [rax]
+            (Arch::X86_64, &[0xff, 0x28]),                         // jmp far
+            (Arch::X86_64, &[0xff, 0x18]),                         // call far
+            (Arch::X86_64, &[0x48, 0x83, 0xc4, 0x80]),             // add rsp, -0x80
+            (Arch::X86_64, &[0x83, 0xc0, 0xff]),                   // add eax, -1
+            (Arch::X86_64, &[0x66, 0x83, 0xc0, 0xff]),             // add ax, -1
+            (Arch::X86_64, &[0x6a, 0xff]),                         // push -1
+            (Arch::X86_64, &[0x48, 0x6b, 0xc1, 0xfd]),             // imul rax, rcx, -3
+            (Arch::X86_64, &[0x48, 0x8b, 0x04, 0x6d, 0x10, 0, 0, 0]), // [rbp*2 + 0x10]
+            (Arch::X86_64, &[0x48, 0x8b, 0x05, 0, 0, 0, 0]),       // [rip]
+            (Arch::X86_64, &[0x0f, 0x10, 0x04, 0x6d, 0, 0, 0, 0]), // movups xmm0, [rbp*2]
+            (Arch::X86_64, &[0x3e, 0xff, 0xe0]),                   // notrack jmp rax
+            (Arch::X86, &[0x6a, 0xff]),                            // push -1
+            (Arch::X86, &[0xff, 0x28]),                            // jmp far
+        ];
+        for (arch, bytes) in cases {
+            let d = Disassembler::new(arch).unwrap();
+            let insn = d.disassemble(bytes, 0x1000, 1).remove(0);
+            let text = format!("{} {}", insn.mnemonic, display_operands(&insn, None, arch)).trim_end().to_owned();
+            let assembled = asm(arch, &text, 0x1000).unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert!(assembled.len() <= bytes.len(), "{text}: {assembled:02x?}");
+            let again = d.disassemble(&assembled, 0x1000, 1).remove(0);
+            let shown = format!("{} {}", again.mnemonic, display_operands(&again, None, arch)).trim_end().to_owned();
+            assert_eq!(shown, text, "{bytes:02x?}");
+        }
+        // `bnd` is dropped: GAS rejects it, and without MPX it does nothing.
+        assert_eq!(asm(Arch::X86_64, "bnd jmp 1006", 0x1000).unwrap(), [0xeb, 0x04]);
+        assert_eq!(asm(Arch::X86_64, "fld tword ptr ds:[rax]", 0).unwrap(), [0xdb, 0x28]);
     }
 
     #[test]

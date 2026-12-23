@@ -5,6 +5,7 @@ use capstone::arch::arm64::Arm64OperandType;
 use capstone::arch::x86::{X86OperandType, X86Reg};
 use capstone::arch::{self, ArchOperand, BuildsCapstone, BuildsCapstoneSyntax};
 use capstone::{Capstone, Insn, InsnGroupType};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InsnKind {
@@ -45,6 +46,18 @@ impl Instruction {
     pub fn is_branch(&self) -> bool {
         matches!(self.kind, InsnKind::Jump | InsnKind::ConditionalJump)
     }
+
+    /// Whether execution never continues with the next instruction: a return, an unconditional
+    /// jump, or an instruction that stops the program (`hlt`, `ud2`, `int3`, AArch64 `brk`).
+    pub fn ends_flow(&self) -> bool {
+        matches!(self.kind, InsnKind::Ret | InsnKind::Jump)
+            || matches!(base_mnemonic(&self.mnemonic), "hlt" | "ud0" | "ud1" | "ud2" | "int3" | "brk" | "udf")
+    }
+}
+
+/// The mnemonic without prefixes: `bnd jmp` → `jmp`, `rep stosb` → `stosb`.
+pub fn base_mnemonic(mnemonic: &str) -> &str {
+    mnemonic.rsplit(' ').next().unwrap_or(mnemonic)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -64,7 +77,12 @@ pub struct Reference {
 
 pub struct Disassembler {
     cs: Capstone,
+    arch: Arch,
 }
+
+/// Instructions `references` decodes at a time. Capstone keeps about 1.7 KB of detail per
+/// instruction, which for all of a large library at once is gigabytes.
+const REFERENCE_BATCH: usize = 4096;
 
 impl Disassembler {
     pub fn new(arch: Arch) -> Result<Self, capstone::Error> {
@@ -77,7 +95,7 @@ impl Disassembler {
                 .build()?,
             Arch::AArch64 => Capstone::new().arm64().mode(arch::arm64::ArchMode::Arm).detail(true).build()?,
         };
-        Ok(Self { cs })
+        Ok(Self { cs, arch })
     }
 
     /// Decodes up to `count` instructions, stopping at the first undecodable byte.
@@ -89,17 +107,25 @@ impl Disassembler {
     }
 
     /// Linear sweep over `code` (starting at `base`) collecting calls, jumps and data references
-    /// whose destination lies in `within`, typically the module's address range.
-    pub fn references(&self, code: &[u8], base: u64, within: std::ops::Range<u64>) -> Vec<Reference> {
+    /// whose destination lies in `within`, typically the module's address range. `got` is where
+    /// i386 position-independent code keeps `ebx` (the module's `.got.plt`), through which it
+    /// reaches its data.
+    pub fn references(&self, code: &[u8], base: u64, within: std::ops::Range<u64>, got: Option<u64>) -> Vec<Reference> {
+        // AArch64 instructions are 4 bytes and aligned.
+        let step = if self.arch == Arch::AArch64 { 4 } else { 1 };
+        let mask = if self.arch == Arch::X86 { u64::from(u32::MAX) } else { u64::MAX };
         let mut references = Vec::new();
+        // AArch64 registers loaded by `adrp` with a page address, until the next branch.
+        let mut pages: HashMap<u16, u64> = HashMap::new();
         let mut offset = 0usize;
         while offset < code.len() {
             let start = base + offset as u64;
-            let decoded = match self.cs.disasm_all(&code[offset..], start) {
+            let decoded = match self.cs.disasm_count(&code[offset..], start, REFERENCE_BATCH) {
                 Ok(insns) if !insns.is_empty() => insns,
-                // Undecodable byte (data in the code section): resynchronise on the next one.
+                // Undecodable bytes (data in the code section): resynchronise after them.
                 _ => {
-                    offset += 1;
+                    offset += step;
+                    pages.clear();
                     continue;
                 }
             };
@@ -108,6 +134,7 @@ impl Disassembler {
                 let next = address + insn.bytes().len() as u64;
                 let converted = self.convert(insn);
                 let mut push = |to: u64, kind| {
+                    let to = to & mask;
                     if within.contains(&to) {
                         references.push(Reference { from: address, to, kind });
                     }
@@ -117,18 +144,54 @@ impl Disassembler {
                     (InsnKind::Jump | InsnKind::ConditionalJump, Some(target)) => push(target, ReferenceKind::Jump),
                     _ => {
                         let Ok(detail) = self.cs.insn_detail(insn) else { continue };
-                        for operand in detail.arch_detail().operands() {
+                        let operands = detail.arch_detail().operands();
+                        let mnemonic = converted.mnemonic.as_str();
+                        let register = |index: usize| match operands.get(index) {
+                            Some(ArchOperand::Arm64Operand(op)) => match op.op_type {
+                                Arm64OperandType::Reg(reg) => Some(reg.0),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        // `adrp x0, page` and then `add x1, x0, #off` or `ldr x1, [x0, #off]`.
+                        if mnemonic == "adrp" {
+                            if let (Some(destination), Some(ArchOperand::Arm64Operand(op))) = (register(0), operands.get(1))
+                                && let Arm64OperandType::Imm(page) = op.op_type
+                            {
+                                pages.insert(destination, page as u64);
+                            }
+                            continue;
+                        }
+                        if mnemonic == "add"
+                            && let (Some(source), Some(ArchOperand::Arm64Operand(op))) = (register(1), operands.get(2))
+                            && let (Some(page), Arm64OperandType::Imm(offset)) = (pages.get(&source), &op.op_type)
+                        {
+                            push(page.wrapping_add(*offset as u64), ReferenceKind::Data);
+                            continue;
+                        }
+                        for operand in &operands {
                             let target = match operand {
                                 ArchOperand::X86Operand(op) => match op.op_type {
                                     X86OperandType::Mem(mem) if u32::from(mem.base().0) == X86Reg::X86_REG_RIP => {
                                         Some(next.wrapping_add(mem.disp() as u64))
                                     }
                                     X86OperandType::Mem(mem) if mem.base().0 == 0 && mem.index().0 == 0 => Some(mem.disp() as u64),
+                                    X86OperandType::Mem(mem)
+                                        if self.arch == Arch::X86 && u32::from(mem.base().0) == X86Reg::X86_REG_EBX =>
+                                    {
+                                        got.map(|got| got.wrapping_add(mem.disp() as u64))
+                                    }
                                     X86OperandType::Imm(value) => Some(value as u64),
                                     _ => None,
                                 },
-                                ArchOperand::Arm64Operand(op) if converted.mnemonic == "adr" => match op.op_type {
-                                    Arm64OperandType::Imm(value) => Some(value as u64),
+                                ArchOperand::Arm64Operand(op) => match op.op_type {
+                                    // `adr x0, label` and literal loads (`ldr x0, label`).
+                                    Arm64OperandType::Imm(value) if mnemonic == "adr" || mnemonic.starts_with("ldr") => {
+                                        Some(value as u64)
+                                    }
+                                    Arm64OperandType::Mem(mem) => {
+                                        pages.get(&mem.base().0).map(|page| page.wrapping_add(mem.disp() as i64 as u64))
+                                    }
                                     _ => None,
                                 },
                                 _ => None,
@@ -138,6 +201,9 @@ impl Disassembler {
                             }
                         }
                     }
+                }
+                if !matches!(converted.kind, InsnKind::Normal | InsnKind::Nop | InsnKind::PushPop) {
+                    pages.clear();
                 }
             }
             let last = decoded.iter().last().map_or(start, |insn| insn.address() + insn.bytes().len() as u64);
@@ -176,16 +242,19 @@ impl Disassembler {
 
     fn convert(&self, insn: &Insn) -> Instruction {
         let mnemonic = insn.mnemonic().unwrap_or_default().to_owned();
+        let base = base_mnemonic(&mnemonic);
         let mut kind = InsnKind::Normal;
         let mut target = None;
         if let Ok(detail) = self.cs.insn_detail(insn) {
             let has = |group: u32| detail.groups().iter().any(|g| u32::from(g.0) == group);
+            // Capstone does not count `loop` among the jumps.
+            let counted_loop = matches!(base, "loop" | "loope" | "loopne" | "loopz" | "loopnz");
             kind = if has(InsnGroupType::CS_GRP_CALL) {
                 InsnKind::Call
             } else if has(InsnGroupType::CS_GRP_RET) {
                 InsnKind::Ret
-            } else if has(InsnGroupType::CS_GRP_JUMP) {
-                if is_unconditional_jump(&mnemonic) { InsnKind::Jump } else { InsnKind::ConditionalJump }
+            } else if has(InsnGroupType::CS_GRP_JUMP) || counted_loop {
+                if is_unconditional_jump(base) { InsnKind::Jump } else { InsnKind::ConditionalJump }
             } else if has(InsnGroupType::CS_GRP_INT) {
                 InsnKind::Interrupt
             } else {
@@ -207,9 +276,12 @@ impl Disassembler {
             }
         }
         if kind == InsnKind::Normal {
-            if mnemonic.starts_with("nop") || mnemonic.starts_with("endbr") {
+            if base.starts_with("nop") || base.starts_with("endbr") {
                 kind = InsnKind::Nop;
-            } else if mnemonic.starts_with("push") || mnemonic.starts_with("pop") {
+            } else if matches!(
+                base,
+                "push" | "pop" | "pushf" | "popf" | "pushfd" | "popfd" | "pushfq" | "popfq" | "pusha" | "popa" | "pushad" | "popad"
+            ) {
                 kind = InsnKind::PushPop;
             }
         }
@@ -225,7 +297,8 @@ impl Disassembler {
 }
 
 fn is_unconditional_jump(mnemonic: &str) -> bool {
-    matches!(mnemonic, "jmp" | "ljmp" | "b" | "br" | "braa" | "brab" | "braaz" | "brabz")
+    // AArch64 `b.al` and `b.nv` always branch.
+    matches!(mnemonic, "jmp" | "ljmp" | "b" | "b.al" | "b.nv" | "br" | "braa" | "brab" | "braaz" | "brabz")
 }
 
 #[cfg(test)]
@@ -259,6 +332,28 @@ mod tests {
     }
 
     #[test]
+    fn prefixes_loops_and_stops_are_classified_by_what_they_do() {
+        let bnd = one(Arch::X86_64, &[0xf2, 0xe9, 0, 0, 0, 0], 0x1000);
+        assert_eq!((bnd.mnemonic.as_str(), bnd.kind, bnd.target), ("bnd jmp", InsnKind::Jump, Some(0x1006)));
+        let notrack = one(Arch::X86_64, &[0x3e, 0xff, 0xe0], 0);
+        assert_eq!((notrack.kind, notrack.target), (InsnKind::Jump, None));
+        assert!(notrack.ends_flow());
+        for (bytes, mnemonic) in [(&[0xe2, 0xfe][..], "loop"), (&[0xe1, 0xfe], "loope"), (&[0xe0, 0xfe], "loopne"), (&[0xe3, 0xfe], "jrcxz")] {
+            let insn = one(Arch::X86_64, bytes, 0x2000);
+            assert_eq!((insn.mnemonic.as_str(), insn.kind, insn.target), (mnemonic, InsnKind::ConditionalJump, Some(0x2000)));
+            assert!(!insn.ends_flow());
+        }
+        let popcnt = one(Arch::X86_64, &[0xf3, 0x0f, 0xb8, 0xc1], 0);
+        assert_eq!((popcnt.mnemonic.as_str(), popcnt.kind), ("popcnt", InsnKind::Normal));
+        assert_eq!(one(Arch::X86_64, &[0x9c], 0).kind, InsnKind::PushPop);
+        for bytes in [&[0xf4][..], &[0x0f, 0x0b], &[0xcc]] {
+            assert!(one(Arch::X86_64, bytes, 0).ends_flow(), "{bytes:02x?}");
+        }
+        assert!(!one(Arch::X86_64, &[0xcd, 0x80], 0).ends_flow(), "int 0x80 returns");
+        assert!(!one(Arch::X86_64, &[0x74, 0x02], 0).ends_flow());
+    }
+
+    #[test]
     fn x86_32_mode() {
         let call = one(Arch::X86, &[0xe8, 0xfb, 0xff, 0xff, 0xff], 0x1000);
         assert_eq!((call.kind, call.target), (InsnKind::Call, Some(0x1000)));
@@ -279,6 +374,9 @@ mod tests {
         assert_eq!((tbz.kind, tbz.target), (InsnKind::ConditionalJump, Some(0x4008)));
         let cbz = one(Arch::AArch64, &[0x40, 0x00, 0x00, 0xb4], 0x4000);
         assert_eq!((cbz.kind, cbz.target), (InsnKind::ConditionalJump, Some(0x4008)));
+        let always = one(Arch::AArch64, &[0x4e, 0x00, 0x00, 0x54], 0x4000);
+        assert_eq!((always.mnemonic.as_str(), always.kind, always.target), ("b.al", InsnKind::Jump, Some(0x4008)));
+        assert!(one(Arch::AArch64, &[0x00, 0x00, 0x20, 0xd4], 0).ends_flow(), "brk #0");
     }
 
     #[test]
@@ -294,7 +392,7 @@ mod tests {
             0xb8, 0x05, 0x00, 0x00, 0x00, // 1015: mov eax, 5 (outside the module)
             0x8b, 0x04, 0x25, 0x00, 0x30, 0x00, 0x00, // 101a: mov eax, dword ptr [0x3000]
         ];
-        let references = d.references(&code, 0x1000, 0x1000..0x4000);
+        let references = d.references(&code, 0x1000, 0x1000..0x4000, None);
         let summary: Vec<_> = references.iter().map(|r| (r.from, r.to, r.kind)).collect();
         assert_eq!(
             summary,
@@ -306,6 +404,38 @@ mod tests {
                 (0x101a, 0x3000, ReferenceKind::Data),
             ]
         );
+    }
+
+    #[test]
+    fn aarch64_references_through_pages_and_literals() {
+        let d = Disassembler::new(Arch::AArch64).unwrap();
+        let words: [u32; 7] = [
+            0x9000_0060, // 4000: adrp x0, 0x10000
+            0x9100_8001, // 4004: add x1, x0, #0x20
+            0x9000_0062, // 4008: adrp x2, 0x10000
+            0xf940_0c43, // 400c: ldr x3, [x2, #0x18]
+            0x5800_0184, // 4010: ldr x4, 0x4040
+            0xffff_ffff, // 4014: not an instruction
+            0x1000_0745, // 4018: adr x5, 0x4100
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let summary: Vec<_> =
+            d.references(&code, 0x4000, 0x4000..0x20000, None).iter().map(|r| (r.from, r.to)).collect();
+        assert_eq!(summary, [(0x4004, 0x10020), (0x400c, 0x10018), (0x4010, 0x4040), (0x4018, 0x4100)]);
+    }
+
+    #[test]
+    fn i386_references_through_the_got_register_and_high_addresses() {
+        let d = Disassembler::new(Arch::X86).unwrap();
+        let code = [
+            0x8b, 0x83, 0x20, 0x00, 0x00, 0x00, // 1000: mov eax, [ebx + 0x20]
+            0x8d, 0x83, 0x08, 0xe0, 0xff, 0xff, // 1006: lea eax, [ebx - 0x1ff8]
+            0xa1, 0x00, 0x10, 0x00, 0x80, // 100c: mov eax, [0x80001000]
+        ];
+        let summary: Vec<_> = d.references(&code, 0x1000, 0x1000..0x4000, Some(0x3000)).iter().map(|r| (r.from, r.to)).collect();
+        assert_eq!(summary, [(0x1000, 0x3020), (0x1006, 0x1008)]);
+        let high: Vec<_> = d.references(&code, 0x1000, 0x8000_0000..0x8000_2000, None).iter().map(|r| (r.from, r.to)).collect();
+        assert_eq!(high, [(0x100c, 0x8000_1000)]);
     }
 
     #[test]

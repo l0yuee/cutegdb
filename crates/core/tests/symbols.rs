@@ -43,7 +43,7 @@ fn relocated_symbols_match_nm_and_readelf() {
         base + 0x1000,
         base + 0x2000
     ));
-    let table = SymbolTable::from_mappings(&mappings, &SymbolTable::default());
+    let table = SymbolTable::from_mappings(&mappings, &SymbolTable::default(), None);
 
     let module = table.module("core_sym64").expect("executable module");
     assert_eq!((module.base, module.end), (base, base + 0x2000));
@@ -56,7 +56,7 @@ fn relocated_symbols_match_nm_and_readelf() {
     assert!(table.module_at(0x7ffffffe0000).is_none(), "[stack] must not be a module");
 
     // Unchanged modules are reused rather than re-parsed.
-    let again = SymbolTable::from_mappings(&mappings, &table);
+    let again = SymbolTable::from_mappings(&mappings, &table, None);
     assert!(std::ptr::eq(&*again.modules()[0], &*table.modules()[0]));
 
     // Before the process runs, symbols sit at link-time addresses.

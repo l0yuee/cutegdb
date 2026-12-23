@@ -53,7 +53,16 @@ fn tokenize(text: &str) -> Result<Vec<Token>, ExprError> {
             continue;
         }
         if is_word(c) {
-            let end = rest.find(|ch: char| !is_word(ch)).unwrap_or(rest.len());
+            let mut end = 0;
+            loop {
+                end += rest[end..].find(|ch: char| !is_word(ch)).unwrap_or(rest.len() - end);
+                // C++ and Rust paths (`ns::add`); a single colon is x64dbg's `dword:[...]`.
+                if rest[end..].starts_with("::") && rest[end + 2..].starts_with(is_word) {
+                    end += 2;
+                    continue;
+                }
+                break;
+            }
             tokens.push(Token::Word(rest[..end].to_owned()));
             rest = &rest[end..];
             continue;
@@ -352,6 +361,7 @@ pub(crate) mod tests {
                 "main" | "hello.main" => Some(0x401000),
                 "add" => Some(0x401100),
                 "hello.EntryPoint" => Some(0x400f00),
+                "ns::add" | "app.ns::add" => Some(0x402000),
                 _ => None,
             }
         }
@@ -381,6 +391,14 @@ pub(crate) mod tests {
         assert_eq!(ok("(rax+1)<<2"), "($rax + 0x1) << 0x2");
         assert_eq!(ok("r8b + r15d"), "$r8l + $r15d");
         assert_eq!(ok("$_exitcode"), "$_exitcode");
+    }
+
+    #[test]
+    fn cpp_paths_are_one_name() {
+        assert_eq!(ok("ns::add"), "0x402000");
+        assert_eq!(ok("app.ns::add+4"), "0x402000 + 0x4");
+        assert!(tr(Arch::X86_64, "ns:").is_err());
+        assert!(tr(Arch::X86_64, "ns::").is_err());
     }
 
     #[test]

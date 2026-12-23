@@ -31,7 +31,8 @@ async fn pattern_search_string_references_and_xrefs() {
     // The only string is printf's format: PLT stubs reading GOT pointers do not count.
     assert_eq!(strings.len(), 1, "{strings:x?}");
     let format = &strings[0];
-    assert_eq!(format.text, "x=%d");
+    // The line break is part of the string, shown escaped.
+    assert_eq!(format.text, "x=%d\\n");
     assert!(symbols.label(format.from).unwrap().starts_with("search_hello64.main+"));
     assert!(!format.wide);
 

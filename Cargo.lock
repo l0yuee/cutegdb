@@ -135,6 +135,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cpp_demangle"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b0fa7b695ebf7023a5af95490233db9d2987c212ce56ec1cf831763f9deaf80"
+dependencies = [
+ "cfg-if",
+]
+
+[[package]]
 name = "cutegdb"
 version = "0.1.0"
 dependencies = [
@@ -161,9 +170,11 @@ name = "cutegdb-core"
 version = "0.1.0"
 dependencies = [
  "capstone",
+ "cpp_demangle",
  "cutegdb-mi",
  "nix",
  "object",
+ "rustc-demangle",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
@@ -499,6 +510,12 @@ name = "r-efi"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
+
+[[package]]
+name = "rustc-demangle"
+version = "0.1.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb"
 
 [[package]]
 name = "rustversion"

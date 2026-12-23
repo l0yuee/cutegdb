@@ -35,5 +35,5 @@ pub use inspect::{FileHandle, Frame, SignalInfo, ThreadInfo, parse_frames, parse
 pub use memory::{MemoryCache, PAGE_SIZE};
 pub use plugins::{PluginCategory, PluginInfo, catalog as plugin_catalog, info as plugin_info};
 pub use registers::{RegValue, Register, parse_value};
-pub use search::{FoundString, Pattern, StringReference, find_strings};
+pub use search::{FoundString, Pattern, StringReference, find_strings, referenced_string};
 pub use symbols::{Mapping, Module, Symbol, SymbolTable, parse_proc_mappings};
