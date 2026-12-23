@@ -28,11 +28,70 @@ fn flag_bit(arch: Arch, name: &str) -> Option<u32> {
 /// gdb commands that are also register or libc names (`si`, `step`, `kill`), so that a lone one
 /// typed in the command bar is run rather than shown as a value.
 const GDB_COMMAND_WORDS: [&str; 64] = [
-    "si", "ni", "s", "n", "c", "u", "f", "p", "l", "i", "x", "b", "step", "next", "stepi", "nexti", "cont",
-    "continue", "finish", "until", "advance", "jump", "call", "print", "list", "info", "show", "set", "delete",
-    "disable", "enable", "watch", "rwatch", "awatch", "break", "tbreak", "catch", "display", "undisplay", "frame",
-    "up", "down", "backtrace", "bt", "where", "thread", "signal", "shell", "echo", "file", "kill", "start", "starti",
-    "run", "attach", "detach", "core", "target", "monitor", "inferior", "checkpoint", "record", "help", "pwd",
+    "si",
+    "ni",
+    "s",
+    "n",
+    "c",
+    "u",
+    "f",
+    "p",
+    "l",
+    "i",
+    "x",
+    "b",
+    "step",
+    "next",
+    "stepi",
+    "nexti",
+    "cont",
+    "continue",
+    "finish",
+    "until",
+    "advance",
+    "jump",
+    "call",
+    "print",
+    "list",
+    "info",
+    "show",
+    "set",
+    "delete",
+    "disable",
+    "enable",
+    "watch",
+    "rwatch",
+    "awatch",
+    "break",
+    "tbreak",
+    "catch",
+    "display",
+    "undisplay",
+    "frame",
+    "up",
+    "down",
+    "backtrace",
+    "bt",
+    "where",
+    "thread",
+    "signal",
+    "shell",
+    "echo",
+    "file",
+    "kill",
+    "start",
+    "starti",
+    "run",
+    "attach",
+    "detach",
+    "core",
+    "target",
+    "monitor",
+    "inferior",
+    "checkpoint",
+    "record",
+    "help",
+    "pwd",
 ];
 
 /// Whether `name` is a register or flag in x64dbg's expressions.
@@ -161,7 +220,10 @@ fn translate(text: &str, resolver: &impl Resolver, typed: bool) -> Result<String
                                 return Err(ExprError::BadSize(word.clone()));
                             }
                             let base = word.to_ascii_lowercase();
-                            out.push_str(&format!("{}(unsigned long)${base}_base + (", dereference(pointer_type(arch), typed)));
+                            out.push_str(&format!(
+                                "{}(unsigned long)${base}_base + (",
+                                dereference(pointer_type(arch), typed)
+                            ));
                             open.push(Token::SegmentOpen);
                         }
                         Some(Token::BracketOpen) => {
@@ -173,7 +235,8 @@ fn translate(text: &str, resolver: &impl Resolver, typed: bool) -> Result<String
                             let base = resolver.module_base(word).ok_or_else(|| ExprError::Unknown(word.clone()))?;
                             let address = match symbol.strip_prefix('$') {
                                 Some(offset) => base.wrapping_add(
-                                    u64::from_str_radix(offset, 16).map_err(|_| ExprError::BadNumber(symbol.clone()))?,
+                                    u64::from_str_radix(offset, 16)
+                                        .map_err(|_| ExprError::BadNumber(symbol.clone()))?,
                                 ),
                                 None => resolver
                                     .symbol(&format!("{word}.{symbol}"))
@@ -252,7 +315,10 @@ pub fn translate_assignment(target: &str, value: &str, resolver: &impl Resolver)
     // `_zf = 1` sets one bit of eflags.
     if let Some(bit) = flag_bit(resolver.arch(), target) {
         let value = translate_value(value, resolver)?;
-        return Ok(format!("$eflags = (unsigned int)((($eflags + 0) & ~{:#x}) | ((({value}) & 1) << {bit}))", 1u64 << bit));
+        return Ok(format!(
+            "$eflags = (unsigned int)((($eflags + 0) & ~{:#x}) | ((({value}) & 1) << {bit}))",
+            1u64 << bit
+        ));
     }
     let target_register = register(resolver.arch(), target);
     if target_register.is_none() && !target.ends_with(']') {
@@ -260,7 +326,8 @@ pub fn translate_assignment(target: &str, value: &str, resolver: &impl Resolver)
     }
     let value = translate_value(value, resolver)?;
     // gdb only converts values of the same size to a flags register.
-    let value = if target_register.as_deref().is_some_and(is_flags) { format!("(unsigned int)({value})") } else { value };
+    let value =
+        if target_register.as_deref().is_some_and(is_flags) { format!("(unsigned int)({value})") } else { value };
     Ok(format!("{} = {value}", translate_expression(target, resolver)?))
 }
 
@@ -287,7 +354,9 @@ fn register_value(name: &str) -> String {
         _ if extended.is_some_and(|rest| rest.ends_with('w')) => "(unsigned short)",
         _ if extended.is_some_and(|rest| rest.ends_with('d')) => "(unsigned int)",
         _ if name.len() == 3 && name.starts_with('e') => "(unsigned int)",
-        _ if name.strip_prefix('w').is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit())) => "(unsigned int)",
+        _ if name.strip_prefix('w').is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit())) => {
+            "(unsigned int)"
+        }
         _ => "",
     };
     format!("(unsigned long){narrow}${name}")
@@ -577,7 +646,10 @@ pub(crate) mod tests {
         assert_eq!(value(Arch::X86_64, "main"), "0x401000ul");
         assert_eq!(value(Arch::X86_64, "rax > rbx"), "(unsigned long)$rax > (unsigned long)$rbx");
         assert_eq!(value(Arch::X86_64, "eax"), "(unsigned long)(unsigned int)$eax");
-        assert_eq!(value(Arch::X86_64, "ax + al"), "(unsigned long)(unsigned short)$ax + (unsigned long)(unsigned char)$al");
+        assert_eq!(
+            value(Arch::X86_64, "ax + al"),
+            "(unsigned long)(unsigned short)$ax + (unsigned long)(unsigned char)$al"
+        );
         assert_eq!(value(Arch::X86_64, "r9"), "(unsigned long)$r9");
         assert_eq!(value(Arch::X86_64, "r10d"), "(unsigned long)(unsigned int)$r10d");
         assert_eq!(value(Arch::X86_64, "r10w"), "(unsigned long)(unsigned short)$r10w");
@@ -620,7 +692,10 @@ pub(crate) mod tests {
     fn assignments() {
         let f = Fake(Arch::X86_64);
         assert_eq!(translate_assignment("rax", "5", &f).unwrap(), "$rax = 0x5ul");
-        assert_eq!(translate_assignment("[rsp+8]", "main", &f).unwrap(), "*(unsigned long long*)($rsp + 0x8) = 0x401000ul");
+        assert_eq!(
+            translate_assignment("[rsp+8]", "main", &f).unwrap(),
+            "*(unsigned long long*)($rsp + 0x8) = 0x401000ul"
+        );
         assert_eq!(translate_assignment("eflags", "246", &f).unwrap(), "$eflags = (unsigned int)(0x246ul)");
         assert_eq!(translate_assignment("main", "1", &f), Err(ExprError::Malformed));
     }

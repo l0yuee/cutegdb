@@ -25,7 +25,13 @@ async fn pattern_search_string_references_and_xrefs() {
     let everywhere = s.dbg.search_memory(&prologue, None, 10_000).await.unwrap();
     assert!(everywhere.contains(&add) && everywhere.len() >= in_module.len());
     assert_eq!(s.dbg.search_memory(&Pattern::parse("48").unwrap(), None, 5).await.unwrap().len(), 5);
-    assert!(s.dbg.search_memory(&Pattern::parse("DE AD BE EF 13 37 C0 DE").unwrap(), Some(module.base..module.end), 10).await.unwrap().is_empty());
+    assert!(
+        s.dbg
+            .search_memory(&Pattern::parse("DE AD BE EF 13 37 C0 DE").unwrap(), Some(module.base..module.end), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     let strings = s.dbg.string_references("search_hello64").await.unwrap();
     // The only string is printf's format: PLT stubs reading GOT pointers do not count.
@@ -58,7 +64,12 @@ async fn pattern_search_string_references_and_xrefs() {
     let (run_start, _) = *runs.iter().find(|(start, end)| end - start > 0x10_0010).expect("1 MB of adjacent mappings");
     let adjacent = map
         .windows(2)
-        .find(|w| w[0].end == w[1].start && w[0].perms.starts_with('r') && w[1].perms.starts_with('r') && w[0].end != run_start + 0x10_0000)
+        .find(|w| {
+            w[0].end == w[1].start
+                && w[0].perms.starts_with('r')
+                && w[1].perms.starts_with('r')
+                && w[0].end != run_start + 0x10_0000
+        })
         .expect("two adjacent readable mappings");
     let places = [run_start + 0x10_0000 - 4, adjacent[0].end - 4];
     let mut saved = Vec::new();

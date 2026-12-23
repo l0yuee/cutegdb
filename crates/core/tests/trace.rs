@@ -19,7 +19,8 @@ async fn conditional_trace_records_instructions() {
 
     // Trace over until the next instruction is `ret`.
     let condition = Some("*(unsigned char*)$pc == 0xc3".to_owned());
-    let steps = s.dbg.trace(TraceOptions { step_over: true, max_steps: 1000, stop_condition: condition }).await.unwrap();
+    let steps =
+        s.dbg.trace(TraceOptions { step_over: true, max_steps: 1000, stop_condition: condition }).await.unwrap();
     let stopped = s.next_pause().await;
     assert_eq!(s.dbg.instruction_at(stopped.pc).await.unwrap().bytes, [0xc3]);
 

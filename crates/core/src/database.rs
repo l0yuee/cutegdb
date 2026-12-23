@@ -378,7 +378,12 @@ pub struct ExportReport {
 
 /// Writes a copy of `executable` with the patches of `module` applied. A byte the file can't hold
 /// (`.bss`, another module) is reported instead of failing the whole export.
-pub fn export_patched_file(executable: &Path, module: &str, patches: &[Patch], output: &Path) -> io::Result<ExportReport> {
+pub fn export_patched_file(
+    executable: &Path,
+    module: &str,
+    patches: &[Patch],
+    output: &Path,
+) -> io::Result<ExportReport> {
     let mut data = std::fs::read(executable)?;
     let mut report = ExportReport::default();
     for patch in patches {

@@ -107,7 +107,9 @@ mod tests {
     fn parses_breakpoint_kinds() {
         let bp = |line: &str| parse_breakpoint(results(line).get("bkpt").unwrap()).unwrap();
 
-        let soft = bp(r#"^done,bkpt={number="2",type="breakpoint",disp="keep",enabled="y",addr="0x0000555555555149",func="add",thread-groups=["i1"],cond="$rdi == 2",times="3",ignore="1",original-location="*add"}"#);
+        let soft = bp(
+            r#"^done,bkpt={number="2",type="breakpoint",disp="keep",enabled="y",addr="0x0000555555555149",func="add",thread-groups=["i1"],cond="$rdi == 2",times="3",ignore="1",original-location="*add"}"#,
+        );
         assert_eq!(soft.kind, BreakpointKind::Software);
         assert_eq!((soft.number, soft.address, soft.hits, soft.ignore_count), (2, Some(0x555555555149), 3, 1));
         assert_eq!((soft.condition.as_deref(), soft.location.as_str()), (Some("$rdi == 2"), "*add"));
@@ -116,12 +118,16 @@ mod tests {
         let hw = bp(r#"^done,bkpt={number="3",type="hw breakpoint",disp="del",enabled="n",addr="0x1000",times="0"}"#);
         assert_eq!((hw.kind, hw.enabled, hw.temporary), (BreakpointKind::Hardware, false, true));
 
-        let log = bp(r#"=breakpoint-modified,bkpt={number="4",type="dprintf",disp="keep",enabled="y",addr="0x2000",times="1",script={"printf \"a=%d\\n\",$rdi"},original-location="*add"}"#);
+        let log = bp(
+            r#"=breakpoint-modified,bkpt={number="4",type="dprintf",disp="keep",enabled="y",addr="0x2000",times="1",script={"printf \"a=%d\\n\",$rdi"},original-location="*add"}"#,
+        );
         assert_eq!(log.kind, BreakpointKind::Log);
         assert_eq!(log.log_text.as_deref(), Some(r#"printf "a=%d\n",$rdi"#));
         assert!(!log.is_code());
 
-        let pending = bp(r#"=breakpoint-created,bkpt={number="5",type="breakpoint",disp="keep",enabled="y",addr="<PENDING>",times="0"}"#);
+        let pending = bp(
+            r#"=breakpoint-created,bkpt={number="5",type="breakpoint",disp="keep",enabled="y",addr="<PENDING>",times="0"}"#,
+        );
         assert_eq!(pending.address, None);
     }
 

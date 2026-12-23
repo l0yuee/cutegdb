@@ -38,7 +38,9 @@ pub fn parse_log_text(text: &str) -> Result<Vec<LogPart>, ExprError> {
                     return Err(ExprError::Unbalanced);
                 }
                 let (format, expression) = match inner.split_once(':') {
-                    Some((spec, expression)) if spec.chars().count() == 1 && spec.chars().all(|c| c.is_ascii_alphabetic()) => {
+                    Some((spec, expression))
+                        if spec.chars().count() == 1 && spec.chars().all(|c| c.is_ascii_alphabetic()) =>
+                    {
                         let format = spec.chars().next().unwrap().to_ascii_lowercase();
                         if !FORMATS.contains(&format) {
                             return Err(ExprError::BadFormat(spec.to_owned()));
@@ -81,7 +83,11 @@ pub fn translate_log_text(text: &str, resolver: &impl Resolver) -> Result<(Strin
                     // gdb's printf cannot look up symbols; an address shows as a pointer.
                     'p' | 'a' => (pointer, "unsigned long long"),
                     's' => ("%s", "char *"),
-                    'i' => return Err(ExprError::BadFormat("i (an instruction can only be shown by the log command)".into())),
+                    'i' => {
+                        return Err(ExprError::BadFormat(
+                            "i (an instruction can only be shown by the log command)".into(),
+                        ));
+                    }
                     _ => ("%llX", "unsigned long long"),
                 };
                 format.push_str(conversion);
@@ -105,7 +111,10 @@ mod tests {
     #[test]
     fn placeholders_become_printf_arguments() {
         assert_eq!(tr("hello").unwrap(), ("hello".to_owned(), vec![]));
-        assert_eq!(tr("rax={rax} 100%").unwrap(), ("rax=%llX 100%%".to_owned(), vec!["(unsigned long long)((unsigned long)$rax)".to_owned()]));
+        assert_eq!(
+            tr("rax={rax} 100%").unwrap(),
+            ("rax=%llX 100%%".to_owned(), vec!["(unsigned long long)((unsigned long)$rax)".to_owned()])
+        );
         let (format, args) = tr("a={d:rdi} s={s:rsi} m={byte:[rsp]} p={p:main} e={eax}").unwrap();
         assert_eq!(format, "a=%lld s=%s m=%llX p=%016llX e=%llX");
         assert_eq!(

@@ -58,13 +58,17 @@ async fn assemble_patch_export_and_persistent_annotations() {
     assert_eq!(s.dbg.assemble_at(frame_setup.address, "nop", true).await.unwrap(), 3);
     assert_eq!(s.dbg.read_memory(frame_setup.address, 3).await, [Some(0x90); 3]);
     let replaced = frame_setup.address..frame_setup.address + 3;
-    let originals: Vec<u8> = s.dbg.patches().iter().filter(|(a, _)| replaced.contains(a)).map(|(_, p)| p.original).collect();
+    let originals: Vec<u8> =
+        s.dbg.patches().iter().filter(|(a, _)| replaced.contains(a)).map(|(_, p)| p.original).collect();
     assert_eq!(originals, frame_setup.bytes);
     assert!(s.dbg.restore_patch(frame_setup.address).await.unwrap());
     // The rest of the patch at once: restoring it a byte at a time leaves broken code in between.
     assert_eq!(s.dbg.restore_patches(frame_setup.address..frame_setup.address + 16).await.unwrap(), 2);
     assert_eq!(s.dbg.patches().len(), 1);
-    assert_eq!(s.dbg.read_memory(frame_setup.address, 3).await.iter().map(|b| b.unwrap()).collect::<Vec<_>>(), frame_setup.bytes);
+    assert_eq!(
+        s.dbg.read_memory(frame_setup.address, 3).await.iter().map(|b| b.unwrap()).collect::<Vec<_>>(),
+        frame_setup.bytes
+    );
     assert!(s.dbg.assemble_at(mov.address, "mov esi,", false).await.is_err());
 
     // The exported file carries the patch on its own.
@@ -117,7 +121,8 @@ async fn assemble_patch_export_and_persistent_annotations() {
     assert_eq!(s.dbg.comment_at(static_add), None);
     s.dbg.set_comment(static_add, "new comment").unwrap();
     s.dbg.flush_saves();
-    let mut files: Vec<_> = std::fs::read_dir(data_home.join("cutegdb/db")).unwrap().map(|f| f.unwrap().path()).collect();
+    let mut files: Vec<_> =
+        std::fs::read_dir(data_home.join("cutegdb/db")).unwrap().map(|f| f.unwrap().path()).collect();
     files.sort();
     assert_eq!(files.len(), 2, "{files:?}");
     assert_eq!(files[0], database);

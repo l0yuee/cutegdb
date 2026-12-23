@@ -152,9 +152,21 @@ pub enum StreamKind {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Record {
-    Result { token: Option<u64>, class: ResultClass, results: Tuple },
-    Async { token: Option<u64>, kind: AsyncKind, class: String, results: Tuple },
-    Stream { kind: StreamKind, text: String },
+    Result {
+        token: Option<u64>,
+        class: ResultClass,
+        results: Tuple,
+    },
+    Async {
+        token: Option<u64>,
+        kind: AsyncKind,
+        class: String,
+        results: Tuple,
+    },
+    Stream {
+        kind: StreamKind,
+        text: String,
+    },
     Prompt,
     /// A line that is not MI output (typically inferior output sharing gdb's stdout).
     Other(String),
@@ -497,15 +509,19 @@ mod tests {
         let (_, _, r) = result(r#"^done,a={},b=[],c="""#);
         assert_eq!(r.get("a"), Some(&Value::Tuple(Tuple::default())));
         assert_eq!(r.get_str("c"), Some(""));
-        let Record::Async { kind, class, results, .. } = parse_line(r#"=thread-group-added,id="i1""#).unwrap() else { panic!() };
-        assert_eq!((kind, class.as_str(), results.get_str("id")), (AsyncKind::Notify, "thread-group-added", Some("i1")));
+        let Record::Async { kind, class, results, .. } = parse_line(r#"=thread-group-added,id="i1""#).unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            (kind, class.as_str(), results.get_str("id")),
+            (AsyncKind::Notify, "thread-group-added", Some("i1"))
+        );
     }
 
     #[test]
     fn brace_lists_of_values() {
-        let (_, _, r) = result(
-            r#"^done,bkpt={number="4",type="dprintf",script={"printf \"add called a=%d\\n\",$rdi"},times="1"}"#,
-        );
+        let (_, _, r) =
+            result(r#"^done,bkpt={number="4",type="dprintf",script={"printf \"add called a=%d\\n\",$rdi"},times="1"}"#);
         let bkpt = r.get("bkpt").unwrap();
         let script: Vec<_> = bkpt.get("script").unwrap().items().filter_map(Value::as_str).collect();
         assert_eq!(script, [r#"printf "add called a=%d\n",$rdi"#]);

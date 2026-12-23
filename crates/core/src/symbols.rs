@@ -133,14 +133,18 @@ impl Module {
                 })
                 .map(|s| (s.address().wrapping_add(bias), s.address().wrapping_add(bias) + s.size()))
                 .collect();
-            module.got = file.section_by_name(".got.plt").or_else(|| file.section_by_name(".got")).map(|s| s.address().wrapping_add(bias));
+            module.got = file
+                .section_by_name(".got.plt")
+                .or_else(|| file.section_by_name(".got"))
+                .map(|s| s.address().wrapping_add(bias));
         }
         module.entry = (file.entry() != 0).then(|| file.entry().wrapping_add(bias));
         let mut symbols = Vec::new();
         for sym in file.symbols().chain(file.dynamic_symbols()).filter(names_code_or_data) {
             let Ok(name) = sym.name() else { continue };
             let address = sym.address().wrapping_add(bias);
-            if matches!(sym.flags(), object::SymbolFlags::Elf { st_info, .. } if st_info.st_type() == object::elf::STT_GNU_IFUNC) {
+            if matches!(sym.flags(), object::SymbolFlags::Elf { st_info, .. } if st_info.st_type() == object::elf::STT_GNU_IFUNC)
+            {
                 module.ifuncs.push(address);
             }
             symbols.push(Symbol { address, size: sym.size(), name: name.to_owned() });
@@ -366,10 +370,17 @@ pub fn build_id_in_header(page: &[u8]) -> Option<Vec<u8>> {
     let u16_at = |at: usize| Some(u16::from_le_bytes(page.get(at..at.checked_add(2)?)?.try_into().ok()?) as usize);
     let u32_at = |at: usize| Some(u32::from_le_bytes(page.get(at..at.checked_add(4)?)?.try_into().ok()?) as usize);
     let word_at = |at: usize| {
-        if is64 { Some(u64::from_le_bytes(page.get(at..at.checked_add(8)?)?.try_into().ok()?) as usize) } else { u32_at(at) }
+        if is64 {
+            Some(u64::from_le_bytes(page.get(at..at.checked_add(8)?)?.try_into().ok()?) as usize)
+        } else {
+            u32_at(at)
+        }
     };
-    let (phoff, phentsize, phnum) =
-        if is64 { (word_at(0x20)?, u16_at(0x36)?, u16_at(0x38)?) } else { (word_at(0x1c)?, u16_at(0x2a)?, u16_at(0x2c)?) };
+    let (phoff, phentsize, phnum) = if is64 {
+        (word_at(0x20)?, u16_at(0x36)?, u16_at(0x38)?)
+    } else {
+        (word_at(0x1c)?, u16_at(0x2a)?, u16_at(0x2c)?)
+    };
     for index in 0..phnum {
         let header = phoff.checked_add(index.checked_mul(phentsize)?)?;
         const PT_NOTE: usize = 4;
@@ -607,7 +618,13 @@ Mapped address spaces:
         assert_eq!(maps.len(), 5);
         assert_eq!(
             maps[0],
-            Mapping { start: 0x555555554000, end: 0x555555555000, offset: 0, perms: "r--p".into(), path: "/tmp/my prog".into() }
+            Mapping {
+                start: 0x555555554000,
+                end: 0x555555555000,
+                offset: 0,
+                perms: "r--p".into(),
+                path: "/tmp/my prog".into()
+            }
         );
         assert_eq!(maps[3].path, "");
         assert_eq!((maps[4].perms.as_str(), maps[4].path.as_str()), ("", "/bin/old"));
@@ -675,7 +692,9 @@ Mapped address spaces:
         assert_eq!(table.label(0x1300).as_deref(), Some("app.hello::main"));
         assert_eq!(table.label(0x1400).as_deref(), Some("app.main"));
         assert_eq!(table.label(0x1500).as_deref(), Some("app._Zgarbage"));
-        for (name, address) in [("_ZN2ns3addEii", 0x1100), ("ns::add(int, int)", 0x1100), ("ns::add", 0x1100), ("app.ns::add", 0x1100)] {
+        for (name, address) in
+            [("_ZN2ns3addEii", 0x1100), ("ns::add(int, int)", 0x1100), ("ns::add", 0x1100), ("app.ns::add", 0x1100)]
+        {
             assert_eq!(table.find(name), Some(address), "{name}");
         }
         assert_eq!(table.find("_ZN5hello4main17h0123456789abcdefE"), Some(0x1200));
@@ -684,7 +703,13 @@ Mapped address spaces:
 
     #[test]
     fn a_second_mapping_of_a_module_file_is_not_part_of_it() {
-        let map = |start, end, offset, perms: &str, path: &str| Mapping { start, end, offset, perms: perms.into(), path: path.into() };
+        let map = |start, end, offset, perms: &str, path: &str| Mapping {
+            start,
+            end,
+            offset,
+            perms: perms.into(),
+            path: path.into(),
+        };
         let exe = "/no/such/prog";
         let mappings = [
             map(0x5555_0000_0000, 0x5555_0000_1000, 0, "r--p", exe),
@@ -702,7 +727,11 @@ Mapped address spaces:
         let ranges: Vec<_> = table.modules().iter().map(|m| (m.name.as_str(), m.base, m.end)).collect();
         assert_eq!(
             ranges,
-            [("prog", 0x5555_0000_0000, 0x5555_0000_5000), ("libc", 0x7fff_f7e0_0000, 0x7fff_f7f0_0000), ("vdso", 0x7fff_f7ff_0000, 0x7fff_f7ff_2000)]
+            [
+                ("prog", 0x5555_0000_0000, 0x5555_0000_5000),
+                ("libc", 0x7fff_f7e0_0000, 0x7fff_f7f0_0000),
+                ("vdso", 0x7fff_f7ff_0000, 0x7fff_f7ff_2000)
+            ]
         );
         assert_eq!(table.module_at(0x7fff_f7e2_1000).map(|m| m.name.as_str()), Some("libc"));
     }
@@ -778,7 +807,10 @@ Mapped address spaces:
             0x1000,
             0x2000,
             Some(0x1010),
-            vec![Symbol { address: 0x1100, size: 0x20, name: "f".into() }, Symbol { address: 0x1200, size: 0, name: "g".into() }],
+            vec![
+                Symbol { address: 0x1100, size: 0x20, name: "f".into() },
+                Symbol { address: 0x1200, size: 0, name: "g".into() },
+            ],
         );
         let table = SymbolTable { modules: vec![Arc::new(module)] };
         assert_eq!(table.label(0x1100).as_deref(), Some("m.f"));

@@ -59,8 +59,25 @@ pub fn format_instruction_operands(mnemonic: &str, operands: &str, address: u64,
 fn is_string_instruction(mnemonic: &str) -> bool {
     matches!(
         mnemonic,
-        "movsb" | "movsw" | "movsd" | "movsq" | "cmpsb" | "cmpsw" | "cmpsd" | "cmpsq" | "scasb" | "scasw" | "scasd"
-            | "scasq" | "stosb" | "stosw" | "stosd" | "stosq" | "insb" | "insw" | "insd"
+        "movsb"
+            | "movsw"
+            | "movsd"
+            | "movsq"
+            | "cmpsb"
+            | "cmpsw"
+            | "cmpsd"
+            | "cmpsq"
+            | "scasb"
+            | "scasw"
+            | "scasd"
+            | "scasq"
+            | "stosb"
+            | "stosw"
+            | "stosd"
+            | "stosq"
+            | "insb"
+            | "insw"
+            | "insd"
     )
 }
 
@@ -274,7 +291,11 @@ mod tests {
         assert_eq!(f("movsb", "byte ptr [rdi], byte ptr [rsi]"), "byte ptr es:[rdi],byte ptr ds:[rsi]");
         assert_eq!(f("rep stosd", "dword ptr [rdi], eax"), "dword ptr es:[rdi],eax");
         assert_eq!(f("cmpsb", "byte ptr [rsi], byte ptr [rdi]"), "byte ptr ds:[rsi],byte ptr es:[rdi]");
-        assert_eq!(f("movsd", "xmm0, qword ptr [rdi]"), "xmm0,qword ptr ds:[rdi]", "SSE movsd is not a string instruction");
+        assert_eq!(
+            f("movsd", "xmm0, qword ptr [rdi]"),
+            "xmm0,qword ptr ds:[rdi]",
+            "SSE movsd is not a string instruction"
+        );
         assert_eq!(f("mov", "eax, dword ptr [rdi]"), "eax,dword ptr ds:[rdi]");
         assert_eq!(f("fld", "xword ptr [rax]"), "tbyte ptr ds:[rax]");
         assert_eq!(f("jmp", "ptr [rax]"), "fword ptr ds:[rax]");
@@ -303,7 +324,10 @@ mod tests {
             kind: InsnKind::Call,
             target: Some(0x2000),
         };
-        assert_eq!(display_operands(&call, Some("app.std::map<int, int>::insert"), Arch::X86_64), "app.std::map<int, int>::insert");
+        assert_eq!(
+            display_operands(&call, Some("app.std::map<int, int>::insert"), Arch::X86_64),
+            "app.std::map<int, int>::insert"
+        );
         assert_eq!(display_operands(&call, None, Arch::X86_64), "2000");
         let branch = Instruction { operands: "#0x2000".into(), ..call };
         assert_eq!(display_operands(&branch, Some("app.f"), Arch::AArch64), "app.f");

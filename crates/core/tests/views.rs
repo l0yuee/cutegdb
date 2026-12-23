@@ -31,7 +31,11 @@ async fn hardware_conditional_and_watch_breakpoints() {
     s.dbg.run().await.unwrap();
     let hit = s.next_pause().await;
     assert_eq!((hit.pc, hit.reason.clone()), (main, StopReason::Breakpoint(hardware)));
-    assert!(s.logs.iter().any(|l| l.starts_with("Hardware breakpoint (execute) at <views_bp64.main>")), "{:#?}", s.logs);
+    assert!(
+        s.logs.iter().any(|l| l.starts_with("Hardware breakpoint (execute) at <views_bp64.main>")),
+        "{:#?}",
+        s.logs
+    );
     let frames = s.dbg.call_stack(16).await.unwrap();
     assert_eq!(frames[0].function.as_deref(), Some("main"));
     assert_eq!(frames[0].address, main);
@@ -49,7 +53,9 @@ async fn hardware_conditional_and_watch_breakpoints() {
         triggered.reason,
         StopReason::Watchpoint { number: watch, old: Some("0".into()), new: Some("1".into()) }
     );
-    assert!(s.logs.iter().any(|l| l.contains(&format!("Hardware watchpoint {watch} triggered")) && l.ends_with(": 0 -> 1")));
+    assert!(
+        s.logs.iter().any(|l| l.contains(&format!("Hardware watchpoint {watch} triggered")) && l.ends_with(": 0 -> 1"))
+    );
     assert_eq!(s.dbg.call_stack(4).await.unwrap()[0].function.as_deref(), Some("main"));
 
     s.dbg.reload_breakpoints().await.unwrap();
@@ -90,7 +96,12 @@ async fn log_breakpoint_prints_and_continues() {
     // Setting log text again replaces it, as in x64dbg, rather than adding a second log.
     let number = s
         .dbg
-        .set_log_breakpoint(add, "add called a=%d b=%d\n", &["$rdi".into(), "$rsi".into()], Some("add called a={d:rdi} b={d:rsi}"))
+        .set_log_breakpoint(
+            add,
+            "add called a=%d b=%d\n",
+            &["$rdi".into(), "$rsi".into()],
+            Some("add called a={d:rdi} b={d:rsi}"),
+        )
         .await
         .unwrap();
     let logs = s.dbg.log_breakpoints_at(add);
@@ -173,7 +184,11 @@ async fn one_shot_watchpoints_are_removed_when_hit() {
     let hit = s.next_pause().await;
     assert!(matches!(hit.reason, StopReason::Watchpoint { number, .. } if number == watch), "{:?}", hit.reason);
     assert!(s.dbg.breakpoint_list().iter().all(|b| b.number != watch), "the watchpoint is gone after its first hit");
-    assert!(s.logs.iter().any(|l| l.contains(&format!("Memory breakpoint {watch} was hit and removed"))), "{:#?}", s.logs);
+    assert!(
+        s.logs.iter().any(|l| l.contains(&format!("Memory breakpoint {watch} was hit and removed"))),
+        "{:#?}",
+        s.logs
+    );
 
     // Nothing stops the loop now.
     s.dbg.run().await.unwrap();
@@ -199,7 +214,11 @@ async fn one_shot_breakpoints_are_listed_and_internal_ones_are_not() {
     // A one-shot breakpoint set by the user (or by IDA) can be seen and removed.
     s.dbg.execute_user_command(&format!("tbreak *0x{add:x}")).await.unwrap();
     s.dbg.reload_breakpoints().await.unwrap();
-    assert!(s.dbg.breakpoint_list().iter().any(|b| b.address == Some(add) && b.temporary), "{:?}", s.dbg.breakpoint_list());
+    assert!(
+        s.dbg.breakpoint_list().iter().any(|b| b.address == Some(add) && b.temporary),
+        "{:?}",
+        s.dbg.breakpoint_list()
+    );
     // Run to selection is not a breakpoint the user set.
     s.dbg.run_to(main).await.unwrap();
     assert_eq!(s.next_pause().await.pc, main);

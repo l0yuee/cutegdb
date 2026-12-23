@@ -77,14 +77,14 @@ impl Arch {
     pub fn general_registers(self) -> &'static [&'static str] {
         match self {
             Arch::X86_64 => &[
-                "rax", "rbx", "rcx", "rdx", "rbp", "rsp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13",
-                "r14", "r15", "rip",
+                "rax", "rbx", "rcx", "rdx", "rbp", "rsp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14",
+                "r15", "rip",
             ],
             Arch::X86 => &["eax", "ebx", "ecx", "edx", "ebp", "esp", "esi", "edi", "eip"],
             Arch::AArch64 => &[
-                "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14",
-                "x15", "x16", "x17", "x18", "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28",
-                "x29", "x30", "sp", "pc",
+                "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+                "x16", "x17", "x18", "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "x29",
+                "x30", "sp", "pc",
             ],
         }
     }
@@ -92,17 +92,9 @@ impl Arch {
     /// Flag names and bit positions within the flags register, in x64dbg's display order.
     pub fn flag_bits(self) -> &'static [(&'static str, u32)] {
         match self {
-            Arch::X86_64 | Arch::X86 => &[
-                ("ZF", 6),
-                ("PF", 2),
-                ("AF", 4),
-                ("OF", 11),
-                ("SF", 7),
-                ("DF", 10),
-                ("CF", 0),
-                ("TF", 8),
-                ("IF", 9),
-            ],
+            Arch::X86_64 | Arch::X86 => {
+                &[("ZF", 6), ("PF", 2), ("AF", 4), ("OF", 11), ("SF", 7), ("DF", 10), ("CF", 0), ("TF", 8), ("IF", 9)]
+            }
             Arch::AArch64 => &[("N", 31), ("Z", 30), ("C", 29), ("V", 28)],
         }
     }
@@ -150,7 +142,9 @@ impl Arch {
     /// Whether a register other than a vector register is read at every stop (see
     /// `shown_registers`).
     pub fn is_shown_register(self, name: &str) -> bool {
-        let numbered = |prefix: &str| name.strip_prefix(prefix).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        let numbered = |prefix: &str| {
+            name.strip_prefix(prefix).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        };
         if self.general_registers().contains(&name)
             || self.segment_registers().contains(&name)
             || [self.flags_register(), self.pc_register(), self.sp_register()].contains(&name)
@@ -161,8 +155,11 @@ impl Arch {
             Arch::X86_64 | Arch::X86 => {
                 numbered("st")
                     || numbered("xmm")
-                    || ["fctrl", "fstat", "ftag", "fiseg", "fioff", "foseg", "fooff", "fop", "mxcsr", "fs_base", "gs_base"]
-                        .contains(&name)
+                    || [
+                        "fctrl", "fstat", "ftag", "fiseg", "fioff", "foseg", "fooff", "fop", "mxcsr", "fs_base",
+                        "gs_base",
+                    ]
+                    .contains(&name)
             }
             Arch::AArch64 => ["fpsr", "fpcr"].contains(&name),
         }

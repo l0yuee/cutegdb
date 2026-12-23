@@ -53,7 +53,11 @@ pub enum IdaRequest {
     Continue,
     /// Start the program if it is not running. gdb's `run` would also restart a live process.
     Run,
-    Breakpoint { address: u64, hardware: bool, temporary: bool },
+    Breakpoint {
+        address: u64,
+        hardware: bool,
+        temporary: bool,
+    },
     /// Turn the sync off.
     SyncOff,
     /// A line that is none of the above, shortened to something printable for the log.
@@ -66,9 +70,8 @@ impl IdaRequest {
         use IdaRequest::*;
         let line = line.trim();
         let (verb, rest) = line.split_once(char::is_whitespace).map_or((line, ""), |(verb, rest)| (verb, rest.trim()));
-        let breakpoint = |hardware, temporary| {
-            breakpoint_address(rest).map(|address| Breakpoint { address, hardware, temporary })
-        };
+        let breakpoint =
+            |hardware, temporary| breakpoint_address(rest).map(|address| Breakpoint { address, hardware, temporary });
         let request = match (verb, rest.is_empty()) {
             ("si" | "stepi", true) => Some(StepInto),
             ("ni" | "nexti", true) => Some(StepOver),
@@ -132,7 +135,10 @@ const MAX_LINE: usize = 1024;
 
 /// Reads one line of at most `MAX_LINE` bytes, skipping the rest of a longer one. Returns the
 /// text and whether the line was too long, or `None` at the end of the stream.
-async fn read_bounded_line(reader: &mut (impl AsyncBufRead + Unpin), buf: &mut Vec<u8>) -> std::io::Result<Option<(String, bool)>> {
+async fn read_bounded_line(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    buf: &mut Vec<u8>,
+) -> std::io::Result<Option<(String, bool)>> {
     let limit = MAX_LINE as u64 + 1;
     buf.clear();
     if (&mut *reader).take(limit).read_until(b'\n', buf).await? == 0 {
@@ -642,17 +648,29 @@ mod tests {
 
     #[test]
     fn endpoint_from_env_spec() {
-        assert_eq!(RetSyncConfig::parse_endpoint("10.0.0.5:9500"), Some(RetSyncConfig { host: "10.0.0.5".into(), port: 9500 }));
+        assert_eq!(
+            RetSyncConfig::parse_endpoint("10.0.0.5:9500"),
+            Some(RetSyncConfig { host: "10.0.0.5".into(), port: 9500 })
+        );
         // Bare host keeps the default port.
-        assert_eq!(RetSyncConfig::parse_endpoint("10.0.0.5"), Some(RetSyncConfig { host: "10.0.0.5".into(), port: 9100 }));
+        assert_eq!(
+            RetSyncConfig::parse_endpoint("10.0.0.5"),
+            Some(RetSyncConfig { host: "10.0.0.5".into(), port: 9100 })
+        );
         assert_eq!(RetSyncConfig::parse_endpoint("  "), None);
         // A non-numeric port is rejected.
         assert_eq!(RetSyncConfig::parse_endpoint("host:nope"), None);
         // Bare IPv6 keeps the default port; brackets can carry one.
         assert_eq!(RetSyncConfig::parse_endpoint("::1"), Some(RetSyncConfig { host: "::1".into(), port: 9100 }));
-        assert_eq!(RetSyncConfig::parse_endpoint("fe80::1"), Some(RetSyncConfig { host: "fe80::1".into(), port: 9100 }));
+        assert_eq!(
+            RetSyncConfig::parse_endpoint("fe80::1"),
+            Some(RetSyncConfig { host: "fe80::1".into(), port: 9100 })
+        );
         assert_eq!(RetSyncConfig::parse_endpoint("[::1]:9500"), Some(RetSyncConfig { host: "::1".into(), port: 9500 }));
-        assert_eq!(RetSyncConfig::parse_endpoint("[fe80::1]"), Some(RetSyncConfig { host: "fe80::1".into(), port: 9100 }));
+        assert_eq!(
+            RetSyncConfig::parse_endpoint("[fe80::1]"),
+            Some(RetSyncConfig { host: "fe80::1".into(), port: 9100 })
+        );
     }
 
     #[test]
@@ -660,7 +678,10 @@ mod tests {
         let ini = "# comment\n[INTERFACE]\nhost = 192.168.1.20\nport = 9123\n[ALIASES]\nfoo=bar\n";
         assert_eq!(RetSyncConfig::parse_sync_ini(ini), Some(RetSyncConfig { host: "192.168.1.20".into(), port: 9123 }));
         // Host is required; port falls back to the default.
-        assert_eq!(RetSyncConfig::parse_sync_ini("[INTERFACE]\nhost=box\n"), Some(RetSyncConfig { host: "box".into(), port: 9100 }));
+        assert_eq!(
+            RetSyncConfig::parse_sync_ini("[INTERFACE]\nhost=box\n"),
+            Some(RetSyncConfig { host: "box".into(), port: 9100 })
+        );
         // A host outside the [INTERFACE] section does not count.
         assert_eq!(RetSyncConfig::parse_sync_ini("[OTHER]\nhost=box\n"), None);
     }

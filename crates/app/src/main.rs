@@ -23,9 +23,7 @@ fn install_panic_report() {
         let dir = dir.join("cutegdb");
         let _ = std::fs::create_dir_all(&dir);
         let thread = std::thread::current().name().unwrap_or("unnamed").to_owned();
-        let since_epoch = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
+        let since_epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let report = format!(
             "--- cutegdb {} panicked (unix time {since_epoch}, thread {thread})\n{info}\n{}\n",
             env!("CARGO_PKG_VERSION"),

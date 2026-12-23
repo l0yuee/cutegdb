@@ -83,11 +83,15 @@ mod tests {
             RegValue::Wide(0x20000000000000001)
         );
         assert_eq!(
-            parse_value("{v8_float = {0x0, 0x0}, v4_int64 = {0x5, 0x0, 0x0, 0x1122}, v2_int128 = {0x5, 0x11220000000000000000}}"),
+            parse_value(
+                "{v8_float = {0x0, 0x0}, v4_int64 = {0x5, 0x0, 0x0, 0x1122}, v2_int128 = {0x5, 0x11220000000000000000}}"
+            ),
             RegValue::Text(format!("{:032X}{:032X}", 0x11220000000000000000u128, 5))
         );
         // `<repeats>` cannot be read back: the text is kept.
-        assert!(matches!(parse_value("{v2_int128 = {0x0 <repeats 2 times>}}"), RegValue::Text(t) if t.starts_with('{')));
+        assert!(
+            matches!(parse_value("{v2_int128 = {0x0 <repeats 2 times>}}"), RegValue::Text(t) if t.starts_with('{'))
+        );
         assert_eq!(parse_value("-1"), RegValue::Int(u64::MAX));
         assert_eq!(parse_value("<unavailable>"), RegValue::Text("<unavailable>".into()));
         assert_eq!(RegValue::Wide(5).as_u64(), Some(5));

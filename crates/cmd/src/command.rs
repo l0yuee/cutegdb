@@ -14,13 +14,23 @@ pub enum Command {
     ExecuteTillReturn,
     RunToUserCode,
     /// `ticnd condition[, maxsteps]` (into) / `tocnd condition[, maxsteps]` (over).
-    Trace { over: bool, condition: String, max_steps: Option<String> },
-    Start { path: String, arguments: Option<String> },
+    Trace {
+        over: bool,
+        condition: String,
+        max_steps: Option<String>,
+    },
+    Start {
+        path: String,
+        arguments: Option<String>,
+    },
     /// `attach pid`; like every x64dbg number the pid is hex (`.1234` for decimal).
     Attach(String),
     Detach,
     /// `remote host:port[, executable]`.
-    ConnectRemote { address: String, executable: Option<String> },
+    ConnectRemote {
+        address: String,
+        executable: Option<String>,
+    },
     Stop,
     Restart,
     SetBreakpoint(String),
@@ -29,27 +39,55 @@ pub enum Command {
     EnableBreakpoint(Option<String>),
     DisableBreakpoint(Option<String>),
     /// `bph address[, r|w|x][, size]`.
-    SetHardwareBreakpoint { address: String, access: HardwareAccess, size: usize },
+    SetHardwareBreakpoint {
+        address: String,
+        access: HardwareAccess,
+        size: usize,
+    },
     DeleteHardwareBreakpoint(Option<String>),
     /// `bpm address[, restore][, a|r|w|x]`; without `restore` it is deleted when it is hit.
-    SetMemoryBreakpoint { address: String, access: HardwareAccess, restore: bool },
+    SetMemoryBreakpoint {
+        address: String,
+        access: HardwareAccess,
+        restore: bool,
+    },
     DeleteMemoryBreakpoint(Option<String>),
     /// `bpcond address, condition`; the condition is an x64dbg expression.
-    SetBreakpointCondition { address: String, condition: String },
+    SetBreakpointCondition {
+        address: String,
+        condition: String,
+    },
     /// `bplog address, text` with `{expression}` placeholders.
-    SetBreakpointLog { address: String, text: String },
+    SetBreakpointLog {
+        address: String,
+        text: String,
+    },
     /// `cmt address, text`.
-    SetComment { address: String, text: String },
+    SetComment {
+        address: String,
+        text: String,
+    },
     DeleteComment(String),
     /// `lbl address, name`.
-    SetLabel { address: String, name: String },
+    SetLabel {
+        address: String,
+        name: String,
+    },
     DeleteLabel(String),
     SetBookmark(String),
     DeleteBookmark(String),
     /// `asm address, "instruction"[, fillnop]`.
-    Assemble { address: String, instruction: String, fill_nops: bool },
+    Assemble {
+        address: String,
+        instruction: String,
+        fill_nops: bool,
+    },
     /// `find start, pattern` / `findall start, pattern` / `findallmem start, pattern`.
-    FindPattern { start: String, pattern: String, scope: SearchScope },
+    FindPattern {
+        start: String,
+        pattern: String,
+        scope: SearchScope,
+    },
     /// `strref [address]`: string references in the module containing the address (default: cip).
     StringReferences(Option<String>),
     /// `reffind address`: code referring to the address.
@@ -57,7 +95,10 @@ pub enum Command {
     GotoDisassembly(String),
     GotoDump(String),
     GotoStack(String),
-    Assign { target: String, value: String },
+    Assign {
+        target: String,
+        value: String,
+    },
     Evaluate(String),
     ClearLog,
     Log(String),
@@ -111,7 +152,8 @@ impl HardwareAccess {
 
 /// x64dbg commands whose names gdb also has. A line that does not fit the x64dbg form is gdb's
 /// (`run arg1 arg2`, `find start, end, value`, `dump memory file start end`, `set var x = 1`).
-const SHARED_WITH_GDB: [&str; 10] = ["run", "r", "find", "dump", "set", "attach", "detach", "remote", "restart", "stop"];
+const SHARED_WITH_GDB: [&str; 10] =
+    ["run", "r", "find", "dump", "set", "attach", "detach", "remote", "restart", "stop"];
 
 pub fn parse_command(line: &str, resolver: &impl Resolver) -> Command {
     let line = line.trim();
@@ -130,9 +172,8 @@ pub fn parse_command(line: &str, resolver: &impl Resolver) -> Command {
         if shared {
             return Command::Gdb(line.to_owned());
         }
-        let reason = args
-            .iter()
-            .find_map(|arg| translate_expression(arg, resolver).err().map(|e| format!("\"{arg}\": {e}")));
+        let reason =
+            args.iter().find_map(|arg| translate_expression(arg, resolver).err().map(|e| format!("\"{arg}\": {e}")));
         Command::Refused(match (args.is_empty(), reason) {
             (false, Some(reason)) => format!("{name}: {reason}. Usage: {usage}"),
             _ => format!("Usage: {usage}"),
@@ -153,7 +194,9 @@ pub fn parse_command(line: &str, resolver: &impl Resolver) -> Command {
     };
     // x64dbg's arithmetic commands: `inc rax`, `add rax, 10`, `xor [rsp], ff`.
     let arithmetic = |operator: &str| match args.as_slice() {
-        [target, value] if translate_assignment(target, &format!("({target}){operator}({value})"), resolver).is_ok() => {
+        [target, value]
+            if translate_assignment(target, &format!("({target}){operator}({value})"), resolver).is_ok() =>
+        {
             Command::Assign { target: target.clone(), value: format!("({target}){operator}({value})") }
         }
         _ => bad(&format!("{name} destination, value")),
@@ -384,7 +427,8 @@ fn fallback(line: &str, resolver: &impl Resolver) -> Command {
         }
         // `zf=1`: x64dbg names flags with an underscore.
         let flag = format!("_{}", target.trim());
-        if crate::expr::is_register(resolver.arch(), &flag) && !crate::expr::is_register(resolver.arch(), target.trim()) {
+        if crate::expr::is_register(resolver.arch(), &flag) && !crate::expr::is_register(resolver.arch(), target.trim())
+        {
             return Command::Refused(format!("Flags are written {flag}, as in x64dbg: {flag}={}", value.trim()));
         }
     }
@@ -497,8 +541,10 @@ mod tests {
 
     #[test]
     fn program_arguments_survive_joining_and_splitting() {
-        let args: Vec<String> =
-            ["plain", "two words", "", "it's", "back\\slash", "\"quoted\"", "--flag=1"].iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = ["plain", "two words", "", "it's", "back\\slash", "\"quoted\"", "--flag=1"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         let joined = join_program_arguments(&args);
         assert_eq!(split_program_arguments(&joined), args, "{joined}");
         assert_eq!(join_program_arguments(&["a".into(), "b c".into()]), "a 'b c'");
@@ -560,7 +606,8 @@ mod tests {
         assert_eq!(parse("bphc"), Command::DeleteHardwareBreakpoint(None));
         assert_eq!(parse("bphwc main"), Command::DeleteHardwareBreakpoint(some("main")));
 
-        let mem = |address: &str, access, restore| Command::SetMemoryBreakpoint { address: address.into(), access, restore };
+        let mem =
+            |address: &str, access, restore| Command::SetMemoryBreakpoint { address: address.into(), access, restore };
         assert_eq!(parse("bpm rsp"), mem("rsp", ReadWrite, false));
         assert_eq!(parse("bpm rsp, 1, w"), mem("rsp", Write, true));
         assert_eq!(parse("bpm rsp, 0"), mem("rsp", ReadWrite, false));
@@ -599,7 +646,11 @@ mod tests {
         assert_eq!(parse("lblc rip"), Command::DeleteLabel("rip".into()));
         assert_eq!(parse("bookmark main+4"), Command::SetBookmark("main+4".into()));
         assert_eq!(parse("bookmarkc main+4"), Command::DeleteBookmark("main+4".into()));
-        let asm = |instruction: &str, fill_nops| Command::Assemble { address: "rip".into(), instruction: instruction.into(), fill_nops };
+        let asm = |instruction: &str, fill_nops| Command::Assemble {
+            address: "rip".into(),
+            instruction: instruction.into(),
+            fill_nops,
+        };
         assert_eq!(parse(r#"asm rip, "mov eax, 1""#), asm("mov eax, 1", false));
         assert_eq!(parse(r#"asm rip, "nop", 1"#), asm("nop", true));
         assert_eq!(parse(r#"asm rip, "nop", 0"#), asm("nop", false));
@@ -621,7 +672,10 @@ mod tests {
         assert_eq!(parse("attach 1a2b"), Command::Attach("1a2b".into()));
         assert_eq!(parse("attach .6699"), Command::Attach(".6699".into()));
         assert_eq!(parse("detach"), Command::Detach);
-        assert_eq!(parse("remote localhost:1234"), Command::ConnectRemote { address: "localhost:1234".into(), executable: None });
+        assert_eq!(
+            parse("remote localhost:1234"),
+            Command::ConnectRemote { address: "localhost:1234".into(), executable: None }
+        );
         assert_eq!(
             parse(r#"remote 127.0.0.1:1234, "/tmp/my prog""#),
             Command::ConnectRemote { address: "127.0.0.1:1234".into(), executable: some("/tmp/my prog") }
@@ -672,7 +726,11 @@ mod tests {
 
     #[test]
     fn searches() {
-        let find = |start: &str, pattern: &str, scope| Command::FindPattern { start: start.into(), pattern: pattern.into(), scope };
+        let find = |start: &str, pattern: &str, scope| Command::FindPattern {
+            start: start.into(),
+            pattern: pattern.into(),
+            scope,
+        };
         assert_eq!(parse("find rip, 55 48 89 E5"), find("rip", "55 48 89 E5", SearchScope::FirstFrom));
         assert_eq!(parse("findall main, E8????????"), find("main", "E8????????", SearchScope::Module));
         assert_eq!(parse("findallmem 0, 4?"), find("0", "4?", SearchScope::AllMemory));
@@ -713,7 +771,8 @@ mod tests {
 
     #[test]
     fn gdb_passthrough() {
-        for line in ["info registers", "bt", "c", "x/4x $sp", "set pagination off", "set var counter = 3", "p counter"] {
+        for line in ["info registers", "bt", "c", "x/4x $sp", "set pagination off", "set var counter = 3", "p counter"]
+        {
             assert_eq!(parse(line), Command::Gdb(line.into()), "{line}");
         }
     }
@@ -727,7 +786,10 @@ mod tests {
     #[test]
     fn program_arguments_keep_quoted_whitespace() {
         assert_eq!(split_program_arguments("  -la   /tmp "), ["-la", "/tmp"]);
-        assert_eq!(split_program_arguments(r#"-m 'two words' "a \" b" c\ d x'y z'"#), ["-m", "two words", "a \" b", "c d", "xy z"]);
+        assert_eq!(
+            split_program_arguments(r#"-m 'two words' "a \" b" c\ d x'y z'"#),
+            ["-m", "two words", "a \" b", "c d", "xy z"]
+        );
         assert_eq!(split_program_arguments(r"'' '\n'"), ["", r"\n"]);
         assert!(split_program_arguments("  ").is_empty());
     }

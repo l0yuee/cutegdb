@@ -17,7 +17,9 @@ impl Pattern {
                 1 if token == "?" => nibbles.extend(['?', '?']),
                 // Joining `4 8` into 48 would search for something else than what was typed.
                 n if n % 2 == 1 => {
-                    return Err(format!("\"{token}\" in the pattern is not whole bytes; write a byte as two digits, like 0{token}"));
+                    return Err(format!(
+                        "\"{token}\" in the pattern is not whole bytes; write a byte as two digits, like 0{token}"
+                    ));
                 }
                 _ => nibbles.extend(token.chars()),
             }
@@ -28,7 +30,9 @@ impl Pattern {
         let nibble = |c: char| -> Result<(u8, u8), String> {
             match c {
                 '?' => Ok((0, 0)),
-                c => c.to_digit(16).map(|v| (v as u8, 0xf)).ok_or_else(|| format!("invalid character '{c}' in pattern")),
+                c => {
+                    c.to_digit(16).map(|v| (v as u8, 0xf)).ok_or_else(|| format!("invalid character '{c}' in pattern"))
+                }
             }
         };
         let bytes = nibbles
@@ -110,7 +114,13 @@ pub fn referenced_string(data: &[u8]) -> Option<(String, bool)> {
         }
         let units: Vec<u32> = data
             .chunks_exact(unit)
-            .map(|c| if unit == 4 { u32::from_le_bytes([c[0], c[1], c[2], c[3]]) } else { u32::from(u16::from_le_bytes([c[0], c[1]])) })
+            .map(|c| {
+                if unit == 4 {
+                    u32::from_le_bytes([c[0], c[1], c[2], c[3]])
+                } else {
+                    u32::from(u16::from_le_bytes([c[0], c[1]]))
+                }
+            })
             .collect();
         let mut chars = Vec::new();
         let mut terminated = false;
@@ -190,7 +200,8 @@ pub fn find_strings(data: &[u8], base: u64, min_len: usize) -> Vec<FoundString> 
 
     for parity in 0..2 {
         let mut start = None;
-        let units = data.get(parity..).unwrap_or_default().chunks_exact(2).map(|p| (p[0], p[1])).chain(std::iter::once((0, 1)));
+        let units =
+            data.get(parity..).unwrap_or_default().chunks_exact(2).map(|p| (p[0], p[1])).chain(std::iter::once((0, 1)));
         for (i, (low, high)) in units.enumerate() {
             let is_char = high == 0 && printable(low);
             match (is_char, start) {

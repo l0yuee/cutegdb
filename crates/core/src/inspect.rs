@@ -153,7 +153,13 @@ mod tests {
         assert_eq!(
             frames,
             [
-                Frame { level: 0, address: 0x555555555149, function: Some("add".into()), file: Some("/src/h.c".into()), line: Some(7) },
+                Frame {
+                    level: 0,
+                    address: 0x555555555149,
+                    function: Some("add".into()),
+                    file: Some("/src/h.c".into()),
+                    line: Some(7)
+                },
                 Frame { level: 1, address: 0x7ffff7dccfba, function: None, file: None, line: None },
             ]
         );
@@ -168,7 +174,10 @@ mod tests {
         assert_eq!((threads[0].id, threads[0].lwp, threads[0].name.as_deref()), (1, Some(335488), Some("probe")));
         assert_eq!((threads[0].address, threads[0].function.as_deref()), (Some(0x55555555516c), Some("main")));
         assert!(threads[0].current && !threads[0].running);
-        assert_eq!((threads[1].lwp, threads[1].address, threads[1].running, threads[1].current), (Some(42), None, true, false));
+        assert_eq!(
+            (threads[1].lwp, threads[1].address, threads[1].running, threads[1].current),
+            (Some(42), None, true, false)
+        );
 
         let groups = results(r#"^done,groups=[{id="i1",type="process",pid="336153",executable="/tmp/p",cores=["3"]}]"#);
         assert_eq!(parse_process_id(&groups), Some(336153));
@@ -184,10 +193,19 @@ mod tests {
                     EXC_BAD_ACCESS Yes\tYes\tYes\t\tCould not access memory\n\
                     \nUse the \"handle\" command to change these tables.\n";
         let signals = parse_signals(text);
-        assert_eq!(signals.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["SIGHUP", "SIGINT", "SIGUSR1", "EXC_BAD_ACCESS"]);
+        assert_eq!(
+            signals.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["SIGHUP", "SIGINT", "SIGUSR1", "EXC_BAD_ACCESS"]
+        );
         assert_eq!(
             signals[2],
-            SignalInfo { name: "SIGUSR1".into(), stop: false, print: false, pass: true, description: "User defined signal 1".into() }
+            SignalInfo {
+                name: "SIGUSR1".into(),
+                stop: false,
+                print: false,
+                pass: true,
+                description: "User defined signal 1".into()
+            }
         );
         assert!(signals[1].stop && !signals[1].pass);
     }

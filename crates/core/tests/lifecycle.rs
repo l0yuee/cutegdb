@@ -202,7 +202,9 @@ async fn conditions_remember_what_the_user_typed() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rust_programs_accept_c_expressions() {
-    let Some(exe) = common::fixture_without_flags("life_rust", "hello.rs", "rustc", &["-g", "--crate-name", "life_rust"]) else {
+    let Some(exe) =
+        common::fixture_without_flags("life_rust", "hello.rs", "rustc", &["-g", "--crate-name", "life_rust"])
+    else {
         common::skip("rustc missing");
         return;
     };
@@ -241,7 +243,10 @@ async fn displayed_instructions_assemble_to_themselves() {
             assert!(bytes.len() <= insn.len(), "`{text}` would overwrite the next instruction");
             let again = disassembler.disassemble(&bytes, insn.address, 2);
             assert_eq!(again.len(), 1, "{text}");
-            assert_eq!(displayed(&again[0], &symbols, &database).replace("movabs", "mov"), text.replace("movabs", "mov"));
+            assert_eq!(
+                displayed(&again[0], &symbols, &database).replace("movabs", "mov"),
+                text.replace("movabs", "mov")
+            );
             checked += 1;
         }
     }
@@ -346,7 +351,8 @@ async fn kill_typed_while_running_ends_the_session() {
 async fn a_trace_condition_that_cannot_be_evaluated_is_an_error() {
     let exe = common::fixture("life_badcond", "hello.c", "gcc", &[]).unwrap();
     let s = at_entry(&exe, &[]).await;
-    let options = TraceOptions { step_over: false, max_steps: 50_000, stop_condition: Some("nosuch_symbol == 1".into()) };
+    let options =
+        TraceOptions { step_over: false, max_steps: 50_000, stop_condition: Some("nosuch_symbol == 1".into()) };
     let started = std::time::Instant::now();
     let result = s.dbg.trace(options).await;
     assert!(result.as_ref().is_err_and(|e| e.to_string().contains("cannot be evaluated")), "{result:?}");
@@ -442,7 +448,10 @@ async fn breakpoints_in_a_library_opened_later_are_armed_when_it_loads() {
     s.dbg.run().await.unwrap();
     assert_eq!(s.next_pause().await.pc, work);
     let listed = s.dbg.breakpoint_list();
-    assert!(listed.iter().filter(|b| [init, work].contains(&b.address.unwrap_or(0))).all(|b| b.enabled && b.hits == 1), "{listed:?}");
+    assert!(
+        listed.iter().filter(|b| [init, work].contains(&b.address.unwrap_or(0))).all(|b| b.enabled && b.hits == 1),
+        "{listed:?}"
+    );
     s.dbg.stop().await.unwrap();
 }
 

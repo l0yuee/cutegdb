@@ -18,7 +18,12 @@ pub enum AsmError {
 
 /// Assembles one instruction (or several separated by `;`) as it would be placed at `address`.
 /// `resolve` maps symbol names such as `hello.add` to addresses.
-pub fn assemble(arch: Arch, text: &str, address: u64, resolve: &dyn Fn(&str) -> Option<u64>) -> Result<Vec<u8>, AsmError> {
+pub fn assemble(
+    arch: Arch,
+    text: &str,
+    address: u64,
+    resolve: &dyn Fn(&str) -> Option<u64>,
+) -> Result<Vec<u8>, AsmError> {
     let statements: Vec<String> = text
         .split([';', '\n'])
         .map(str::trim)
@@ -106,7 +111,12 @@ fn gas_message(stderr: &str) -> String {
 const PREFIXES: [&str; 11] =
     ["lock", "rep", "repe", "repz", "repne", "repnz", "xacquire", "xrelease", "bnd", "notrack", "data16"];
 
-fn prepare_statement(arch: Arch, statement: &str, address: u64, resolve: &dyn Fn(&str) -> Option<u64>) -> Result<String, AsmError> {
+fn prepare_statement(
+    arch: Arch,
+    statement: &str,
+    address: u64,
+    resolve: &dyn Fn(&str) -> Option<u64>,
+) -> Result<String, AsmError> {
     let (mnemonic, operands) = match statement.split_once(char::is_whitespace) {
         Some((m, o)) => (m.to_ascii_lowercase(), o.trim()),
         None => (statement.to_ascii_lowercase(), ""),
@@ -152,7 +162,9 @@ fn convert_words(operands: &str, resolve: &dyn Fn(&str) -> Option<u64>) -> Strin
         let tail = &rest[start..];
         let end = tail.find(|c: char| !is_word(c)).unwrap_or(tail.len());
         let word = &tail[..end];
-        let replacement = if let Some(decimal) = word.strip_prefix('.').filter(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit())) {
+        let replacement = if let Some(decimal) =
+            word.strip_prefix('.').filter(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()))
+        {
             decimal.to_owned()
         } else if word.eq_ignore_ascii_case("tword") || word.eq_ignore_ascii_case("xword") {
             // x64dbg's and capstone's names for GAS's 80-bit `tbyte`.
@@ -219,14 +231,21 @@ pub fn resolve_address(text: &str, resolve: &dyn Fn(&str) -> Option<u64>) -> Opt
 /// Immediates are hex like everywhere else in cutegdb (`#10` is 0x10), and the targets that the
 /// disassembly shows as addresses (`adr x0, #0x4008`, `ldr x1, #0x4010`, `adrp x2, #0x5000`)
 /// mean those addresses rather than offsets.
-fn prepare_aarch64(statement: &str, start: u64, pc: u64, resolve: &dyn Fn(&str) -> Option<u64>) -> Result<String, AsmError> {
+fn prepare_aarch64(
+    statement: &str,
+    start: u64,
+    pc: u64,
+    resolve: &dyn Fn(&str) -> Option<u64>,
+) -> Result<String, AsmError> {
     let checked = prepare_statement(Arch::AArch64, statement, start, resolve)?;
     let (mnemonic, operands) = match statement.split_once(char::is_whitespace) {
         Some((m, o)) => (m.to_ascii_lowercase(), o.trim()),
         None => (statement.to_ascii_lowercase(), ""),
     };
     if operands.contains('=') {
-        return Err(AsmError::Invalid("`=` literals need a literal pool, which cutegdb does not place; load the value with mov/movk".into()));
+        return Err(AsmError::Invalid(
+            "`=` literals need a literal pool, which cutegdb does not place; load the value with mov/movk".into(),
+        ));
     }
     if rewrite_branch_target(Arch::AArch64, &mnemonic, operands, start, resolve).is_some() {
         return Ok(checked);
@@ -239,7 +258,8 @@ fn prepare_aarch64(statement: &str, start: u64, pc: u64, resolve: &dyn Fn(&str) 
     match mnemonic.as_str() {
         "adrp" => {
             let target = address().ok_or_else(|| AsmError::Invalid(format!("unknown address {target}")))?;
-            let register = aarch64_x_register(first).ok_or_else(|| AsmError::Invalid(format!("adrp needs an X register, not {first}")))?;
+            let register = aarch64_x_register(first)
+                .ok_or_else(|| AsmError::Invalid(format!("adrp needs an X register, not {first}")))?;
             let pages = (target >> 12).wrapping_sub(pc >> 12) as i64;
             if !(-(1 << 20)..1 << 20).contains(&pages) {
                 return Err(AsmError::Invalid(format!("0x{target:x} is out of adrp's reach")));
@@ -289,7 +309,9 @@ fn hex_immediates(operands: &str) -> String {
         }
         let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_')).unwrap_or(rest.len());
         let word = &rest[..end];
-        let is_hex = !word.is_empty() && word.chars().all(|c| c.is_ascii_hexdigit()) && word.starts_with(|c: char| c.is_ascii_digit());
+        let is_hex = !word.is_empty()
+            && word.chars().all(|c| c.is_ascii_hexdigit())
+            && word.starts_with(|c: char| c.is_ascii_digit());
         if is_hex && !word.starts_with("0x") {
             out.push_str("0x");
         }
@@ -311,10 +333,18 @@ fn from_start(target: u64, address: u64) -> String {
 
 /// `jmp 0x401000` → `jmp __cutegdb_start+0x...`: relative to the start label, GAS resolves the
 /// displacement locally and chooses the shortest encoding. `None` when there is no direct target.
-fn rewrite_branch_target(arch: Arch, mnemonic: &str, operands: &str, address: u64, resolve: &dyn Fn(&str) -> Option<u64>) -> Option<String> {
+fn rewrite_branch_target(
+    arch: Arch,
+    mnemonic: &str,
+    operands: &str,
+    address: u64,
+    resolve: &dyn Fn(&str) -> Option<u64>,
+) -> Option<String> {
     match arch {
         Arch::X86 | Arch::X86_64 => {
-            if !(mnemonic.starts_with('j') || mnemonic == "call" || mnemonic.starts_with("loop")) || is_reserved(operands) {
+            if !(mnemonic.starts_with('j') || mnemonic == "call" || mnemonic.starts_with("loop"))
+                || is_reserved(operands)
+            {
                 return None;
             }
             let (distance, target) = match operands.split_once(char::is_whitespace) {
@@ -387,26 +417,26 @@ mod tests {
         use crate::disasm::Disassembler;
         use crate::format::display_operands;
         let cases: [(Arch, &[u8]); 20] = [
-            (Arch::X86_64, &[0xa4]),                               // movsb
-            (Arch::X86_64, &[0xf3, 0xa4]),                         // rep movsb
-            (Arch::X86_64, &[0xab]),                               // stosd
-            (Arch::X86_64, &[0xae]),                               // scasb
-            (Arch::X86_64, &[0xa6]),                               // cmpsb
-            (Arch::X86_64, &[0xac]),                               // lodsb
-            (Arch::X86_64, &[0xdb, 0x28]),                         // fld tbyte ptr [rax]
-            (Arch::X86_64, &[0xff, 0x28]),                         // jmp far
-            (Arch::X86_64, &[0xff, 0x18]),                         // call far
-            (Arch::X86_64, &[0x48, 0x83, 0xc4, 0x80]),             // add rsp, -0x80
-            (Arch::X86_64, &[0x83, 0xc0, 0xff]),                   // add eax, -1
-            (Arch::X86_64, &[0x66, 0x83, 0xc0, 0xff]),             // add ax, -1
-            (Arch::X86_64, &[0x6a, 0xff]),                         // push -1
-            (Arch::X86_64, &[0x48, 0x6b, 0xc1, 0xfd]),             // imul rax, rcx, -3
+            (Arch::X86_64, &[0xa4]),                                  // movsb
+            (Arch::X86_64, &[0xf3, 0xa4]),                            // rep movsb
+            (Arch::X86_64, &[0xab]),                                  // stosd
+            (Arch::X86_64, &[0xae]),                                  // scasb
+            (Arch::X86_64, &[0xa6]),                                  // cmpsb
+            (Arch::X86_64, &[0xac]),                                  // lodsb
+            (Arch::X86_64, &[0xdb, 0x28]),                            // fld tbyte ptr [rax]
+            (Arch::X86_64, &[0xff, 0x28]),                            // jmp far
+            (Arch::X86_64, &[0xff, 0x18]),                            // call far
+            (Arch::X86_64, &[0x48, 0x83, 0xc4, 0x80]),                // add rsp, -0x80
+            (Arch::X86_64, &[0x83, 0xc0, 0xff]),                      // add eax, -1
+            (Arch::X86_64, &[0x66, 0x83, 0xc0, 0xff]),                // add ax, -1
+            (Arch::X86_64, &[0x6a, 0xff]),                            // push -1
+            (Arch::X86_64, &[0x48, 0x6b, 0xc1, 0xfd]),                // imul rax, rcx, -3
             (Arch::X86_64, &[0x48, 0x8b, 0x04, 0x6d, 0x10, 0, 0, 0]), // [rbp*2 + 0x10]
-            (Arch::X86_64, &[0x48, 0x8b, 0x05, 0, 0, 0, 0]),       // [rip]
-            (Arch::X86_64, &[0x0f, 0x10, 0x04, 0x6d, 0, 0, 0, 0]), // movups xmm0, [rbp*2]
-            (Arch::X86_64, &[0x3e, 0xff, 0xe0]),                   // notrack jmp rax
-            (Arch::X86, &[0x6a, 0xff]),                            // push -1
-            (Arch::X86, &[0xff, 0x28]),                            // jmp far
+            (Arch::X86_64, &[0x48, 0x8b, 0x05, 0, 0, 0, 0]),          // [rip]
+            (Arch::X86_64, &[0x0f, 0x10, 0x04, 0x6d, 0, 0, 0, 0]),    // movups xmm0, [rbp*2]
+            (Arch::X86_64, &[0x3e, 0xff, 0xe0]),                      // notrack jmp rax
+            (Arch::X86, &[0x6a, 0xff]),                               // push -1
+            (Arch::X86, &[0xff, 0x28]),                               // jmp far
         ];
         for (arch, bytes) in cases {
             let d = Disassembler::new(arch).unwrap();
@@ -445,17 +475,32 @@ mod tests {
 
     #[test]
     fn absolute_memory_operands_are_rip_relative() {
-        assert_eq!(asm(Arch::X86_64, "lea rdi,[555555556004]", 0x555555555150).unwrap(), [0x48, 0x8d, 0x3d, 0xad, 0x0e, 0, 0]);
-        assert_eq!(asm(Arch::X86_64, "mov eax,dword ptr ds:[555555558010]", 0x555555555150).unwrap(), [0x8b, 0x05, 0xba, 0x2e, 0, 0]);
+        assert_eq!(
+            asm(Arch::X86_64, "lea rdi,[555555556004]", 0x555555555150).unwrap(),
+            [0x48, 0x8d, 0x3d, 0xad, 0x0e, 0, 0]
+        );
+        assert_eq!(
+            asm(Arch::X86_64, "mov eax,dword ptr ds:[555555558010]", 0x555555555150).unwrap(),
+            [0x8b, 0x05, 0xba, 0x2e, 0, 0]
+        );
         // An immediate after the displacement moves the end of the instruction.
         assert_eq!(
             asm(Arch::X86_64, "cmp dword ptr ds:[555555555000],5", 0x555555555150).unwrap(),
             [0x83, 0x3d, 0xa9, 0xfe, 0xff, 0xff, 0x05]
         );
-        assert_eq!(asm(Arch::X86_64, "call qword ptr ds:[hello.add+7]", 0x1150).unwrap(), [0xff, 0x15, 0xfa, 0xff, 0xff, 0xff]);
+        assert_eq!(
+            asm(Arch::X86_64, "call qword ptr ds:[hello.add+7]", 0x1150).unwrap(),
+            [0xff, 0x15, 0xfa, 0xff, 0xff, 0xff]
+        );
         // Thread-local storage and 32-bit code address memory absolutely.
-        assert_eq!(asm(Arch::X86_64, "mov rax,qword ptr fs:[28]", 0x1000).unwrap(), [0x64, 0x48, 0x8b, 0x04, 0x25, 0x28, 0, 0, 0]);
-        assert_eq!(asm(Arch::X86, "mov ecx,dword ptr ds:[804a010]", 0x8049000).unwrap(), [0x8b, 0x0d, 0x10, 0xa0, 0x04, 0x08]);
+        assert_eq!(
+            asm(Arch::X86_64, "mov rax,qword ptr fs:[28]", 0x1000).unwrap(),
+            [0x64, 0x48, 0x8b, 0x04, 0x25, 0x28, 0, 0, 0]
+        );
+        assert_eq!(
+            asm(Arch::X86, "mov ecx,dword ptr ds:[804a010]", 0x8049000).unwrap(),
+            [0x8b, 0x0d, 0x10, 0xa0, 0x04, 0x08]
+        );
     }
 
     #[test]

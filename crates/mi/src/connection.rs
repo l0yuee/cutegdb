@@ -26,9 +26,18 @@ pub struct MiResult {
 
 #[derive(Debug, Clone)]
 pub enum Event {
-    Exec { class: String, results: Tuple },
-    Status { class: String, results: Tuple },
-    Notify { class: String, results: Tuple },
+    Exec {
+        class: String,
+        results: Tuple,
+    },
+    Status {
+        class: String,
+        results: Tuple,
+    },
+    Notify {
+        class: String,
+        results: Tuple,
+    },
     /// Console output of a command that is not quiet.
     Console(String),
     /// Console output no command asked for: what gdb prints about the debuggee on its own, such
@@ -41,7 +50,10 @@ pub enum Event {
     /// A result record for a command that already has its result. gdb answers a resuming command
     /// with `^running` and, if resuming then fails (e.g. a breakpoint cannot be inserted), with a
     /// second `^error` for the same token.
-    LateResult { class: ResultClass, results: Tuple },
+    LateResult {
+        class: ResultClass,
+        results: Tuple,
+    },
     GdbExited,
 }
 
@@ -416,9 +428,18 @@ fn is_notice(text: &str) -> bool {
     let text = text.trim();
     text.starts_with('[') && text.ends_with(']') && {
         let inner = &text[1..];
-        ["New Thread", "Thread ", "Inferior ", "Switching to", "Detaching after", "Attaching after", "New inferior", "New process"]
-            .iter()
-            .any(|prefix| inner.starts_with(prefix))
+        [
+            "New Thread",
+            "Thread ",
+            "Inferior ",
+            "Switching to",
+            "Detaching after",
+            "Attaching after",
+            "New inferior",
+            "New process",
+        ]
+        .iter()
+        .any(|prefix| inner.starts_with(prefix))
     }
 }
 

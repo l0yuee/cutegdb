@@ -15,10 +15,19 @@ pub struct ScriptError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScriptStep {
     /// Run a command-bar command (and wait for the debuggee if it resumes it).
-    Command { line: usize, text: String },
+    Command {
+        line: usize,
+        text: String,
+    },
     /// Evaluate both expressions and report them with `set_comparison`.
-    Compare { line: usize, left: String, right: String },
-    Paused { line: usize },
+    Compare {
+        line: usize,
+        left: String,
+        right: String,
+    },
+    Paused {
+        line: usize,
+    },
     /// The script keeps jumping without giving the host anything to do (`wait: jmp wait`). Call
     /// `step` again to go on; this is the host's chance to abort.
     Busy,
@@ -303,7 +312,10 @@ mod tests {
     #[test]
     fn comparisons_are_unsigned_as_in_x64dbg() {
         // rax = -1 is above 3; x64dbg's jg and jl are other names of ja and jb.
-        let (seen, _, _) = run("cmp rax, 3\nja big\nlog small\nret\nbig:\nlog big\ncmp rax, 3\njl negative\njg greater\nret\nnegative:\nlog negative\nret\ngreater:\nlog greater", u64::MAX);
+        let (seen, _, _) = run(
+            "cmp rax, 3\nja big\nlog small\nret\nbig:\nlog big\ncmp rax, 3\njl negative\njg greater\nret\nnegative:\nlog negative\nret\ngreater:\nlog greater",
+            u64::MAX,
+        );
         assert_eq!(seen, ["log big", "log greater"]);
         let (seen, _, _) = run("cmp rax, 3\nifbeq low\nlog high\nret\nlow:\nifaeq same\nret\nsame:\nlog same", 3);
         assert_eq!(seen, ["log same"]);
@@ -314,7 +326,10 @@ mod tests {
         let (seen, _, end) = run("test rax, 1\njz even\nmsg \"odd\"\nret\neven:\nlog even", 4);
         assert_eq!((seen, end), (vec!["log even".to_owned()], ScriptStep::Finished));
         let mut script = Script::parse("test rax, 1\njnz odd\nret\nodd:\nmsg \"odd\"").unwrap();
-        assert_eq!(script.step().unwrap(), ScriptStep::Compare { line: 0, left: "(rax)&(1)".into(), right: "0".into() });
+        assert_eq!(
+            script.step().unwrap(),
+            ScriptStep::Compare { line: 0, left: "(rax)&(1)".into(), right: "0".into() }
+        );
         script.set_comparison(1, 0);
         assert_eq!(script.step().unwrap(), ScriptStep::Command { line: 4, text: "log \"odd\"".into() });
 
@@ -344,7 +359,8 @@ mod tests {
 
     #[test]
     fn call_return_and_pause() {
-        let mut script = Script::parse("call helper\nlog after\npause\nlog resumed\nret\nhelper:\nlog in helper\nret").unwrap();
+        let mut script =
+            Script::parse("call helper\nlog after\npause\nlog resumed\nret\nhelper:\nlog in helper\nret").unwrap();
         assert_eq!(script.step().unwrap(), ScriptStep::Command { line: 6, text: "log in helper".into() });
         assert_eq!(script.step().unwrap(), ScriptStep::Command { line: 1, text: "log after".into() });
         assert_eq!(script.step().unwrap(), ScriptStep::Paused { line: 2 });
@@ -370,13 +386,19 @@ mod tests {
     #[test]
     fn comments_end_lines_but_not_strings() {
         let mut script = Script::parse("cmt rip, \"see http://example.com\" // note\nlog a//b").unwrap();
-        assert_eq!(script.step().unwrap(), ScriptStep::Command { line: 0, text: "cmt rip, \"see http://example.com\"".into() });
+        assert_eq!(
+            script.step().unwrap(),
+            ScriptStep::Command { line: 0, text: "cmt rip, \"see http://example.com\"".into() }
+        );
         assert_eq!(script.step().unwrap(), ScriptStep::Command { line: 1, text: "log a".into() });
     }
 
     #[test]
     fn parse_and_runtime_errors() {
-        assert_eq!(Script::parse("jmp nowhere").unwrap_err(), ScriptError { line: 0, message: "unknown label \"nowhere\"".into() });
+        assert_eq!(
+            Script::parse("jmp nowhere").unwrap_err(),
+            ScriptError { line: 0, message: "unknown label \"nowhere\"".into() }
+        );
         assert_eq!(Script::parse("a:\n\na:").unwrap_err().line, 2);
         assert!(Script::parse("cmp rax").is_err());
         assert!(Script::parse("je").is_err());

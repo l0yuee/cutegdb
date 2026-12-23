@@ -39,9 +39,7 @@ async fn break_step_inspect_exit() {
     let exe = build_fixture("hello", &[]);
     let (gdb, mut ev) = Gdb::spawn(GdbOptions::default()).await.unwrap();
 
-    gdb.execute(&format!("-file-exec-and-symbols {}", cutegdb_mi::quote(exe.to_str().unwrap())))
-        .await
-        .unwrap();
+    gdb.execute(&format!("-file-exec-and-symbols {}", cutegdb_mi::quote(exe.to_str().unwrap()))).await.unwrap();
     let bp = gdb.execute("-break-insert main").await.unwrap();
     assert_eq!(bp.results.get("bkpt").unwrap().get_str("number"), Some("1"));
 
@@ -106,9 +104,7 @@ async fn break_step_inspect_exit() {
 async fn interrupt_running_target() {
     let exe = build_fixture("hello_loop", &[]);
     let (gdb, mut ev) = Gdb::spawn(GdbOptions::default()).await.unwrap();
-    gdb.execute(&format!("-file-exec-and-symbols {}", cutegdb_mi::quote(exe.to_str().unwrap())))
-        .await
-        .unwrap();
+    gdb.execute(&format!("-file-exec-and-symbols {}", cutegdb_mi::quote(exe.to_str().unwrap()))).await.unwrap();
     gdb.execute("-exec-arguments loop").await.unwrap();
     gdb.execute("-exec-run").await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;

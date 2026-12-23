@@ -31,7 +31,8 @@ pub fn describe_instruction(insn: &Instruction, ctx: &InfoContext) -> Vec<String
             lines.push(format!("{}={shown}", operand.text));
             continue;
         }
-        let size = operand.size.or_else(|| aarch64_access_size(mnemonic, &insn.operands)).unwrap_or(ctx.arch.pointer_size());
+        let size =
+            operand.size.or_else(|| aarch64_access_size(mnemonic, &insn.operands)).unwrap_or(ctx.arch.pointer_size());
         match read_value(ctx, address, size) {
             Some(value) => {
                 if matches!(insn.kind, InsnKind::Call | InsnKind::Jump) && insn.target.is_none() {
@@ -56,9 +57,10 @@ pub fn describe_instruction(insn: &Instruction, ctx: &InfoContext) -> Vec<String
 
     // `call rax`, `br x16`, `jmp qword ptr [rip + ...]`: where they go now.
     let indirect = matches!(insn.kind, InsnKind::Call | InsnKind::Jump) && insn.target.is_none();
-    let destination = insn.target.or(indirect_destination).or_else(|| {
-        indirect.then(|| register_value(ctx, insn.operands.trim())).flatten()
-    });
+    let destination = insn
+        .target
+        .or(indirect_destination)
+        .or_else(|| indirect.then(|| register_value(ctx, insn.operands.trim())).flatten());
     if let Some(target) = destination {
         let label = (ctx.label)(target).map(|l| format!(" {l}")).unwrap_or_default();
         lines.push(format!("Destination: {}{label}", ctx.arch.format_address(target)));
@@ -85,7 +87,11 @@ fn read_value(ctx: &InfoContext, address: u64, size: usize) -> Option<String> {
 /// and otherwise the width of the first register (`w` 4, `x` 8, `q` 16).
 fn aarch64_access_size(mnemonic: &str, operands: &str) -> Option<usize> {
     let suffix = mnemonic.strip_prefix("ldr").or_else(|| mnemonic.strip_prefix("str")).or_else(|| {
-        mnemonic.strip_prefix("ldur").or_else(|| mnemonic.strip_prefix("stur")).or_else(|| mnemonic.strip_prefix("ldp")).or_else(|| mnemonic.strip_prefix("stp"))
+        mnemonic
+            .strip_prefix("ldur")
+            .or_else(|| mnemonic.strip_prefix("stur"))
+            .or_else(|| mnemonic.strip_prefix("ldp"))
+            .or_else(|| mnemonic.strip_prefix("stp"))
     })?;
     match suffix {
         "b" | "sb" => return Some(1),
@@ -204,7 +210,9 @@ pub const MAX_STRING_BYTES: usize = 512;
 /// x64dbg's automatic comment for an instruction: the string (`"x=%d\n"`), symbol (`hello.main`)
 /// or import (`&libc.puts`) one of its operands refers to.
 pub fn auto_comment(insn: &Instruction, ctx: &CommentContext) -> Option<String> {
-    referenced_addresses(insn, ctx.arch).into_iter().find_map(|(address, loaded)| describe_reference(address, loaded, ctx))
+    referenced_addresses(insn, ctx.arch)
+        .into_iter()
+        .find_map(|(address, loaded)| describe_reference(address, loaded, ctx))
 }
 
 /// Addresses an instruction names outright (rip-relative or absolute memory operands and
@@ -448,12 +456,19 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    fn comment(insn: &Instruction, arch: Arch, memory: &HashMap<u64, Vec<u8>>, symbols: &[(u64, &str)]) -> Option<String> {
+    fn comment(
+        insn: &Instruction,
+        arch: Arch,
+        memory: &HashMap<u64, Vec<u8>>,
+        symbols: &[(u64, &str)],
+    ) -> Option<String> {
         let read = |at: u64, len: usize| -> Vec<Option<u8>> {
             (0..len as u64)
                 .map(|i| {
                     let at = at + i;
-                    memory.iter().find_map(|(base, bytes)| at.checked_sub(*base).and_then(|o| bytes.get(o as usize).copied()))
+                    memory
+                        .iter()
+                        .find_map(|(base, bytes)| at.checked_sub(*base).and_then(|o| bytes.get(o as usize).copied()))
                 })
                 .collect()
         };
@@ -545,7 +560,8 @@ mod tests {
         let lines = describe(Arch::X86_64, &REGS, &insn("mov", "qword ptr [rbp - 8], rax", InsnKind::Normal, None));
         assert_eq!(lines, ["qword ptr [rbp - 8]=[00007FFFFFFFDFF8]=2A", "rbp=7FFFFFFFE000", "rax=1122334455667788"]);
 
-        let lines = describe(Arch::X86_64, &REGS, &insn("mov", "eax, dword ptr [rcx*8 + 0x10]", InsnKind::Normal, None));
+        let lines =
+            describe(Arch::X86_64, &REGS, &insn("mov", "eax, dword ptr [rcx*8 + 0x10]", InsnKind::Normal, None));
         assert_eq!(lines, ["dword ptr [rcx*8 + 0x10]=[0000000000000020]=???", "eax=55667788", "rcx=2"]);
 
         let lines = describe(Arch::X86_64, &REGS, &insn("lea", "rax, [rip + 0x10]", InsnKind::Normal, None));

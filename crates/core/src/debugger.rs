@@ -1,21 +1,23 @@
 //! Debugger session with x64dbg run/step semantics on top of gdb.
 
 use crate::arch::Arch;
+use crate::assembler::assemble;
+use crate::breakpoints::{Breakpoint, BreakpointKind, WatchAccess, parse_breakpoint, parse_breakpoint_table};
+use crate::database::{
+    Database, ExportReport, ModuleAddress, OpenProblem, Patch, SavedBreakpoint, Saver, database_path_of,
+    export_patched_file, legacy_database_path,
+};
+use crate::disasm::Reference;
 use crate::disasm::{Disassembler, InsnKind, Instruction};
+use crate::format::display_operands;
+use crate::ida_sync::{IdaRequest, RetSyncClient, RetSyncConfig};
+use crate::inspect::{
+    FileHandle, Frame, SignalInfo, ThreadInfo, parse_frames, parse_process_id, parse_signals, parse_threads,
+};
 use crate::memory::{MemoryCache, PAGE_SIZE};
 use crate::pty::{InferiorTty, TtyMessage};
 use crate::registers::{RegValue, Register, parse_value};
-use crate::assembler::assemble;
-use crate::breakpoints::{Breakpoint, BreakpointKind, WatchAccess, parse_breakpoint, parse_breakpoint_table};
-use crate::ida_sync::{IdaRequest, RetSyncClient, RetSyncConfig};
-use crate::database::{
-    Database, ExportReport, ModuleAddress, OpenProblem, Patch, SavedBreakpoint, Saver, database_path_of, export_patched_file,
-    legacy_database_path,
-};
-use crate::disasm::Reference;
-use crate::format::display_operands;
 use crate::search::{Pattern, StringReference, referenced_string};
-use crate::inspect::{FileHandle, Frame, SignalInfo, ThreadInfo, parse_frames, parse_process_id, parse_signals, parse_threads};
 use crate::symbols::{Mapping, Module, SymbolTable, build_id_in_header, parse_mappings_process, parse_proc_mappings};
 use crate::util::parse_hex;
 use cutegdb_mi::{Event, Gdb, GdbOptions, LineBuffer, LockExt, MiError, ResultClass, Tuple, quote};
@@ -62,7 +64,11 @@ pub enum StopReason {
     /// The executable's entry point, reached from the system breakpoint.
     EntryBreakpoint,
     Breakpoint(u32),
-    Watchpoint { number: u32, old: Option<String>, new: Option<String> },
+    Watchpoint {
+        number: u32,
+        old: Option<String>,
+        new: Option<String>,
+    },
     Step,
     Pause,
     Signal(String),
@@ -384,7 +390,10 @@ impl Debugger {
     pub fn breakpoint_list(&self) -> Vec<Breakpoint> {
         let inner = self.inner.locked();
         let internal = |b: &Breakpoint| {
-            b.temporary && (inner.entry_breakpoint == Some(b.number) || inner.internal.contains(&b.number) || b.address.is_none())
+            b.temporary
+                && (inner.entry_breakpoint == Some(b.number)
+                    || inner.internal.contains(&b.number)
+                    || b.address.is_none())
         };
         let mut list: Vec<Breakpoint> = inner.breakpoints.values().filter(|b| !internal(b)).cloned().collect();
         for bp in &mut list {
@@ -421,7 +430,9 @@ impl Debugger {
             .filter(|b| b.is_code() && b.address == Some(address))
             .find(|b| {
                 !(b.temporary
-                    && (inner.entry_breakpoint == Some(b.number) || inner.internal.contains(&b.number) || b.address.is_none()))
+                    && (inner.entry_breakpoint == Some(b.number)
+                        || inner.internal.contains(&b.number)
+                        || b.address.is_none()))
             })
             .map(|b| (b.enabled || inner.deferred.contains_key(&b.number), b.kind == BreakpointKind::Hardware))
     }
@@ -464,7 +475,8 @@ impl Debugger {
     }
 
     async fn load_file(&self, path: &Path, args: &[String]) -> Result<()> {
-        let path = std::fs::canonicalize(path).map_err(|e| DebugError::Invalid(format!("{}: {}", path.display(), io_message(&e))))?;
+        let path = std::fs::canonicalize(path)
+            .map_err(|e| DebugError::Invalid(format!("{}: {}", path.display(), io_message(&e))))?;
         if matches!(self.state(), DebugState::Running | DebugState::Paused) {
             self.kill().await?;
         }
@@ -719,7 +731,10 @@ impl Debugger {
         if let Some(pc) = self.snapshot().map(|s| s.pc)
             && let Some(instruction) = self.instruction_at(pc).await
             && instruction.mnemonic.split_whitespace().nth(1).is_some()
-            && matches!(instruction.mnemonic.split_whitespace().next(), Some("rep" | "repe" | "repz" | "repne" | "repnz"))
+            && matches!(
+                instruction.mnemonic.split_whitespace().next(),
+                Some("rep" | "repe" | "repz" | "repne" | "repnz")
+            )
         {
             return self.continue_to(pc + instruction.len() as u64).await;
         }
@@ -834,7 +849,11 @@ impl Debugger {
                             let symbols = self.symbols();
                             let label = insn.target.and_then(|target| symbols.label(target));
                             let operands = display_operands(insn, label.as_deref(), before.arch);
-                            if operands.is_empty() { insn.mnemonic.clone() } else { format!("{} {operands}", insn.mnemonic) }
+                            if operands.is_empty() {
+                                insn.mnemonic.clone()
+                            } else {
+                                format!("{} {operands}", insn.mnemonic)
+                            }
                         },
                     ),
                     changes: changed_registers(&before.registers, &after.registers)
@@ -857,7 +876,9 @@ impl Debugger {
                         Ok(0) => {}
                         Ok(_) => break,
                         Err(e) => {
-                            self.log(format!("Trace stopped at step {steps}: the condition could not be evaluated: {e}"));
+                            self.log(format!(
+                                "Trace stopped at step {steps}: the condition could not be evaluated: {e}"
+                            ));
                             break;
                         }
                     }
@@ -1061,7 +1082,13 @@ impl Debugger {
     /// Breakpoint that logs a printf-style `format` with `args` and continues (gdb dprintf). It
     /// replaces any log breakpoint at `address`, as setting the log text of a breakpoint does in
     /// x64dbg. `shown` is the text as the user wrote it, which the breakpoint list shows.
-    pub async fn set_log_breakpoint(&self, address: u64, format: &str, args: &[String], shown: Option<&str>) -> Result<u32> {
+    pub async fn set_log_breakpoint(
+        &self,
+        address: u64,
+        format: &str,
+        args: &[String],
+        shown: Option<&str>,
+    ) -> Result<u32> {
         let replaced = self.log_breakpoints_at(address);
         let mut command = format!("-dprintf-insert *0x{address:x} {}", quote(format));
         for arg in args {
@@ -1145,7 +1172,8 @@ impl Debugger {
         for number in fixed {
             if self.gdb.execute_quiet(&format!("-break-disable {number}")).await.is_ok() {
                 let mut inner = self.inner.locked();
-                let module = inner.breakpoints.get(&number).and_then(|b| symbols.module_at(b.address?)).map(|m| m.path.clone());
+                let module =
+                    inner.breakpoints.get(&number).and_then(|b| symbols.module_at(b.address?)).map(|m| m.path.clone());
                 inner.deferred.insert(number, module);
                 if let Some(bp) = inner.breakpoints.get_mut(&number) {
                     bp.enabled = false;
@@ -1195,7 +1223,9 @@ impl Debugger {
 
     /// Notes the breakpoints in gdb's "Cannot insert breakpoint 5." messages.
     fn note_gdb_line(&self, line: &str) {
-        for prefix in ["Cannot insert breakpoint ", "Cannot insert hardware breakpoint ", "Could not insert hardware breakpoint "] {
+        for prefix in
+            ["Cannot insert breakpoint ", "Cannot insert hardware breakpoint ", "Could not insert hardware breakpoint "]
+        {
             if let Some(rest) = line.trim().strip_prefix(prefix)
                 && let Ok(number) = rest.trim_end_matches(['.', ':']).parse::<u32>()
             {
@@ -1249,8 +1279,8 @@ impl Debugger {
         for (number, address, module) in deferred {
             // In the module it was set in, not whatever is mapped at that address now.
             let in_place = module.is_none_or(|path| symbols.module_at(address).is_some_and(|m| m.path == path));
-            let mapped = in_place
-                && self.gdb.execute_quiet(&format!("-data-read-memory-bytes 0x{address:x} 1")).await.is_ok();
+            let mapped =
+                in_place && self.gdb.execute_quiet(&format!("-data-read-memory-bytes 0x{address:x} 1")).await.is_ok();
             if mapped && self.gdb.execute_quiet(&format!("-break-enable {number}")).await.is_ok() {
                 let mut inner = self.inner.locked();
                 inner.deferred.remove(&number);
@@ -1259,7 +1289,10 @@ impl Debugger {
                 }
                 armed = true;
             } else if at_entry {
-                self.log(format!("Breakpoint at {} is inactive until its module is loaded", self.format_address(address)));
+                self.log(format!(
+                    "Breakpoint at {} is inactive until its module is loaded",
+                    self.format_address(address)
+                ));
             }
         }
         if armed {
@@ -1459,8 +1492,9 @@ impl Debugger {
             return Ok(());
         }
         let original: Option<Vec<u8>> = self.read_memory(address, bytes.len()).await.into_iter().collect();
-        let original = original
-            .ok_or_else(|| DebugError::Invalid(format!("memory at {} is not readable", self.format_address(address))))?;
+        let original = original.ok_or_else(|| {
+            DebugError::Invalid(format!("memory at {} is not readable", self.format_address(address)))
+        })?;
         let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         self.gdb.execute_quiet(&format!("-data-write-memory-bytes 0x{address:x} {hex}")).await?;
         let patched = {
@@ -1503,10 +1537,12 @@ impl Debugger {
     async fn encode_blocking(&self, address: u64, text: &str) -> Result<Vec<u8>> {
         let arch = self.arch().ok_or_else(|| DebugError::Invalid("no executable loaded".into()))?;
         let (symbols, database, text) = (self.symbols(), self.inner.locked().database.clone(), text.to_owned());
-        tokio::task::spawn_blocking(move || assemble(arch, &text, address, &|name| resolve_name(&symbols, &database, name)))
-            .await
-            .map_err(|e| DebugError::Invalid(e.to_string()))?
-            .map_err(|e| DebugError::Invalid(e.to_string()))
+        tokio::task::spawn_blocking(move || {
+            assemble(arch, &text, address, &|name| resolve_name(&symbols, &database, name))
+        })
+        .await
+        .map_err(|e| DebugError::Invalid(e.to_string()))?
+        .map_err(|e| DebugError::Invalid(e.to_string()))
     }
 
     /// Assembles `text` at `address` (x64dbg: Space) and writes it; returns the number of bytes written.
@@ -1554,12 +1590,16 @@ impl Debugger {
 
     /// The readable parts of `[at, at + len)`, in one gdb read.
     async fn read_blocks(&self, at: u64, len: u64) -> Vec<(u64, Vec<u8>)> {
-        let Ok(r) = self.gdb.execute_quiet(&format!("-data-read-memory-bytes 0x{at:x} {len}")).await else { return Vec::new() };
+        let Ok(r) = self.gdb.execute_quiet(&format!("-data-read-memory-bytes 0x{at:x} {len}")).await else {
+            return Vec::new();
+        };
         r.results
             .get("memory")
             .into_iter()
             .flat_map(|m| m.items())
-            .filter_map(|block| Some((block.get_str("begin").and_then(parse_hex)?, decode_hex(block.get_str("contents")?))))
+            .filter_map(|block| {
+                Some((block.get_str("begin").and_then(parse_hex)?, decode_hex(block.get_str("contents")?)))
+            })
             .collect()
     }
 
@@ -1568,7 +1608,12 @@ impl Debugger {
     /// Memory is read a chunk at a time, keeping the end of each chunk for matches that continue
     /// into the next one, also across adjacent mappings. F12 stops a long search; what was found
     /// until then is returned.
-    pub async fn search_memory(&self, pattern: &Pattern, range: Option<std::ops::Range<u64>>, limit: usize) -> Result<Vec<u64>> {
+    pub async fn search_memory(
+        &self,
+        pattern: &Pattern,
+        range: Option<std::ops::Range<u64>>,
+        limit: usize,
+    ) -> Result<Vec<u64>> {
         const REPORT_EVERY: Duration = Duration::from_secs(2);
         self.require_paused()?;
         let pauses = self.pauses.load(Ordering::SeqCst);
@@ -1652,7 +1697,8 @@ impl Debugger {
         let arch = self.arch().ok_or_else(|| DebugError::Invalid("no executable loaded".into()))?;
         let (path, base, end, sections, got) = {
             let symbols = self.symbols();
-            let found = symbols.module(module).ok_or_else(|| DebugError::Invalid(format!("unknown module {module}")))?;
+            let found =
+                symbols.module(module).ok_or_else(|| DebugError::Invalid(format!("unknown module {module}")))?;
             let sections: Vec<(u64, u64)> = found
                 .code_sections
                 .iter()
@@ -1663,13 +1709,8 @@ impl Debugger {
         };
         let key = (path.clone(), base);
         let stop = *self.stops.borrow();
-        let cached = self
-            .inner
-            .lock()
-            .unwrap()
-            .reference_cache
-            .get(&key)
-            .map(|c| (c.references.clone(), c.code_hash, c.stop));
+        let cached =
+            self.inner.lock().unwrap().reference_cache.get(&key).map(|c| (c.references.clone(), c.code_hash, c.stop));
         if let Some((references, _, seen)) = &cached
             && *seen == stop
         {
@@ -1677,7 +1718,12 @@ impl Debugger {
         }
         // Without section headers (a stripped or packed file), the executable mappings.
         let code_ranges: Vec<(u64, u64)> = if sections.is_empty() {
-            self.memory_map().await?.into_iter().filter(|m| m.path == path && m.perms.contains('x')).map(|m| (m.start, m.end)).collect()
+            self.memory_map()
+                .await?
+                .into_iter()
+                .filter(|m| m.path == path && m.perms.contains('x'))
+                .map(|m| (m.start, m.end))
+                .collect()
         } else {
             sections
         };
@@ -1718,11 +1764,10 @@ impl Debugger {
 
     /// Code in the same module that refers to `address` (x64dbg: X, cross references).
     pub async fn references_to(&self, address: u64) -> Result<Vec<Reference>> {
-        let module = self
-            .symbols()
-            .module_at(address)
-            .map(|m| m.name.clone())
-            .ok_or_else(|| DebugError::Invalid(format!("{} is not inside a module", self.format_address(address))))?;
+        let module =
+            self.symbols().module_at(address).map(|m| m.name.clone()).ok_or_else(|| {
+                DebugError::Invalid(format!("{} is not inside a module", self.format_address(address)))
+            })?;
         let references = self.module_references(&module).await?;
         Ok(references.iter().filter(|r| r.to == address).copied().collect())
     }
@@ -1792,7 +1837,8 @@ impl Debugger {
     pub async fn export_patches(&self, output: &Path) -> Result<ExportReport> {
         let (executable, module, patches) = {
             let inner = self.inner.locked();
-            let executable = inner.executable.clone().ok_or_else(|| DebugError::Invalid("no executable loaded".into()))?;
+            let executable =
+                inner.executable.clone().ok_or_else(|| DebugError::Invalid("no executable loaded".into()))?;
             let module = inner
                 .symbols
                 .modules()
@@ -1845,7 +1891,11 @@ impl Debugger {
             match self.read_memory(address, 1).await.first().copied().flatten() {
                 Some(byte) if byte == patch.original => writes.push((address, patch.patched)),
                 Some(byte) if byte == patch.patched => {
-                    Arc::make_mut(&mut self.inner.locked().database).record_patch(patch.location, patch.original, patch.patched);
+                    Arc::make_mut(&mut self.inner.locked().database).record_patch(
+                        patch.location,
+                        patch.original,
+                        patch.patched,
+                    );
                     present += 1;
                 }
                 Some(byte) => {
@@ -1935,7 +1985,11 @@ impl Debugger {
         get(&inner.database, &location)
     }
 
-    fn update_database<T>(&self, address: u64, change: impl FnOnce(&mut Database, ModuleAddress) -> Result<T>) -> Result<T> {
+    fn update_database<T>(
+        &self,
+        address: u64,
+        change: impl FnOnce(&mut Database, ModuleAddress) -> Result<T>,
+    ) -> Result<T> {
         let result = {
             let mut inner = self.inner.locked();
             let location = ModuleAddress::from_address(&inner.symbols, address).ok_or_else(|| {
@@ -2078,7 +2132,8 @@ impl Debugger {
     }
 
     async fn evaluate_text(&self, expression: &str) -> Result<String> {
-        let r = self.gdb.execute_quiet(&format!("-data-evaluate-expression --language c {}", quote(expression))).await?;
+        let r =
+            self.gdb.execute_quiet(&format!("-data-evaluate-expression --language c {}", quote(expression))).await?;
         Ok(r.results.get_str("value").unwrap_or_default().to_owned())
     }
 
@@ -2629,7 +2684,10 @@ impl Debugger {
             let refresh = std::mem::take(&mut inner.symbols_dirty)
                 || matches!(
                     stop,
-                    StopReason::SystemBreakpoint | StopReason::EntryBreakpoint | StopReason::Attach | StopReason::Connected
+                    StopReason::SystemBreakpoint
+                        | StopReason::EntryBreakpoint
+                        | StopReason::Attach
+                        | StopReason::Connected
                 );
             (arch, stop, refresh)
         };
@@ -2771,7 +2829,8 @@ impl Debugger {
             if module.path == "[vdso]" {
                 let size = module.end.saturating_sub(module.base);
                 if module.symbols().is_empty() && size <= MAX_VDSO {
-                    let image: Option<Vec<u8>> = self.read_memory(module.base, size as usize).await.into_iter().collect();
+                    let image: Option<Vec<u8>> =
+                        self.read_memory(module.base, size as usize).await.into_iter().collect();
                     if let Some(image) = image {
                         table.replace(Module::from_image(&module.path, &image, module.base, module.end));
                     }
@@ -2882,9 +2941,11 @@ impl Debugger {
         let numbers = {
             let inner = self.inner.locked();
             match inner.arch {
-                Some(arch) => {
-                    arch.shown_registers(&inner.register_names).iter().map(|number| format!(" {number}")).collect::<String>()
-                }
+                Some(arch) => arch
+                    .shown_registers(&inner.register_names)
+                    .iter()
+                    .map(|number| format!(" {number}"))
+                    .collect::<String>(),
                 None => String::new(),
             }
         };
@@ -2922,7 +2983,8 @@ impl Debugger {
 fn is_stop_banner(line: &str) -> bool {
     let text = line.trim();
     let numbered = |rest: Option<&str>| {
-        rest.and_then(|r| r.split_once([',', ':'])).is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        rest.and_then(|r| r.split_once([',', ':']))
+            .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     };
     text.is_empty()
         || text == "Program stopped."
@@ -3078,7 +3140,8 @@ fn decode_hex(contents: &str) -> Vec<u8> {
 fn decode_memory_blocks(base: u64, results: &Tuple) -> Vec<Option<u8>> {
     let mut page = vec![None; PAGE_SIZE];
     for block in results.get("memory").into_iter().flat_map(|m| m.items()) {
-        let (Some(begin), Some(contents)) = (block.get_str("begin").and_then(parse_hex), block.get_str("contents")) else {
+        let (Some(begin), Some(contents)) = (block.get_str("begin").and_then(parse_hex), block.get_str("contents"))
+        else {
             continue;
         };
         let Some(start) = begin.checked_sub(base) else { continue };
@@ -3095,14 +3158,13 @@ fn decode_memory_blocks(base: u64, results: &Tuple) -> Vec<Option<u8>> {
 /// Extracts a number from a gdb value such as `0x1139 <main>`, `{int (void)} 0x1139 <main>`, `65 'A'`
 /// or `true`.
 fn parse_number(value: &str) -> Option<u64> {
-    value
-        .split_whitespace()
-        .find_map(|t| parse_hex(t.trim_end_matches(|c: char| !c.is_ascii_hexdigit())))
-        .or_else(|| match value.split_whitespace().next()? {
+    value.split_whitespace().find_map(|t| parse_hex(t.trim_end_matches(|c: char| !c.is_ascii_hexdigit()))).or_else(
+        || match value.split_whitespace().next()? {
             "true" => Some(1),
             "false" => Some(0),
             number => number.parse::<u64>().ok().or_else(|| number.parse::<i64>().ok().map(|v| v as u64)),
-        })
+        },
+    )
 }
 
 /// Whether a command typed for gdb would make it exit: `quit` and its aliases and abbreviations,
@@ -3154,7 +3216,14 @@ mod tests {
         ] {
             assert!(is_stop_banner(line), "{line:?}");
         }
-        for line in ["x=5", "a=2 b=3", "Breakpoint at 0000555555555149 set!", "[New Thread 0x7ffff7d8a6c0 (LWP 5)]", "Program received signal SIGSEGV, Segmentation fault.", "count\tvalue"] {
+        for line in [
+            "x=5",
+            "a=2 b=3",
+            "Breakpoint at 0000555555555149 set!",
+            "[New Thread 0x7ffff7d8a6c0 (LWP 5)]",
+            "Program received signal SIGSEGV, Segmentation fault.",
+            "count\tvalue",
+        ] {
             assert!(!is_stop_banner(line), "{line:?}");
         }
     }
@@ -3198,7 +3267,8 @@ mod tests {
 
     #[test]
     fn commands_that_end_gdb_are_recognised() {
-        for command in ["q", "quit", "QUIT 1", "qui", "exit", "exi", "-gdb-exit", "-interpreter-exec console \"quit\""] {
+        for command in ["q", "quit", "QUIT 1", "qui", "exit", "exi", "-gdb-exit", "-interpreter-exec console \"quit\""]
+        {
             assert!(ends_gdb(command), "{command}");
         }
         for command in ["queue-signal 2", "info registers", "-exec-continue", "-interpreter-exec console \"bt\"", ""] {

@@ -12,7 +12,8 @@ use std::process::Command;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn symbols_hold_up_against_self_mappings_devices_aliases_and_rebuilds() {
-    let data_home = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("rebuild-db-{}", std::process::id()));
+    let data_home =
+        std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("rebuild-db-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&data_home);
     // SAFETY: set before any thread of this test binary reads the environment.
     unsafe { std::env::set_var("XDG_DATA_HOME", &data_home) };
@@ -63,7 +64,8 @@ async fn symbols_hold_up_against_self_mappings_devices_aliases_and_rebuilds() {
     s.dbg.set_comment(checkpoint, "kept across the rebuild").unwrap();
     let variant = exe.with_file_name("core_selfmap_variant");
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/selfmap.c");
-    let status = Command::new("gcc").args(["-g", "-O0", "-DVARIANT", "-o"]).arg(&variant).arg(&source).status().unwrap();
+    let status =
+        Command::new("gcc").args(["-g", "-O0", "-DVARIANT", "-o"]).arg(&variant).arg(&source).status().unwrap();
     assert!(status.success());
     std::fs::rename(&variant, &exe).unwrap();
     s.dbg.run().await.unwrap();

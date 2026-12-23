@@ -155,7 +155,8 @@ impl Disassembler {
                         };
                         // `adrp x0, page` and then `add x1, x0, #off` or `ldr x1, [x0, #off]`.
                         if mnemonic == "adrp" {
-                            if let (Some(destination), Some(ArchOperand::Arm64Operand(op))) = (register(0), operands.get(1))
+                            if let (Some(destination), Some(ArchOperand::Arm64Operand(op))) =
+                                (register(0), operands.get(1))
                                 && let Arm64OperandType::Imm(page) = op.op_type
                             {
                                 pages.insert(destination, page as u64);
@@ -175,7 +176,9 @@ impl Disassembler {
                                     X86OperandType::Mem(mem) if u32::from(mem.base().0) == X86Reg::X86_REG_RIP => {
                                         Some(next.wrapping_add(mem.disp() as u64))
                                     }
-                                    X86OperandType::Mem(mem) if mem.base().0 == 0 && mem.index().0 == 0 => Some(mem.disp() as u64),
+                                    X86OperandType::Mem(mem) if mem.base().0 == 0 && mem.index().0 == 0 => {
+                                        Some(mem.disp() as u64)
+                                    }
                                     X86OperandType::Mem(mem)
                                         if self.arch == Arch::X86 && u32::from(mem.base().0) == X86Reg::X86_REG_EBX =>
                                     {
@@ -186,7 +189,9 @@ impl Disassembler {
                                 },
                                 ArchOperand::Arm64Operand(op) => match op.op_type {
                                     // `adr x0, label` and literal loads (`ldr x0, label`).
-                                    Arm64OperandType::Imm(value) if mnemonic == "adr" || mnemonic.starts_with("ldr") => {
+                                    Arm64OperandType::Imm(value)
+                                        if mnemonic == "adr" || mnemonic.starts_with("ldr") =>
+                                    {
                                         Some(value as u64)
                                     }
                                     Arm64OperandType::Mem(mem) => {
@@ -280,7 +285,18 @@ impl Disassembler {
                 kind = InsnKind::Nop;
             } else if matches!(
                 base,
-                "push" | "pop" | "pushf" | "popf" | "pushfd" | "popfd" | "pushfq" | "popfq" | "pusha" | "popa" | "pushad" | "popad"
+                "push"
+                    | "pop"
+                    | "pushf"
+                    | "popf"
+                    | "pushfd"
+                    | "popfd"
+                    | "pushfq"
+                    | "popfq"
+                    | "pusha"
+                    | "popa"
+                    | "pushad"
+                    | "popad"
             ) {
                 kind = InsnKind::PushPop;
             }
@@ -338,9 +354,14 @@ mod tests {
         let notrack = one(Arch::X86_64, &[0x3e, 0xff, 0xe0], 0);
         assert_eq!((notrack.kind, notrack.target), (InsnKind::Jump, None));
         assert!(notrack.ends_flow());
-        for (bytes, mnemonic) in [(&[0xe2, 0xfe][..], "loop"), (&[0xe1, 0xfe], "loope"), (&[0xe0, 0xfe], "loopne"), (&[0xe3, 0xfe], "jrcxz")] {
+        for (bytes, mnemonic) in
+            [(&[0xe2, 0xfe][..], "loop"), (&[0xe1, 0xfe], "loope"), (&[0xe0, 0xfe], "loopne"), (&[0xe3, 0xfe], "jrcxz")]
+        {
             let insn = one(Arch::X86_64, bytes, 0x2000);
-            assert_eq!((insn.mnemonic.as_str(), insn.kind, insn.target), (mnemonic, InsnKind::ConditionalJump, Some(0x2000)));
+            assert_eq!(
+                (insn.mnemonic.as_str(), insn.kind, insn.target),
+                (mnemonic, InsnKind::ConditionalJump, Some(0x2000))
+            );
             assert!(!insn.ends_flow());
         }
         let popcnt = one(Arch::X86_64, &[0xf3, 0x0f, 0xb8, 0xc1], 0);
@@ -432,9 +453,11 @@ mod tests {
             0x8d, 0x83, 0x08, 0xe0, 0xff, 0xff, // 1006: lea eax, [ebx - 0x1ff8]
             0xa1, 0x00, 0x10, 0x00, 0x80, // 100c: mov eax, [0x80001000]
         ];
-        let summary: Vec<_> = d.references(&code, 0x1000, 0x1000..0x4000, Some(0x3000)).iter().map(|r| (r.from, r.to)).collect();
+        let summary: Vec<_> =
+            d.references(&code, 0x1000, 0x1000..0x4000, Some(0x3000)).iter().map(|r| (r.from, r.to)).collect();
         assert_eq!(summary, [(0x1000, 0x3020), (0x1006, 0x1008)]);
-        let high: Vec<_> = d.references(&code, 0x1000, 0x8000_0000..0x8000_2000, None).iter().map(|r| (r.from, r.to)).collect();
+        let high: Vec<_> =
+            d.references(&code, 0x1000, 0x8000_0000..0x8000_2000, None).iter().map(|r| (r.from, r.to)).collect();
         assert_eq!(high, [(0x100c, 0x8000_1000)]);
     }
 
