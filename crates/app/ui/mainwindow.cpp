@@ -22,6 +22,12 @@
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QFontMetrics>
+#include <QFormLayout>
+#include <QKeyEvent>
+#include <QCompleter>
+#include <QStringListModel>
+#include <QAbstractItemView>
+#include <algorithm>
 #include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
@@ -392,16 +398,79 @@ void MainWindow::createCommandBar()
     bar->addWidget(m_commandType);
     addToolBar(Qt::BottomToolBarArea, bar);
 
+    // History: Up and Down walk it, and it is kept between runs; the completer offers it and the
+    // command names.
+    m_history = QSettings().value(QStringLiteral("command/history")).toStringList();
+    m_historyIndex = int(m_history.size());
+    m_completions = new QStringListModel(this);
+    auto* completer = new QCompleter(m_completions, this);
+    completer->setCaseSensitivity(Qt::CaseInsensitive);
+    completer->setCompletionMode(QCompleter::PopupCompletion);
+    m_command->setCompleter(completer);
+    updateCompletions();
+    m_command->installEventFilter(this);
+
     connect(m_command, &QLineEdit::returnPressed, this, [this] {
         const QString text = m_command->text();
         if (text.trimmed().isEmpty())
             return;
+        m_history.removeAll(text);
+        m_history.append(text);
+        while (m_history.size() > 200)
+            m_history.removeFirst();
+        m_historyIndex = int(m_history.size());
+        QSettings().setValue(QStringLiteral("command/history"), m_history);
+        updateCompletions();
         if (m_commandType->currentIndex() == 1)
             m_session->executePython(text);
         else
             m_session->executeCommand(text);
         m_command->clear();
     });
+    // A failed command comes back to the line to be corrected, unless something new was typed.
+    connect(m_session, &DebugSession::commandFinished, this, [this](const QString& text, bool ok) {
+        if (!ok && m_command->text().isEmpty())
+            m_command->setText(text);
+    });
+}
+
+void MainWindow::updateCompletions()
+{
+    static const QStringList commands = {
+        QStringLiteral("run"), QStringLiteral("pause"), QStringLiteral("sti"), QStringLiteral("sto"),
+        QStringLiteral("rtr"), QStringLiteral("rtu"), QStringLiteral("ticnd"), QStringLiteral("tocnd"),
+        QStringLiteral("bp"), QStringLiteral("bc"), QStringLiteral("bpe"), QStringLiteral("bpd"),
+        QStringLiteral("bph"), QStringLiteral("bphc"), QStringLiteral("bpm"), QStringLiteral("bpmc"),
+        QStringLiteral("bpcond"), QStringLiteral("bplog"), QStringLiteral("cmt"), QStringLiteral("cmtc"),
+        QStringLiteral("lbl"), QStringLiteral("lblc"), QStringLiteral("bookmark"), QStringLiteral("bookmarkc"),
+        QStringLiteral("asm"), QStringLiteral("find"), QStringLiteral("findall"), QStringLiteral("findallmem"),
+        QStringLiteral("strref"), QStringLiteral("reffind"), QStringLiteral("disasm"), QStringLiteral("dump"),
+        QStringLiteral("sdump"), QStringLiteral("mov"), QStringLiteral("log"), QStringLiteral("cls"),
+        QStringLiteral("skip"), QStringLiteral("attach"), QStringLiteral("detach"), QStringLiteral("remote"),
+        QStringLiteral("init"), QStringLiteral("stop"), QStringLiteral("restart"),
+    };
+    QStringList entries;
+    for (auto it = m_history.crbegin(); it != m_history.crend(); ++it)
+        entries << *it;
+    for (const QString& command : commands) {
+        if (!entries.contains(command))
+            entries << command;
+    }
+    m_completions->setStringList(entries);
+}
+
+bool MainWindow::eventFilter(QObject* watched, QEvent* event)
+{
+    if (watched == m_command && event->type() == QEvent::KeyPress) {
+        const auto* key = static_cast<QKeyEvent*>(event);
+        const bool popup = m_command->completer() && m_command->completer()->popup()->isVisible();
+        if (!popup && (key->key() == Qt::Key_Up || key->key() == Qt::Key_Down) && !m_history.isEmpty()) {
+            m_historyIndex = std::clamp(m_historyIndex + (key->key() == Qt::Key_Up ? -1 : 1), 0, int(m_history.size()));
+            m_command->setText(m_historyIndex < m_history.size() ? m_history.at(m_historyIndex) : QString());
+            return true;
+        }
+    }
+    return QMainWindow::eventFilter(watched, event);
 }
 
 void MainWindow::createStatusBar()
@@ -717,13 +786,20 @@ void MainWindow::editComment(std::uint64_t address)
 
 void MainWindow::editLabel(std::uint64_t address)
 {
-    bool ok = false;
-    const QString name = QInputDialog::getText(this, tr("Add label at %1").arg(m_session->formatAddress(address)),
-        tr("Label:"), QLineEdit::Normal, m_session->labelAt(address), &ok);
-    if (!ok)
-        return;
+    QString name = m_session->labelAt(address);
+    QString problem;
+    for (;;) {
+        bool ok = false;
+        const QString prompt = problem.isEmpty() ? tr("Label:") : tr("%1\n\nLabel:").arg(problem);
+        name = QInputDialog::getText(this, tr("Add label at %1").arg(m_session->formatAddress(address)), prompt,
+            QLineEdit::Normal, name, &ok);
+        if (!ok)
+            return;
+        problem = m_session->setLabel(address, name);
+        if (problem.isEmpty())
+            break;
+    }
     traceAction("Label");
-    m_session->setLabel(address, name);
 }
 
 void MainWindow::editBytes(std::uint64_t address, int size)
@@ -831,21 +907,38 @@ void MainWindow::showAnnotations(int kind)
 
 void MainWindow::editBreakpoint(std::uint64_t address)
 {
+    // As in x64dbg, Shift+F2 on a line without a breakpoint sets one.
     const std::uint32_t number = m_session->breakpointNumberAt(address);
-    if (number == 0) {
-        appendLog(tr("No breakpoint at %1").arg(m_session->formatAddress(address)));
-        return;
-    }
-    QString current;
+    QString condition;
     for (const BreakpointRow& row : m_session->breakpointRows()) {
-        if (row.number == number)
-            current = qs(row.condition);
+        if (number != 0 && row.number == number)
+            condition = qs(row.condition);
     }
-    bool ok = false;
-    const QString condition = QInputDialog::getText(this, tr("Edit breakpoint %1").arg(m_session->formatAddress(address)),
-        tr("Break condition (empty for none):"), QLineEdit::Normal, current, &ok);
-    if (ok)
-        m_session->setBreakpointCondition(number, condition);
+    QDialog dialog(this);
+    dialog.setWindowTitle(number == 0 ? tr("Set breakpoint at %1").arg(m_session->formatAddress(address))
+                                      : tr("Edit breakpoint at %1").arg(m_session->formatAddress(address)));
+    auto* conditionEdit = new QLineEdit(condition);
+    conditionEdit->setPlaceholderText(tr("Always break, e.g. rax==5"));
+    auto* logEdit = new QLineEdit(m_session->logTextAt(address));
+    logEdit->setPlaceholderText(tr("No log, e.g. rdi={rdi} count={d:rcx}"));
+    auto* form = new QFormLayout;
+    form->addRow(tr("Break condition:"), conditionEdit);
+    form->addRow(tr("Log text:"), logEdit);
+    auto* note = new QLabel(tr("The log text is written each time the breakpoint is reached. To log without "
+                               "stopping, use the condition 0."));
+    note->setWordWrap(true);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    auto* layout = new QVBoxLayout(&dialog);
+    layout->addLayout(form);
+    layout->addWidget(note);
+    layout->addWidget(buttons);
+    dialog.resize(460, dialog.sizeHint().height());
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+    traceAction("Edit breakpoint");
+    m_session->editBreakpoint(address, conditionEdit->text(), logEdit->text());
 }
 
 QStringList MainWindow::shortcutConflicts() const

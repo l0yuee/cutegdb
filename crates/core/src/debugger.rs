@@ -163,6 +163,10 @@ struct Inner {
     deferred: BTreeSet<u32>,
     /// What the user typed for a condition, with the gdb expression it was translated to.
     condition_texts: HashMap<u32, (String, String)>,
+    /// What the user typed for a log breakpoint, which gdb holds only as a printf.
+    log_texts: HashMap<u32, String>,
+    /// Watchpoints deleted the first time they are hit (x64dbg's memory breakpoints without restore).
+    one_shot: BTreeSet<u32>,
     pause_requested: bool,
     /// gdb's message when a resume that was already reported as running failed afterwards.
     resume_error: Option<String>,
@@ -306,8 +310,19 @@ impl Debugger {
                 .get(&bp.number)
                 .filter(|(condition, _)| bp.condition.as_ref() == Some(condition))
                 .map(|(_, text)| text.clone());
+            if let Some(text) = inner.log_texts.get(&bp.number) {
+                bp.log_text = Some(text.clone());
+            }
         }
         list
+    }
+
+    /// The log breakpoints at `address`.
+    pub fn log_breakpoints_at(&self, address: u64) -> Vec<Breakpoint> {
+        self.breakpoint_list()
+            .into_iter()
+            .filter(|b| b.kind == BreakpointKind::Log && b.address == Some(address))
+            .collect()
     }
 
     /// The user code breakpoint at `address`.
@@ -347,6 +362,8 @@ impl Debugger {
             inner.temporaries.clear();
             inner.deferred.clear();
             inner.condition_texts.clear();
+            inner.log_texts.clear();
+            inner.one_shot.clear();
             inner.remote = false;
             inner.attached = false;
             inner.symbols = Arc::new(symbols);
@@ -714,8 +731,11 @@ impl Debugger {
         Ok(number)
     }
 
-    /// Breakpoint that logs a printf-style `format` with `args` and continues (gdb dprintf).
-    pub async fn set_log_breakpoint(&self, address: u64, format: &str, args: &[String]) -> Result<u32> {
+    /// Breakpoint that logs a printf-style `format` with `args` and continues (gdb dprintf). It
+    /// replaces any log breakpoint at `address`, as setting the log text of a breakpoint does in
+    /// x64dbg. `shown` is the text as the user wrote it, which the breakpoint list shows.
+    pub async fn set_log_breakpoint(&self, address: u64, format: &str, args: &[String], shown: Option<&str>) -> Result<u32> {
+        let replaced = self.log_breakpoints_at(address);
         let mut command = format!("-dprintf-insert *0x{address:x} {}", quote(format));
         for arg in args {
             command.push(' ');
@@ -723,8 +743,14 @@ impl Debugger {
         }
         let r = self.gdb.execute_quiet(&command).await?;
         let number = self.store_reported_breakpoint(&r.results)?;
-        let shown = self.arch().unwrap_or(Arch::X86_64).format_address(address);
-        self.log(format!("Log breakpoint at {shown} set!"));
+        if let Some(text) = shown {
+            self.inner.lock().unwrap().log_texts.insert(number, text.to_owned());
+        }
+        for old in replaced {
+            self.delete_breakpoint(old.number).await?;
+        }
+        let at = self.arch().unwrap_or(Arch::X86_64).format_address(address);
+        self.log(format!("Log breakpoint at {at} set!"));
         Ok(number)
     }
 
@@ -735,6 +761,8 @@ impl Debugger {
             inner.breakpoints.remove(&number);
             inner.deferred.remove(&number);
             inner.condition_texts.remove(&number);
+            inner.log_texts.remove(&number);
+            inner.one_shot.remove(&number);
         }
         self.emit(DebugEvent::BreakpointsChanged);
         Ok(())
@@ -823,6 +851,11 @@ impl Debugger {
         }
         self.emit(DebugEvent::BreakpointsChanged);
         Ok(())
+    }
+
+    /// Makes watchpoint `number` delete itself the first time it is hit.
+    pub fn set_one_shot(&self, number: u32) {
+        self.inner.lock().unwrap().one_shot.insert(number);
     }
 
     /// Like `set_breakpoint_condition`, remembering `text`, the x64dbg expression that `condition`
@@ -1369,7 +1402,7 @@ impl Debugger {
         }
         if command.starts_with('-') {
             let r = self.gdb.execute(command).await?;
-            Ok((!r.results.is_empty()).then(|| format!("{:?}", r.results)))
+            Ok((!r.results.is_empty()).then(|| format!("^done,{}", r.results)))
         } else {
             let stops = *self.stops.borrow();
             self.gdb.console(command).await?;
@@ -1838,6 +1871,12 @@ impl Debugger {
         if matches!(stop, StopReason::SystemBreakpoint | StopReason::Connected) {
             self.set_entry_breakpoint(pc).await;
         }
+        if let StopReason::Watchpoint { number, .. } = &stop
+            && self.inner.lock().unwrap().one_shot.contains(number)
+            && self.delete_breakpoint(*number).await.is_ok()
+        {
+            self.log(format!("Memory breakpoint {number} was hit and removed; set it with restore 1 to keep it."));
+        }
 
         let (changed, quiet) = {
             let mut inner = self.inner.lock().unwrap();
@@ -2089,9 +2128,10 @@ async fn event_loop(debugger: Weak<Debugger>, mut events: mpsc::UnboundedReceive
     }
 }
 
-/// Address of a symbol or user label by the name it is displayed with.
+/// Address of a user label or symbol by the name it is displayed with. Labels come first, as in
+/// the command bar's expressions, so a name means the same place wherever it is typed.
 pub fn resolve_name(symbols: &SymbolTable, database: &Database, name: &str) -> Option<u64> {
-    symbols.find(name).or_else(|| database.find_label(name)?.resolve(symbols))
+    database.find_label(name).and_then(|label| label.resolve(symbols)).or_else(|| symbols.find(name))
 }
 
 /// Number of the breakpoint in a `-break-insert` result.

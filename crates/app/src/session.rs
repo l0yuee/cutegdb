@@ -5,8 +5,8 @@
 
 use core::pin::Pin;
 use cutegdb_cmd::{
-    Command, HardwareAccess, Resolver, Script, ScriptStep, SearchScope, parse_command,
-    split_program_arguments, translate_assignment, translate_expression, translate_log_text, translate_value,
+    Command, HardwareAccess, LogPart, Resolver, Script, ScriptStep, SearchScope, check_label_name, parse_command,
+    parse_log_text, split_program_arguments, translate_assignment, translate_expression, translate_log_text, translate_value,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -267,6 +267,16 @@ pub mod qobject {
         #[cxx_name = "setBreakpointCondition"]
         fn set_breakpoint_condition(self: Pin<&mut Self>, number: u32, condition: &QString);
 
+        /// Sets the condition and log text of the code breakpoint at `address`, creating the
+        /// breakpoint if there is none. Empty texts remove them.
+        #[qinvokable]
+        #[cxx_name = "editBreakpoint"]
+        fn edit_breakpoint(self: Pin<&mut Self>, address: u64, condition: &QString, log_text: &QString);
+
+        /// The log text of the breakpoint at `address`, as the user wrote it.
+        #[cxx_name = "logTextAt"]
+        fn log_text_at(self: &Self, address: u64) -> QString;
+
         #[qinvokable]
         #[cxx_name = "setHardwareBreakpoint"]
         fn set_hardware_breakpoint(self: Pin<&mut Self>, address: u64);
@@ -320,9 +330,10 @@ pub mod qobject {
         fn set_comment(self: Pin<&mut Self>, address: u64, text: &QString);
 
         /// An empty name removes the label.
+        /// Returns why `name` cannot be a label, or an empty string once it is being set.
         #[qinvokable]
         #[cxx_name = "setLabel"]
-        fn set_label(self: Pin<&mut Self>, address: u64, name: &QString);
+        fn set_label(self: Pin<&mut Self>, address: u64, name: &QString) -> QString;
 
         #[qinvokable]
         #[cxx_name = "toggleBookmark"]
@@ -401,6 +412,16 @@ pub mod qobject {
         #[qsignal]
         #[cxx_name = "scriptStateChanged"]
         fn script_state_changed(self: Pin<&mut Self>, line: i32, running: bool);
+
+        /// The script stopped at 0-based `line`, which runs again next time, because of `message`.
+        #[qsignal]
+        #[cxx_name = "scriptFailed"]
+        fn script_failed(self: Pin<&mut Self>, line: i32, message: QString);
+
+        /// A command-bar command has run; `ok` is false when it failed.
+        #[qsignal]
+        #[cxx_name = "commandFinished"]
+        fn command_finished(self: Pin<&mut Self>, command: QString, ok: bool);
 
         /// `condition` is an x64dbg expression; empty traces until `max_steps`.
         #[qinvokable]
@@ -703,6 +724,10 @@ impl Resolver for SessionResolver {
     fn symbol(&self, name: &str) -> Option<u64> {
         self.labels.iter().find(|(label, _)| label == name).map(|(_, address)| *address).or_else(|| self.symbols.find(name))
     }
+
+    fn module_base(&self, name: &str) -> Option<u64> {
+        self.symbols.modules().iter().find(|m| m.name.eq_ignore_ascii_case(name)).map(|m| m.base)
+    }
 }
 
 impl qobject::DebugSession {
@@ -787,15 +812,25 @@ impl qobject::DebugSession {
         let thread = self.qt_thread();
         let Some(debugger) = self.rust().debugger.clone() else { return log_later(&thread, "gdb is not running") };
         let references = self.rust().references.clone();
+        log_later(&thread, format!("> {}", text.trim()));
         self.rust().runtime.spawn(async move {
             let resolver = SessionResolver::new(&debugger);
             let command = parse_command(&text, &resolver);
-            match run_command(&debugger, &resolver, command, &thread, &references).await {
-                Ok(Some(message)) => log_later(&thread, message),
-                Ok(None) => {}
-                Err(e) => log_later(&thread, format!("Error: {e}")),
-            }
-            let _ = thread.queue(|obj| obj.breakpoints_changed());
+            let ok = match run_command(&debugger, &resolver, command, &thread, &references).await {
+                Ok(Some(message)) => {
+                    log_later(&thread, message);
+                    true
+                }
+                Ok(None) => true,
+                Err(e) => {
+                    log_later(&thread, format!("Error: {e}"));
+                    false
+                }
+            };
+            let _ = thread.queue(move |mut obj| {
+                obj.as_mut().breakpoints_changed();
+                obj.command_finished(QString::from(text.as_str()), ok);
+            });
         });
     }
 
@@ -1171,6 +1206,32 @@ impl qobject::DebugSession {
         self.spawn_action(move |d| async move { set_breakpoint_condition(&d, number, &text).await });
     }
 
+    fn edit_breakpoint(self: Pin<&mut Self>, address: u64, condition: &QString, log_text: &QString) {
+        let (condition, log_text) = (condition.to_string(), log_text.to_string());
+        self.spawn_action(move |d| async move {
+            let number = match d.breakpoint_at(address) {
+                Some(bp) => bp.number,
+                None => d.set_breakpoint(address, false).await?,
+            };
+            set_breakpoint_condition(&d, number, &condition).await?;
+            if log_text.trim().is_empty() {
+                for bp in d.log_breakpoints_at(address) {
+                    d.delete_breakpoint(bp.number).await?;
+                }
+            } else if d.log_breakpoints_at(address).first().and_then(|bp| bp.log_text.as_deref()) != Some(log_text.as_str()) {
+                let resolver = SessionResolver::new(&d);
+                let (format, args) = translate_log_text(&log_text, &resolver).map_err(|e| DebugError::Invalid(format!("Log text: {e}")))?;
+                d.set_log_breakpoint(address, &format!("{format}\n"), &args, Some(&log_text)).await?;
+            }
+            Ok(())
+        });
+    }
+
+    fn log_text_at(&self, address: u64) -> QString {
+        let text = self.rust().debugger.as_ref().and_then(|d| d.log_breakpoints_at(address).into_iter().find_map(|bp| bp.log_text));
+        QString::from(text.unwrap_or_default().as_str())
+    }
+
     fn set_hardware_breakpoint(self: Pin<&mut Self>, address: u64) {
         self.spawn_action(move |d| async move { d.set_breakpoint(address, true).await.map(|_| ()) });
     }
@@ -1211,6 +1272,13 @@ impl qobject::DebugSession {
             .breakpoint_list()
             .into_iter()
             .map(|bp| (shown_condition(&bp), bp))
+            .map(|(condition, mut bp)| {
+                // A watchpoint set on an address shows that address and its label.
+                if matches!(bp.kind, BreakpointKind::Watchpoint(_)) && bp.address.is_none() {
+                    bp.address = watched_address(&bp.location);
+                }
+                (condition, bp)
+            })
             .map(|(condition, bp)| BreakpointRow {
                 number: bp.number,
                 kind: match &bp.kind {
@@ -1334,9 +1402,16 @@ impl qobject::DebugSession {
         self.spawn_action(move |d| async move { d.set_comment(address, &text) });
     }
 
-    fn set_label(self: Pin<&mut Self>, address: u64, name: &QString) {
-        let name = name.to_string();
+    fn set_label(self: Pin<&mut Self>, address: u64, name: &QString) -> QString {
+        let name = name.to_string().trim().to_owned();
+        let Some(debugger) = self.rust().debugger.clone() else { return QString::from("gdb is not running") };
+        if !name.is_empty()
+            && let Err(reason) = check_label_name(&name, &SessionResolver::new(&debugger))
+        {
+            return QString::from(reason.as_str());
+        }
         self.spawn_action(move |d| async move { d.set_label(address, &name) });
+        QString::default()
     }
 
     fn toggle_bookmark(self: Pin<&mut Self>, address: u64) {
@@ -1580,11 +1655,19 @@ impl qobject::DebugSession {
             return;
         }
         abort.store(false, Ordering::SeqCst);
+        // Running a finished script runs it again from the top.
+        if let Some(loaded) = script.lock().unwrap().as_mut()
+            && loaded.is_finished()
+        {
+            loaded.reset();
+        }
         self.rust().runtime.spawn(async move {
             let outcome = run_script_steps(&debugger, &script, &abort, single_step, &thread, &references).await;
             running.store(false, Ordering::SeqCst);
-            if let Err(message) = outcome {
-                log_later(&thread, format!("Script error: {message}"));
+            if let Err((line, message)) = outcome {
+                log_later(&thread, format!("Script error on line {}: {message}", line + 1));
+                let _ = thread.queue(move |obj| obj.script_failed(line as i32, QString::from(message.as_str())));
+                return;
             }
             let line = script
                 .lock()
@@ -1602,7 +1685,13 @@ impl qobject::DebugSession {
 
     fn execute_python(self: Pin<&mut Self>, code: &QString) {
         let code = code.to_string();
-        self.spawn_action(move |d| async move { d.execute_user_command(&format!("python {code}")).await.map(|_| ()) });
+        self.spawn_action(move |d| async move {
+            match d.execute_user_command(&format!("python {code}")).await {
+                // gdb has already logged the exception with its type and traceback.
+                Err(e) if e.to_string().contains("Error occurred in Python") => Ok(()),
+                result => result.map(|_| ()),
+            }
+        });
     }
 
     fn plugin_catalog(&self) -> Vec<PluginRow> {
@@ -1907,7 +1996,14 @@ async fn run_script_steps(
     single_step: bool,
     thread: &Thread,
     references: &References,
-) -> Result<(), String> {
+) -> Result<(), (usize, String)> {
+    // A line the host could not carry out runs again next time.
+    let failed = |line: usize, message: String| {
+        if let Some(loaded) = script.lock().unwrap().as_mut() {
+            loaded.retry(line);
+        }
+        (line, message)
+    };
     loop {
         if abort.load(Ordering::SeqCst) {
             log_later(thread, "Script aborted");
@@ -1915,8 +2011,8 @@ async fn run_script_steps(
         }
         let step = {
             let mut guard = script.lock().unwrap();
-            let loaded = guard.as_mut().ok_or("no script loaded")?;
-            loaded.step().map_err(|e| e.to_string())?
+            let loaded = guard.as_mut().ok_or((0, "no script loaded".to_owned()))?;
+            loaded.step().map_err(|e| (e.line, e.message))?
         };
         match step {
             ScriptStep::Busy => {
@@ -1938,14 +2034,14 @@ async fn run_script_steps(
                 match run_command(debugger, &resolver, command, thread, references).await {
                     Ok(Some(message)) => log_later(thread, message),
                     Ok(None) => {}
-                    Err(e) => return Err(format!("line {}: {e}", line + 1)),
+                    Err(e) => return Err(failed(line, e)),
                 }
                 wait_until_stopped(debugger, abort).await;
             }
             ScriptStep::Compare { line, left, right } => {
                 let resolver = SessionResolver::new(debugger);
-                let left = evaluate(debugger, &resolver, &left).await.map_err(|e| format!("line {}: {e}", line + 1))?;
-                let right = evaluate(debugger, &resolver, &right).await.map_err(|e| format!("line {}: {e}", line + 1))?;
+                let left = evaluate(debugger, &resolver, &left).await.map_err(|e| failed(line, e))?;
+                let right = evaluate(debugger, &resolver, &right).await.map_err(|e| failed(line, e))?;
                 if let Some(loaded) = script.lock().unwrap().as_mut() {
                     loaded.set_comparison(left, right);
                 }
@@ -2035,20 +2131,80 @@ async fn set_breakpoints_enabled(
     target: Option<String>,
     enabled: bool,
 ) -> Result<Option<String>, String> {
-    let numbers: Vec<u32> = match target {
-        Some(expression) => {
-            let address = code_address(debugger, resolver, &expression).await?;
-            let bp = debugger
-                .breakpoint_at(address)
-                .ok_or_else(|| format!("No breakpoint at {}", resolver.arch.format_address(address)))?;
-            vec![bp.number]
-        }
+    let numbers = match target {
+        Some(_) => breakpoints_for(debugger, resolver, target).await?,
         None => debugger.breakpoint_list().iter().map(|b| b.number).collect(),
     };
+    let count = numbers.len();
     for number in numbers {
         debugger.set_breakpoint_enabled(number, enabled).await.map_err(|e| e.to_string())?;
     }
-    Ok(None)
+    Ok(Some(format!("{count} breakpoint(s) {}", if enabled { "enabled" } else { "disabled" })))
+}
+
+/// The code and log breakpoints at the address `target` names, or all of them without one. An
+/// address without any is an error.
+async fn breakpoints_for(debugger: &Debugger, resolver: &SessionResolver, target: Option<String>) -> Result<Vec<u32>, String> {
+    let address = match target {
+        Some(expression) => Some(code_address(debugger, resolver, &expression).await?),
+        None => None,
+    };
+    let numbers: Vec<u32> = debugger
+        .breakpoint_list()
+        .into_iter()
+        .filter(|b| b.is_code() || b.kind == BreakpointKind::Log)
+        .filter(|b| address.is_none_or(|a| b.address == Some(a)))
+        .map(|b| b.number)
+        .collect();
+    match address {
+        Some(a) if numbers.is_empty() => Err(format!("No breakpoint at {}", resolver.arch.format_address(a))),
+        _ => Ok(numbers),
+    }
+}
+
+/// x64dbg's log text with its `{format:expression}` placeholders filled in.
+async fn format_log(debugger: &Debugger, resolver: &SessionResolver, text: &str) -> Result<String, String> {
+    let mut out = String::new();
+    for part in parse_log_text(text).map_err(|e| e.to_string())? {
+        let (format, expression) = match part {
+            LogPart::Text(text) => {
+                out.push_str(&text);
+                continue;
+            }
+            LogPart::Value { format, expression } => (format, expression),
+        };
+        let value = evaluate(debugger, resolver, &expression).await?;
+        let width = resolver.arch.pointer_size();
+        match format {
+            'd' if width == 4 => out.push_str(&(value as u32 as i32).to_string()),
+            'd' => out.push_str(&(value as i64).to_string()),
+            'u' => out.push_str(&value.to_string()),
+            'p' => out.push_str(&format!("{value:0w$X}", w = width * 2)),
+            'a' => {
+                out.push_str(&resolver.arch.format_address(value));
+                if let Some(label) = target_label(&resolver.symbols, &debugger.database(), value) {
+                    out.push_str(&format!(" <{label}>"));
+                }
+            }
+            's' => {
+                let bytes: Vec<u8> = debugger.read_memory(value, 512).await.into_iter().map_while(|b| b).collect();
+                let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                let text = String::from_utf8_lossy(&bytes[..end]);
+                out.push('"');
+                out.push_str(&text.escape_debug().to_string());
+                out.push('"');
+            }
+            'i' => {
+                let instruction = debugger
+                    .instruction_at(value)
+                    .await
+                    .ok_or_else(|| format!("no instruction at {}", resolver.arch.format_address(value)))?;
+                out.push_str(&instruction.text());
+            }
+            _ => out.push_str(&format!("{value:X}")),
+        }
+    }
+    Ok(out)
 }
 
 /// Sets the condition `text` (an x64dbg expression), or removes it when `text` is empty.
@@ -2073,6 +2229,15 @@ fn shown_condition(bp: &Breakpoint) -> String {
     bp.condition_text.as_ref().or(bp.condition.as_ref()).cloned().unwrap_or_default()
 }
 
+/// The address a watchpoint expression such as `*(unsigned int*)0x4010` watches.
+fn watched_address(expression: &str) -> Option<u64> {
+    let mut addresses = expression
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter_map(|word| word.strip_prefix("0x").and_then(|hex| u64::from_str_radix(hex, 16).ok()));
+    let first = addresses.next()?;
+    addresses.next().is_none().then_some(first)
+}
+
 /// Whether a watchpoint's expression refers to `address`, as in `*(unsigned int*)0x4010`.
 fn watches_address(expression: &str, address: u64) -> bool {
     expression
@@ -2093,8 +2258,44 @@ async fn set_hardware_breakpoint(debugger: &Debugger, address: u64, access: Hard
     match access {
         HardwareAccess::Execute => debugger.set_breakpoint(address, true).await.map(|_| ()),
         HardwareAccess::Write => debugger.set_watchpoint(&lvalue, WatchAccess::Write).await.map(|_| ()),
+        HardwareAccess::Read => debugger.set_watchpoint(&lvalue, WatchAccess::Read).await.map(|_| ()),
         HardwareAccess::ReadWrite => debugger.set_watchpoint(&lvalue, WatchAccess::ReadWrite).await.map(|_| ()),
     }
+}
+
+/// x64dbg's memory breakpoint: a watchpoint on the pointer-sized value at `address`, which is
+/// deleted when it is hit unless `restore` is set. Execution is an execution breakpoint.
+async fn set_memory_breakpoint(
+    debugger: &Debugger,
+    resolver: &SessionResolver,
+    address: u64,
+    access: HardwareAccess,
+    restore: bool,
+) -> Result<Option<String>, String> {
+    let watch = match access {
+        HardwareAccess::Execute => {
+            debugger.set_breakpoint(address, true).await.map_err(|e| e.to_string())?;
+            return Ok(None);
+        }
+        HardwareAccess::Write => WatchAccess::Write,
+        HardwareAccess::Read => WatchAccess::Read,
+        HardwareAccess::ReadWrite => WatchAccess::ReadWrite,
+    };
+    let data_type = if resolver.arch.pointer_size() == 4 { "unsigned int" } else { "unsigned long long" };
+    let number = debugger
+        .set_watchpoint(&format!("*({data_type}*)0x{address:x}"), watch)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !restore {
+        debugger.set_one_shot(number);
+    }
+    Ok(Some(format!(
+        "Memory breakpoint {number} watches the {} bytes at {}{}. (gdb watches a few bytes through a debug register, not \
+         the whole page as x64dbg does.)",
+        resolver.arch.pointer_size(),
+        resolver.arch.format_address(address),
+        if restore { "" } else { " until it is hit" }
+    )))
 }
 
 async fn run_command(
@@ -2151,17 +2352,14 @@ async fn run_command(
             }
             done(debugger.toggle_breakpoint(address).await.map(|_| ()))
         }
+        // Code and log breakpoints, which x64dbg keeps as one breakpoint.
         Command::DeleteBreakpoint(target) => {
-            let addresses = match target {
-                Some(expression) => vec![code_address(debugger, resolver, &expression).await?],
-                None => debugger.breakpoints(),
-            };
-            for address in addresses {
-                if debugger.breakpoints().contains(&address) {
-                    debugger.toggle_breakpoint(address).await.map_err(|e| e.to_string())?;
-                }
+            let numbers = breakpoints_for(debugger, resolver, target).await?;
+            let count = numbers.len();
+            for number in numbers {
+                debugger.delete_breakpoint(number).await.map_err(|e| e.to_string())?;
             }
-            Ok(None)
+            Ok(Some(format!("{count} breakpoint(s) deleted")))
         }
         Command::EnableBreakpoint(target) => set_breakpoints_enabled(debugger, resolver, target, true).await,
         Command::DisableBreakpoint(target) => set_breakpoints_enabled(debugger, resolver, target, false).await,
@@ -2169,9 +2367,9 @@ async fn run_command(
             let address = code_address(debugger, resolver, &address).await?;
             done(set_hardware_breakpoint(debugger, address, access, size).await)
         }
-        Command::SetMemoryBreakpoint { address, access } => {
+        Command::SetMemoryBreakpoint { address, access, restore } => {
             let address = evaluate(debugger, resolver, &address).await?;
-            done(set_hardware_breakpoint(debugger, address, access, resolver.arch.pointer_size()).await)
+            set_memory_breakpoint(debugger, resolver, address, access, restore).await
         }
         Command::DeleteHardwareBreakpoint(target) | Command::DeleteMemoryBreakpoint(target) => {
             let address = match target {
@@ -2195,16 +2393,18 @@ async fn run_command(
             let bp = debugger
                 .breakpoint_at(address)
                 .ok_or_else(|| format!("No breakpoint at {}", resolver.arch.format_address(address)))?;
-            done(set_breakpoint_condition(debugger, bp.number, &condition).await)
+            set_breakpoint_condition(debugger, bp.number, &condition).await.map_err(|e| e.to_string())?;
+            Ok(Some(format!("Breakpoint {} condition set", bp.number)))
         }
         Command::SetBreakpointLog { address, text } => {
             let address = code_address(debugger, resolver, &address).await?;
             let (format, args) = translate_log_text(&text, resolver).map_err(|e| e.to_string())?;
-            done(debugger.set_log_breakpoint(address, &format!("{format}\n"), &args).await.map(|_| ()))
+            done(debugger.set_log_breakpoint(address, &format!("{format}\n"), &args, Some(&text)).await.map(|_| ()))
         }
         Command::SetComment { address, text } => {
             let address = evaluate(debugger, resolver, &address).await?;
-            done(debugger.set_comment(address, &text))
+            debugger.set_comment(address, &text).map_err(|e| e.to_string())?;
+            Ok(Some(format!("Comment set at {}", resolver.arch.format_address(address))))
         }
         Command::DeleteComment(address) => {
             let address = evaluate(debugger, resolver, &address).await?;
@@ -2212,7 +2412,8 @@ async fn run_command(
         }
         Command::SetLabel { address, name } => {
             let address = evaluate(debugger, resolver, &address).await?;
-            done(debugger.set_label(address, &name))
+            debugger.set_label(address, &name).map_err(|e| e.to_string())?;
+            Ok(Some(format!("Label \"{name}\" set at {}", resolver.arch.format_address(address))))
         }
         Command::DeleteLabel(address) => {
             let address = evaluate(debugger, resolver, &address).await?;
@@ -2263,13 +2464,16 @@ async fn run_command(
         }
         Command::Evaluate(expression) => {
             let value = evaluate(debugger, resolver, &expression).await?;
-            Ok(Some(format!("{expression}: {value:X}")))
+            let signed = if resolver.arch.pointer_size() == 4 { i64::from(value as u32 as i32) } else { value as i64 };
+            let decimal = if signed < 0 { format!("{value}, {signed}") } else { format!("{value}") };
+            let label = target_label(&resolver.symbols, &debugger.database(), value).map(|l| format!(" <{l}>")).unwrap_or_default();
+            Ok(Some(format!("{expression}: {value:X} ({decimal}){label}")))
         }
         Command::ClearLog => {
             let _ = thread.queue(|obj| obj.clear_log_requested());
             Ok(None)
         }
-        Command::Log(text) => Ok(Some(text)),
+        Command::Log(text) => format_log(debugger, resolver, &text).await.map(Some),
         Command::Skip => {
             let pc = evaluate(debugger, resolver, "cip").await?;
             let instruction = debugger
@@ -2293,5 +2497,13 @@ mod tests {
         assert!(watches_address("-location *(unsigned char*)0x7FFE4010", 0x7ffe_4010));
         assert!(!watches_address("*(unsigned int*)0x40108", 0x4010));
         assert!(!watches_address("counter", 0x4010));
+    }
+
+    #[test]
+    fn watched_addresses_are_read_from_the_expression() {
+        assert_eq!(watched_address("*(unsigned long long*)0x7ffe4010"), Some(0x7ffe_4010));
+        assert_eq!(watched_address("-location *(unsigned char*)0x10"), Some(0x10));
+        assert_eq!(watched_address("counter"), None);
+        assert_eq!(watched_address("*(int*)0x10 + *(int*)0x20"), None);
     }
 }

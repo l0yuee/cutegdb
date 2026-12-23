@@ -5,7 +5,10 @@ mod expr;
 mod log;
 mod script;
 
-pub use command::{Command, HardwareAccess, SearchScope, parse_command, split_program_arguments};
-pub use expr::{ExprError, Resolver, looks_like_expression, translate_assignment, translate_expression, translate_value};
-pub use log::translate_log_text;
+pub use command::{Command, HardwareAccess, SearchScope, check_label_name, parse_command, split_program_arguments};
+pub use expr::{
+    ExprError, Resolver, is_gdb_command_word, is_register, looks_like_expression, translate_assignment, translate_expression,
+    translate_value,
+};
+pub use log::{LogPart, parse_log_text, translate_log_text};
 pub use script::{Script, ScriptError, ScriptStep};

@@ -86,10 +86,19 @@ async fn log_breakpoint_prints_and_continues() {
     s.next_pause().await;
 
     let add = s.dbg.symbols().find("views_log64.add").unwrap();
-    let number = s.dbg.set_log_breakpoint(add, "add called a=%d b=%d\n", &["$rdi".into(), "$rsi".into()]).await.unwrap();
+    let first = s.dbg.set_log_breakpoint(add, "first\n", &[], Some("first")).await.unwrap();
+    // Setting log text again replaces it, as in x64dbg, rather than adding a second log.
+    let number = s
+        .dbg
+        .set_log_breakpoint(add, "add called a=%d b=%d\n", &["$rdi".into(), "$rsi".into()], Some("add called a={d:rdi} b={d:rsi}"))
+        .await
+        .unwrap();
+    let logs = s.dbg.log_breakpoints_at(add);
+    assert_eq!(logs.len(), 1, "{logs:?}");
+    assert_ne!(first, number);
     let bp = s.dbg.breakpoint_list().into_iter().find(|b| b.number == number).unwrap();
     assert_eq!(bp.kind, BreakpointKind::Log);
-    assert!(bp.log_text.as_deref().is_some_and(|t| t.contains("add called")), "{bp:?}");
+    assert_eq!(bp.log_text.as_deref(), Some("add called a={d:rdi} b={d:rsi}"), "the text as the user wrote it");
 
     s.dbg.run().await.unwrap();
     s.wait_state(DebugState::Terminated).await;
@@ -147,5 +156,30 @@ async fn threads_signals_handles_and_memory_map() {
     s.dbg.pause().await.unwrap();
     assert_eq!(s.next_pause().await.reason, StopReason::Pause);
     assert_eq!(s.dbg.evaluate("usr1_count").await.unwrap(), 1);
+    s.dbg.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_shot_watchpoints_are_removed_when_hit() {
+    let exe = fixture("views_once64", "hello.c", "gcc", &[]).unwrap();
+    let mut s = Session::open(&exe, &["loop"]).await;
+    s.next_pause().await;
+    s.dbg.run().await.unwrap();
+    assert_eq!(s.next_pause().await.reason, StopReason::EntryBreakpoint);
+
+    let watch = s.dbg.set_watchpoint("counter", WatchAccess::Write).await.unwrap();
+    s.dbg.set_one_shot(watch);
+    s.dbg.run().await.unwrap();
+    let hit = s.next_pause().await;
+    assert!(matches!(hit.reason, StopReason::Watchpoint { number, .. } if number == watch), "{:?}", hit.reason);
+    assert!(s.dbg.breakpoint_list().iter().all(|b| b.number != watch), "the watchpoint is gone after its first hit");
+    assert!(s.logs.iter().any(|l| l.contains(&format!("Memory breakpoint {watch} was hit and removed"))), "{:#?}", s.logs);
+
+    // Nothing stops the loop now.
+    s.dbg.run().await.unwrap();
+    s.wait_state(DebugState::Running).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    s.dbg.pause().await.unwrap();
+    assert_eq!(s.next_pause().await.reason, StopReason::Pause);
     s.dbg.stop().await.unwrap();
 }

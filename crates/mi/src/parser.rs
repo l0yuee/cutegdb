@@ -79,6 +79,51 @@ impl Value {
     }
 }
 
+/// MI's own notation: `value="1",bkpt={number="2"}`.
+impl std::fmt::Display for Tuple {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, (key, value)) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(",")?;
+            }
+            write!(f, "{key}={value}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for Value {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Value::Const(text) => {
+                f.write_str("\"")?;
+                for c in text.chars() {
+                    match c {
+                        '"' => f.write_str("\\\"")?,
+                        '\\' => f.write_str("\\\\")?,
+                        '\n' => f.write_str("\\n")?,
+                        '\t' => f.write_str("\\t")?,
+                        c => write!(f, "{c}")?,
+                    }
+                }
+                f.write_str("\"")
+            }
+            Value::Tuple(tuple) => write!(f, "{{{tuple}}}"),
+            Value::ResultList(tuple) => write!(f, "[{tuple}]"),
+            Value::List(items) => {
+                f.write_str("[")?;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(",")?;
+                    }
+                    write!(f, "{item}")?;
+                }
+                f.write_str("]")
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResultClass {
     Done,
@@ -371,6 +416,13 @@ mod tests {
             Record::Result { token, class, results } => (token, class, results),
             r => panic!("not a result record: {r:?}"),
         }
+    }
+
+    #[test]
+    fn results_display_in_mi_notation() {
+        let line = r#"^done,bkpt={number="1",what="a \"q\"\n"},groups=["i1","i2"],stack=[frame={level="0"}],empty={}"#;
+        let (_, _, r) = result(line);
+        assert_eq!(format!("^done,{r}"), line);
     }
 
     #[test]

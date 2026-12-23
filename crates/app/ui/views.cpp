@@ -13,9 +13,12 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMouseEvent>
+#include <QMessageBox>
+#include <QPainter>
 #include <QPainterPath>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QSplitter>
 #include <QTextBlock>
 #include <QTimer>
@@ -590,11 +593,76 @@ void GraphView::wheelEvent(QWheelEvent* event)
     QGraphicsView::wheelEvent(event);
 }
 
+namespace {
+class NumberArea : public QWidget {
+public:
+    explicit NumberArea(NumberedEditor* editor)
+        : QWidget(editor)
+        , m_editor(editor)
+    {
+    }
+    QSize sizeHint() const override { return {m_editor->numberWidth(), 0}; }
+
+protected:
+    void paintEvent(QPaintEvent* event) override { m_editor->paintNumbers(event); }
+
+private:
+    NumberedEditor* m_editor;
+};
+}
+
+NumberedEditor::NumberedEditor(QWidget* parent)
+    : QPlainTextEdit(parent)
+    , m_numbers(new NumberArea(this))
+{
+    const auto updateWidth = [this] { setViewportMargins(numberWidth(), 0, 0, 0); };
+    connect(this, &QPlainTextEdit::blockCountChanged, this, updateWidth);
+    connect(this, &QPlainTextEdit::updateRequest, this, [this](const QRect& rect, int dy) {
+        if (dy)
+            m_numbers->scroll(0, dy);
+        else
+            m_numbers->update(0, rect.y(), m_numbers->width(), rect.height());
+    });
+    updateWidth();
+}
+
+int NumberedEditor::numberWidth() const
+{
+    const int digits = int(QString::number(std::max(1, blockCount())).size());
+    return 8 + fontMetrics().horizontalAdvance(QLatin1Char('9')) * std::max(2, digits);
+}
+
+void NumberedEditor::resizeEvent(QResizeEvent* event)
+{
+    QPlainTextEdit::resizeEvent(event);
+    const QRect area = contentsRect();
+    m_numbers->setGeometry(QRect(area.left(), area.top(), numberWidth(), area.height()));
+}
+
+void NumberedEditor::paintNumbers(QPaintEvent* event)
+{
+    QPainter painter(m_numbers);
+    painter.fillRect(event->rect(), palette().alternateBase());
+    painter.setFont(font());
+    painter.setPen(palette().color(QPalette::Disabled, QPalette::Text));
+    QTextBlock block = firstVisibleBlock();
+    int top = qRound(blockBoundingGeometry(block).translated(contentOffset()).top());
+    while (block.isValid() && top <= event->rect().bottom()) {
+        const int height = qRound(blockBoundingRect(block).height());
+        if (block.isVisible() && top + height >= event->rect().top()) {
+            painter.drawText(0, top, m_numbers->width() - 4, fontMetrics().height(), Qt::AlignRight,
+                QString::number(block.blockNumber() + 1));
+        }
+        block = block.next();
+        top += height;
+    }
+}
+
 ScriptView::ScriptView(DebugSession* session, QWidget* parent)
     : QWidget(parent)
     , m_session(session)
 {
-    m_editor = new QPlainTextEdit;
+    m_editor = new NumberedEditor;
     m_editor->setFont(theme::monospaceFont());
     m_editor->setPlaceholderText(tr("Type a script, or press Ctrl+O to open one. Ctrl+L loads the text below."));
     m_status = new QLabel(tr("No script loaded"));
@@ -627,12 +695,24 @@ ScriptView::ScriptView(DebugSession* session, QWidget* parent)
         loadText(m_editor->toPlainText());
     });
     add("Ctrl+L", tr("Load"), [this] { loadText(m_editor->toPlainText()); });
+    add("Ctrl+S", tr("Save"), [this] { save(); });
     add("Ctrl+R", tr("Reload"), [this] {
-        QFile file(m_path);
-        if (!m_path.isEmpty() && file.open(QIODevice::ReadOnly)) {
-            m_editor->setPlainText(QString::fromUtf8(file.readAll()));
-            loadText(m_editor->toPlainText());
+        if (m_path.isEmpty()) {
+            m_status->setText(tr("Nothing to reload: the script was not opened from a file"));
+            return;
         }
+        if (m_editor->document()->isModified()
+            && QMessageBox::question(this, tr("Reload script"),
+                   tr("Reloading %1 discards your changes to it. Reload anyway?").arg(m_path))
+                != QMessageBox::Yes)
+            return;
+        QFile file(m_path);
+        if (!file.open(QIODevice::ReadOnly)) {
+            m_status->setText(tr("Cannot open %1").arg(m_path));
+            return;
+        }
+        m_editor->setPlainText(QString::fromUtf8(file.readAll()));
+        loadText(m_editor->toPlainText());
     });
     add("Ctrl+U", tr("Unload"), [this] { setLoaded(false); });
     add("Space", tr("Run"), [this] {
@@ -645,6 +725,33 @@ ScriptView::ScriptView(DebugSession* session, QWidget* parent)
     });
     add("Esc", tr("Abort"), [this] { m_session->abortScript(); });
     connect(session, &DebugSession::scriptStateChanged, this, &ScriptView::highlight);
+    connect(session, &DebugSession::scriptFailed, this, &ScriptView::showError);
+}
+
+bool ScriptView::save()
+{
+    QString path = m_path;
+    if (path.isEmpty()) {
+        path = QFileDialog::getSaveFileName(this, tr("Save script"), QString(), tr("Scripts (*.txt *.x64dbg);;All files (*)"),
+            nullptr, QFileDialog::DontUseNativeDialog);
+        if (path.isEmpty())
+            return false;
+    }
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate) || file.write(m_editor->toPlainText().toUtf8()) < 0) {
+        m_status->setText(tr("Cannot save %1: %2").arg(path, file.errorString()));
+        return false;
+    }
+    m_path = path;
+    m_editor->document()->setModified(false);
+    m_status->setText(tr("Saved %1").arg(path));
+    return true;
+}
+
+void ScriptView::showError(int line, const QString& message)
+{
+    highlight(line, false);
+    m_status->setText(tr("Error on line %1: %2. Space retries this line.").arg(line + 1).arg(message));
 }
 
 bool ScriptView::loadText(const QString& text)
@@ -652,6 +759,14 @@ bool ScriptView::loadText(const QString& text)
     const QString error = m_session->loadScript(text);
     if (!error.isEmpty()) {
         m_status->setText(tr("Script error: %1").arg(error));
+        // "line 3: ..." — put the cursor there.
+        static const QRegularExpression lineNumber(QStringLiteral("^line (\\d+):"));
+        const QRegularExpressionMatch match = lineNumber.match(error);
+        const QTextBlock block = match.hasMatch() ? m_editor->document()->findBlockByNumber(match.captured(1).toInt() - 1) : QTextBlock();
+        if (block.isValid()) {
+            m_editor->setTextCursor(QTextCursor(block));
+            m_editor->setFocus();
+        }
         return false;
     }
     setLoaded(true);
@@ -667,7 +782,7 @@ void ScriptView::setLoaded(bool loaded)
     m_editor->setFocusPolicy(loaded ? Qt::NoFocus : Qt::StrongFocus);
     if (loaded) {
         setFocus();
-        m_status->setText(tr("Loaded: Space runs, Tab steps, Esc aborts, Ctrl+U edits"));
+        m_status->setText(tr("Loaded: Space runs, Tab steps, Esc aborts, Ctrl+U edits, Ctrl+S saves"));
     } else {
         m_editor->setExtraSelections({});
         m_editor->setFocus();

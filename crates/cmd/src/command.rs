@@ -31,8 +31,8 @@ pub enum Command {
     /// `bph address[, r|w|x][, size]`.
     SetHardwareBreakpoint { address: String, access: HardwareAccess, size: usize },
     DeleteHardwareBreakpoint(Option<String>),
-    /// `bpm address[, restore][, r|w|x]`.
-    SetMemoryBreakpoint { address: String, access: HardwareAccess },
+    /// `bpm address[, restore][, a|r|w|x]`; without `restore` it is deleted when it is hit.
+    SetMemoryBreakpoint { address: String, access: HardwareAccess, restore: bool },
     DeleteMemoryBreakpoint(Option<String>),
     /// `bpcond address, condition`; the condition is an x64dbg expression.
     SetBreakpointCondition { address: String, condition: String },
@@ -83,11 +83,13 @@ pub enum SearchScope {
 pub enum HardwareAccess {
     Execute,
     Write,
+    Read,
     ReadWrite,
 }
 
 impl HardwareAccess {
-    /// x64dbg type letters: `x` execute, `w` write, `r` or `a` read/write.
+    /// x64dbg's `bph` type letters: `x` execute, `w` write, `r` (or `a`) read/write, as x86 debug
+    /// registers cannot watch reads alone.
     fn parse(text: &str) -> Option<HardwareAccess> {
         match text.to_ascii_lowercase().as_str() {
             "x" | "e" => Some(HardwareAccess::Execute),
@@ -96,7 +98,20 @@ impl HardwareAccess {
             _ => None,
         }
     }
+
+    /// x64dbg's `bpm` type letters: `a` access (read or write), `r` read, `w` write, `x` execute.
+    fn parse_memory(text: &str) -> Option<HardwareAccess> {
+        match text.to_ascii_lowercase().as_str() {
+            "r" => Some(HardwareAccess::Read),
+            "a" | "rw" => Some(HardwareAccess::ReadWrite),
+            other => HardwareAccess::parse(other),
+        }
+    }
 }
+
+/// x64dbg commands whose names gdb also has. A line that does not fit the x64dbg form is gdb's
+/// (`run arg1 arg2`, `find start, end, value`, `dump memory file start end`, `set var x = 1`).
+const SHARED_WITH_GDB: [&str; 10] = ["run", "r", "find", "dump", "set", "attach", "detach", "remote", "restart", "stop"];
 
 pub fn parse_command(line: &str, resolver: &impl Resolver) -> Command {
     let line = line.trim();
@@ -104,110 +119,152 @@ pub fn parse_command(line: &str, resolver: &impl Resolver) -> Command {
         Some(i) => (&line[..i], line[i..].trim()),
         None => (line, ""),
     };
+    let lower = name.to_ascii_lowercase();
     let args = split_args(rest);
     let is_expr = |text: &str| translate_expression(text, resolver).is_ok();
-    // An x64dbg command whose argument is not a valid expression is more likely a gdb command
-    // of the same name (`dump memory ...`, `run arg1 arg2`).
-    let with_expr = |make: fn(String) -> Command| match args.as_slice() {
-        [arg] if is_expr(arg) => make(arg.clone()),
-        _ => Command::Gdb(line.to_owned()),
+    // A line that does not fit its x64dbg command: gdb's own command of the same name, or else an
+    // error saying what is wrong with it. Passing an x64dbg-only command to gdb would only say
+    // "Undefined command".
+    let shared = SHARED_WITH_GDB.contains(&lower.as_str());
+    let bad = |usage: &str| {
+        if shared {
+            return Command::Gdb(line.to_owned());
+        }
+        let reason = args
+            .iter()
+            .find_map(|arg| translate_expression(arg, resolver).err().map(|e| format!("\"{arg}\": {e}")));
+        Command::Refused(match (args.is_empty(), reason) {
+            (false, Some(reason)) => format!("{name}: {reason}. Usage: {usage}"),
+            _ => format!("Usage: {usage}"),
+        })
     };
-    let optional_expr = |make: fn(Option<String>) -> Command| match args.as_slice() {
+    let with_expr = |make: fn(String) -> Command, usage: &str| match args.as_slice() {
+        [arg] if is_expr(arg) => make(arg.clone()),
+        _ => bad(usage),
+    };
+    let optional_expr = |make: fn(Option<String>) -> Command, usage: &str| match args.as_slice() {
         [] => make(None),
         [arg] if is_expr(arg) => make(Some(arg.clone())),
-        _ => Command::Gdb(line.to_owned()),
+        _ => bad(usage),
+    };
+    let address_and_text = |make: fn(String, String) -> Command, usage: &str| match args.as_slice() {
+        [address, text] if is_expr(address) => make(address.clone(), text.clone()),
+        _ => bad(usage),
+    };
+    // x64dbg's arithmetic commands: `inc rax`, `add rax, 10`, `xor [rsp], ff`.
+    let arithmetic = |operator: &str| match args.as_slice() {
+        [target, value] if translate_assignment(target, &format!("({target}){operator}({value})"), resolver).is_ok() => {
+            Command::Assign { target: target.clone(), value: format!("({target}){operator}({value})") }
+        }
+        _ => bad(&format!("{name} destination, value")),
+    };
+    let unary = |value: fn(&str) -> String| match args.as_slice() {
+        [target] if translate_assignment(target, &value(target), resolver).is_ok() => {
+            Command::Assign { target: target.clone(), value: value(target) }
+        }
+        _ => bad(&format!("{name} destination")),
     };
 
-    match name.to_ascii_lowercase().as_str() {
-        "run" | "go" | "r" | "g" => optional_expr(Command::Run),
+    match lower.as_str() {
+        "run" | "go" | "r" | "g" => optional_expr(Command::Run, "run [address to run to]"),
         "pause" if args.is_empty() => Command::Pause,
         "stepinto" | "sti" if args.is_empty() => Command::StepInto,
         "stepover" | "sto" | "st" if args.is_empty() => Command::StepOver,
         "stepout" | "rtr" if args.is_empty() => Command::ExecuteTillReturn,
         "runtousercode" | "rtu" if args.is_empty() => Command::RunToUserCode,
+        "stepinto" | "sti" | "stepover" | "sto" | "st" | "stepout" | "rtr" | "runtousercode" | "rtu" | "pause" => {
+            Command::Refused(format!("{name} takes no arguments"))
+        }
         "traceintoconditional" | "ticnd" | "traceoverconditional" | "tocnd" => {
-            let over = matches!(name.to_ascii_lowercase().as_str(), "traceoverconditional" | "tocnd");
+            let over = matches!(lower.as_str(), "traceoverconditional" | "tocnd");
             match args.as_slice() {
                 [condition] if is_expr(condition) => Command::Trace { over, condition: condition.clone(), max_steps: None },
                 [condition, max] if is_expr(condition) && is_expr(max) => {
                     Command::Trace { over, condition: condition.clone(), max_steps: Some(max.clone()) }
                 }
-                _ => Command::Gdb(line.to_owned()),
+                _ => bad(&format!("{name} condition[, maximum steps]")),
             }
         }
-        "initdebug" | "initdbg" | "init" if !args.is_empty() => {
-            Command::Start { path: args[0].clone(), arguments: args.get(1).cloned() }
-        }
+        "initdebug" | "initdbg" | "init" => match args.as_slice() {
+            [path, rest @ ..] if rest.len() <= 1 => Command::Start { path: path.clone(), arguments: rest.first().cloned() },
+            _ => Command::Refused(format!("Usage: {name} path[, \"arguments\"]")),
+        },
         "stopdebug" | "stop" | "dbgstop" if args.is_empty() => Command::Stop,
-        "attachdebugger" | "attach" => with_expr(Command::Attach),
+        "attachdebugger" | "attach" => with_expr(Command::Attach, "attach pid (hex, or .1234 for decimal)"),
         "detachdebugger" | "detach" if args.is_empty() => Command::Detach,
         "remote" | "connect" => match args.as_slice() {
             [address] if address.contains(':') => Command::ConnectRemote { address: address.clone(), executable: None },
             [address, executable] if address.contains(':') => {
                 Command::ConnectRemote { address: address.clone(), executable: Some(executable.clone()) }
             }
-            _ => Command::Gdb(line.to_owned()),
+            _ => bad(&format!("{name} host:port[, executable]")),
         },
         "restart" if args.is_empty() => Command::Restart,
-        "setbpx" | "bp" | "bpx" => with_expr(Command::SetBreakpoint),
-        "deletebpx" | "bpc" | "bc" => optional_expr(Command::DeleteBreakpoint),
-        "enablebpx" | "bpe" | "be" => optional_expr(Command::EnableBreakpoint),
-        "disablebpx" | "bpd" | "bd" => optional_expr(Command::DisableBreakpoint),
+        "setbpx" | "bp" | "bpx" => with_expr(Command::SetBreakpoint, "bp address"),
+        "deletebpx" | "bpc" | "bc" => optional_expr(Command::DeleteBreakpoint, "bc [address]"),
+        "enablebpx" | "bpe" | "be" | "enablehardwarebreakpoint" | "bphe" | "bphwe" => {
+            optional_expr(Command::EnableBreakpoint, &format!("{name} [address]"))
+        }
+        "disablebpx" | "bpd" | "bd" | "disablehardwarebreakpoint" | "bphd" | "bphwd" => {
+            optional_expr(Command::DisableBreakpoint, &format!("{name} [address]"))
+        }
         "sethardwarebreakpoint" | "bph" | "bphws" => match args.as_slice() {
             [address, rest @ ..] if is_expr(address) && rest.len() <= 2 => {
                 let access = rest.first().map_or(Some(HardwareAccess::Execute), |t| HardwareAccess::parse(t));
                 let size = rest.get(1).map_or(Some(1), |s| s.parse::<usize>().ok().filter(|n| matches!(n, 1 | 2 | 4 | 8)));
                 match (access, size) {
                     (Some(access), Some(size)) => Command::SetHardwareBreakpoint { address: address.clone(), access, size },
-                    _ => Command::Gdb(line.to_owned()),
+                    _ => Command::Refused(format!("Usage: {name} address[, r|w|x[, 1|2|4|8]]")),
                 }
             }
-            _ => Command::Gdb(line.to_owned()),
+            _ => bad(&format!("{name} address[, r|w|x[, 1|2|4|8]]")),
         },
-        "deletehardwarebreakpoint" | "bphc" | "bphwc" => optional_expr(Command::DeleteHardwareBreakpoint),
+        "deletehardwarebreakpoint" | "bphc" | "bphwc" => optional_expr(Command::DeleteHardwareBreakpoint, "bphc [address]"),
         "setmemorybpx" | "membp" | "bpm" => match args.as_slice() {
             [address, rest @ ..] if is_expr(address) && rest.len() <= 2 => {
                 // The optional restore flag (0 or 1) precedes the type.
                 let is_flag = |s: &String| matches!(s.as_str(), "0" | "1");
-                let kind = match rest {
-                    [] => None,
-                    [flag] if is_flag(flag) => None,
-                    [kind] => Some(kind.as_str()),
-                    [flag, kind] if is_flag(flag) => Some(kind.as_str()),
-                    _ => Some(""),
+                let (restore, kind) = match rest {
+                    [] => (false, None),
+                    [flag] if is_flag(flag) => (flag == "1", None),
+                    [kind] => (false, Some(kind.as_str())),
+                    [flag, kind] if is_flag(flag) => (flag == "1", Some(kind.as_str())),
+                    _ => (false, Some("")),
                 };
-                match kind.map_or(Some(HardwareAccess::ReadWrite), HardwareAccess::parse) {
-                    Some(access) => Command::SetMemoryBreakpoint { address: address.clone(), access },
-                    None => Command::Gdb(line.to_owned()),
+                match kind.map_or(Some(HardwareAccess::ReadWrite), HardwareAccess::parse_memory) {
+                    Some(access) => Command::SetMemoryBreakpoint { address: address.clone(), access, restore },
+                    None => Command::Refused(format!("Usage: {name} address[, restore 0|1][, a|r|w|x]")),
                 }
             }
-            _ => Command::Gdb(line.to_owned()),
+            _ => bad(&format!("{name} address[, restore 0|1][, a|r|w|x]")),
         },
-        "deletememorybpx" | "membpc" | "bpmc" => optional_expr(Command::DeleteMemoryBreakpoint),
+        "deletememorybpx" | "membpc" | "bpmc" => optional_expr(Command::DeleteMemoryBreakpoint, "bpmc [address]"),
+        "enablememorybreakpoint" | "membpe" | "bpme" | "disablememorybreakpoint" | "membpd" | "bpmd" => Command::Refused(
+            format!("{name}: memory breakpoints are enabled and disabled in the Breakpoints view; bpmc deletes one"),
+        ),
         "setbreakpointcondition" | "bpcond" | "bpcnd" => match args.as_slice() {
             [address, condition] if is_expr(address) => {
                 Command::SetBreakpointCondition { address: address.clone(), condition: condition.clone() }
             }
-            _ => Command::Gdb(line.to_owned()),
+            _ => bad(&format!("{name} address, condition")),
         },
-        "setbreakpointlog" | "bplog" | "bpl" => match args.as_slice() {
-            [address, text] if is_expr(address) => Command::SetBreakpointLog { address: address.clone(), text: text.clone() },
-            _ => Command::Gdb(line.to_owned()),
-        },
-        "commentset" | "cmt" | "cmtset" => match args.as_slice() {
-            [address, text] if is_expr(address) => Command::SetComment { address: address.clone(), text: text.clone() },
-            _ => Command::Gdb(line.to_owned()),
-        },
-        "commentdel" | "cmtc" | "cmtdel" => with_expr(Command::DeleteComment),
+        "setbreakpointlog" | "bplog" | "bpl" => {
+            address_and_text(|address, text| Command::SetBreakpointLog { address, text }, &format!("{name} address, \"text {{rax}}\""))
+        }
+        "commentset" | "cmt" | "cmtset" => {
+            address_and_text(|address, text| Command::SetComment { address, text }, &format!("{name} address, \"text\""))
+        }
+        "commentdel" | "cmtc" | "cmtdel" => with_expr(Command::DeleteComment, &format!("{name} address")),
         "labelset" | "lbl" | "lblset" => match args.as_slice() {
-            [address, name] if is_expr(address) && !name.is_empty() && !name.contains(char::is_whitespace) => {
-                Command::SetLabel { address: address.clone(), name: name.clone() }
-            }
-            _ => Command::Gdb(line.to_owned()),
+            [address, label] if is_expr(address) => match check_label_name(label, resolver) {
+                Ok(()) => Command::SetLabel { address: address.clone(), name: label.clone() },
+                Err(reason) => Command::Refused(format!("{name}: {reason}")),
+            },
+            _ => bad(&format!("{name} address, name")),
         },
-        "labeldel" | "lblc" | "lbldel" => with_expr(Command::DeleteLabel),
-        "bookmarkset" | "bookmark" => with_expr(Command::SetBookmark),
-        "bookmarkdel" | "bookmarkc" => with_expr(Command::DeleteBookmark),
+        "labeldel" | "lblc" | "lbldel" => with_expr(Command::DeleteLabel, &format!("{name} address")),
+        "bookmarkset" | "bookmark" => with_expr(Command::SetBookmark, &format!("{name} address")),
+        "bookmarkdel" | "bookmarkc" => with_expr(Command::DeleteBookmark, &format!("{name} address")),
         "asm" => match args.as_slice() {
             [address, instruction] if is_expr(address) => {
                 Command::Assemble { address: address.clone(), instruction: instruction.clone(), fill_nops: false }
@@ -215,24 +272,26 @@ pub fn parse_command(line: &str, resolver: &impl Resolver) -> Command {
             [address, instruction, fill] if is_expr(address) => {
                 Command::Assemble { address: address.clone(), instruction: instruction.clone(), fill_nops: fill != "0" }
             }
-            _ => Command::Gdb(line.to_owned()),
+            _ => bad("asm address, \"instruction\"[, fill with nops 0|1]"),
         },
         "find" | "findall" | "findallmem" | "findmemall" => {
-            let scope = match name.to_ascii_lowercase().as_str() {
+            let scope = match lower.as_str() {
                 "find" => SearchScope::FirstFrom,
                 "findall" => SearchScope::Module,
                 _ => SearchScope::AllMemory,
             };
             // gdb's own `find start, end, value...` takes three or more arguments.
             match args.as_slice() {
-                [start, pattern] if is_expr(start) && cutegdb_core::Pattern::parse(pattern).is_ok() => {
-                    Command::FindPattern { start: start.clone(), pattern: pattern.clone(), scope }
-                }
-                _ => Command::Gdb(line.to_owned()),
+                [start, pattern] if is_expr(start) => match cutegdb_core::Pattern::parse(pattern) {
+                    Ok(_) => Command::FindPattern { start: start.clone(), pattern: pattern.clone(), scope },
+                    Err(_) if shared => Command::Gdb(line.to_owned()),
+                    Err(e) => Command::Refused(format!("{name}: {e}")),
+                },
+                _ => bad(&format!("{name} start, \"48 8B ?? ??\"")),
             }
         }
-        "strref" | "refstr" => optional_expr(Command::StringReferences),
-        "reffind" | "findref" | "ref" => with_expr(Command::FindReferences),
+        "strref" | "refstr" => optional_expr(Command::StringReferences, &format!("{name} [address in the module]")),
+        "reffind" | "findref" | "ref" => with_expr(Command::FindReferences, &format!("{name} address")),
         // In gdb these delete and disable every breakpoint.
         "disasm" | "dis" | "d" => match args.as_slice() {
             [] => Command::GotoDisassembly("cip".into()),
@@ -250,18 +309,75 @@ pub fn parse_command(line: &str, resolver: &impl Resolver) -> Command {
         "q" | "quit" | "exit" => Command::Refused("To quit cutegdb, close its window.".into()),
         // gdb's `skip` with no argument skips the current function when stepping.
         "skip" if args.is_empty() => Command::Skip,
-        "dump" => with_expr(Command::GotoDump),
-        "sdump" => with_expr(Command::GotoStack),
-        "mov" | "set" if args.len() == 2 && translate_assignment(&args[0], &args[1], resolver).is_ok() => {
-            Command::Assign { target: args[0].clone(), value: args[1].clone() }
-        }
+        "dump" => with_expr(Command::GotoDump, "dump address"),
+        "sdump" => with_expr(Command::GotoStack, "sdump address"),
+        "mov" | "set" => match args.as_slice() {
+            [target, value] => match translate_assignment(target, value, resolver) {
+                Ok(_) => Command::Assign { target: target.clone(), value: value.clone() },
+                Err(_) if shared => Command::Gdb(line.to_owned()),
+                Err(e) => Command::Refused(format!("{name}: {e}. Usage: {name} register or [address], value")),
+            },
+            _ => bad(&format!("{name} register or [address], value")),
+        },
+        "inc" => unary(|target| format!("({target})+1")),
+        "dec" => unary(|target| format!("({target})-1")),
+        "neg" => unary(|target| format!("-({target})")),
+        "not" => unary(|target| format!("~({target})")),
+        "add" => arithmetic("+"),
+        "sub" => arithmetic("-"),
+        "mul" => arithmetic("*"),
+        "div" => arithmetic("/"),
+        "and" => arithmetic("&"),
+        "or" => arithmetic("|"),
+        "xor" => arithmetic("^"),
+        "shl" | "sal" => arithmetic("<<"),
+        "shr" => arithmetic(">>"),
         "cls" | "lc" | "lclr" if args.is_empty() => Command::ClearLog,
-        "log" => Command::Log(rest.trim_matches('"').to_owned()),
+        "log" => Command::Log(log_text(rest)),
         _ => fallback(line, resolver),
     }
 }
 
+/// The text of `log "a {rax}"`: the quoted part, or several quoted parts joined by spaces
+/// (`log "a" "b"`), or the line as typed.
+fn log_text(rest: &str) -> String {
+    let rest = rest.trim();
+    if !rest.starts_with('"') {
+        return rest.to_owned();
+    }
+    let mut parts = Vec::new();
+    let mut remaining = rest;
+    while let Some(after) = remaining.strip_prefix('"') {
+        let Some(end) = after.find('"') else { return rest.trim_matches('"').to_owned() };
+        parts.push(&after[..end]);
+        remaining = after[end + 1..].trim_start();
+    }
+    if remaining.is_empty() { parts.join(" ") } else { rest.to_owned() }
+}
+
+/// A label must be a name that cannot be read as anything else in an expression: not a number
+/// (`10`, `dead`), not a register (`rax`), and made of name characters only.
+pub fn check_label_name(name: &str, resolver: &impl Resolver) -> Result<(), String> {
+    let valid = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '@'));
+    if !valid {
+        return Err(format!("\"{name}\" is not a name: use letters, digits, _ . and @, starting with a letter or _"));
+    }
+    if name.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("\"{name}\" would be read as the hex number {}", name.to_ascii_uppercase()));
+    }
+    if crate::expr::is_register(resolver.arch(), name) {
+        return Err(format!("\"{name}\" is a register"));
+    }
+    Ok(())
+}
+
 fn fallback(line: &str, resolver: &impl Resolver) -> Command {
+    if let Some((target, value)) = compound_assignment(line)
+        && translate_assignment(&target, &value, resolver).is_ok()
+    {
+        return Command::Assign { target, value };
+    }
     if let Some((target, value)) = split_assignment(line)
         && translate_assignment(target, value, resolver).is_ok()
     {
@@ -271,6 +387,29 @@ fn fallback(line: &str, resolver: &impl Resolver) -> Command {
         return Command::Evaluate(line.to_owned());
     }
     Command::Gdb(line.to_owned())
+}
+
+/// `rax += 10` → (`rax`, `(rax)+(10)`); `rax++` → (`rax`, `(rax)+1`).
+fn compound_assignment(line: &str) -> Option<(String, String)> {
+    let line = line.trim();
+    for (suffix, operator) in [("++", "+"), ("--", "-")] {
+        if let Some(target) = line.strip_suffix(suffix).filter(|t| !t.trim().is_empty()) {
+            let target = target.trim();
+            return Some((target.to_owned(), format!("({target}){operator}1")));
+        }
+    }
+    for operator in ["<<", ">>", "+", "-", "*", "/", "%", "&", "|", "^"] {
+        let assign = format!("{operator}=");
+        if let Some(at) = line.find(&assign) {
+            let (target, value) = (line[..at].trim(), line[at + assign.len()..].trim());
+            // `a <<= b` is not `a < (<= b)`, and `==` is a comparison.
+            if target.is_empty() || value.is_empty() || value.starts_with('=') || target.ends_with(['<', '>']) {
+                continue;
+            }
+            return Some((target.to_owned(), format!("({target}){operator}({value})")));
+        }
+    }
+    None
 }
 
 /// Splits `lhs = rhs` at a lone `=` (not part of `==`, `!=`, `<=`, `>=`).
@@ -388,17 +527,19 @@ mod tests {
         assert_eq!(parse("bph main"), hw("main", Execute, 1));
         assert_eq!(parse("bph rsp+8, w, 8"), hw("rsp+8", Write, 8));
         assert_eq!(parse("SetHardwareBreakpoint 401000, r, 4"), hw("401000", ReadWrite, 4));
-        assert_eq!(parse("bph main, z"), Command::Gdb("bph main, z".into()));
-        assert_eq!(parse("bph main, w, 3"), Command::Gdb("bph main, w, 3".into()));
+        assert!(matches!(parse("bph main, z"), Command::Refused(_)));
+        assert!(matches!(parse("bph main, w, 3"), Command::Refused(_)));
         assert_eq!(parse("bphc"), Command::DeleteHardwareBreakpoint(None));
         assert_eq!(parse("bphwc main"), Command::DeleteHardwareBreakpoint(some("main")));
 
-        let mem = |address: &str, access| Command::SetMemoryBreakpoint { address: address.into(), access };
-        assert_eq!(parse("bpm rsp"), mem("rsp", ReadWrite));
-        assert_eq!(parse("bpm rsp, 1, w"), mem("rsp", Write));
-        assert_eq!(parse("bpm rsp, 0"), mem("rsp", ReadWrite));
-        assert_eq!(parse("bpm rsp, x"), mem("rsp", Execute));
-        assert_eq!(parse("bpm rsp, 2, w"), Command::Gdb("bpm rsp, 2, w".into()));
+        let mem = |address: &str, access, restore| Command::SetMemoryBreakpoint { address: address.into(), access, restore };
+        assert_eq!(parse("bpm rsp"), mem("rsp", ReadWrite, false));
+        assert_eq!(parse("bpm rsp, 1, w"), mem("rsp", Write, true));
+        assert_eq!(parse("bpm rsp, 0"), mem("rsp", ReadWrite, false));
+        assert_eq!(parse("bpm rsp, x"), mem("rsp", Execute, false));
+        assert_eq!(parse("bpm rsp, r"), mem("rsp", Read, false), "bpm's r is read only, unlike bph's");
+        assert_eq!(parse("bpm rsp, 1, a"), mem("rsp", ReadWrite, true));
+        assert!(matches!(parse("bpm rsp, 2, w"), Command::Refused(_)));
         assert_eq!(parse("bpmc rsp"), Command::DeleteMemoryBreakpoint(some("rsp")));
 
         assert_eq!(
@@ -409,7 +550,9 @@ mod tests {
             parse(r#"bplog add, "a={rdi}, b={d:rsi}""#),
             Command::SetBreakpointLog { address: "add".into(), text: "a={rdi}, b={d:rsi}".into() }
         );
-        assert_eq!(parse("bplog add"), Command::Gdb("bplog add".into()));
+        assert!(matches!(parse("bplog add"), Command::Refused(_)));
+        assert_eq!(parse("bphe main"), Command::EnableBreakpoint(some("main")));
+        assert_eq!(parse("bphd"), Command::DisableBreakpoint(None));
     }
 
     #[test]
@@ -420,7 +563,11 @@ mod tests {
         );
         assert_eq!(parse("cmtc main"), Command::DeleteComment("main".into()));
         assert_eq!(parse("lbl rip, my_label"), Command::SetLabel { address: "rip".into(), name: "my_label".into() });
-        assert_eq!(parse(r#"lbl rip, "two words""#), Command::Gdb(r#"lbl rip, "two words""#.into()));
+        assert!(matches!(parse(r#"lbl rip, "two words""#), Command::Refused(_)));
+        for bad in ["10", "dead", "rax", "a+b", "_zf"] {
+            assert!(matches!(parse(&format!("lbl rip, {bad}")), Command::Refused(_)), "{bad}");
+        }
+        assert_eq!(parse("lbl rip, my_label2"), Command::SetLabel { address: "rip".into(), name: "my_label2".into() });
         assert_eq!(parse("lblc rip"), Command::DeleteLabel("rip".into()));
         assert_eq!(parse("bookmark main+4"), Command::SetBookmark("main+4".into()));
         assert_eq!(parse("bookmarkc main+4"), Command::DeleteBookmark("main+4".into()));
@@ -428,7 +575,7 @@ mod tests {
         assert_eq!(parse(r#"asm rip, "mov eax, 1""#), asm("mov eax, 1", false));
         assert_eq!(parse(r#"asm rip, "nop", 1"#), asm("nop", true));
         assert_eq!(parse(r#"asm rip, "nop", 0"#), asm("nop", false));
-        assert_eq!(parse("asm rip"), Command::Gdb("asm rip".into()));
+        assert!(matches!(parse("asm rip"), Command::Refused(_)));
     }
 
     #[test]
@@ -438,7 +585,7 @@ mod tests {
             parse("TraceOverConditional byte:[cip]==C3, .100"),
             Command::Trace { over: true, condition: "byte:[cip]==C3".into(), max_steps: some(".100") }
         );
-        assert_eq!(parse("tocnd"), Command::Gdb("tocnd".into()));
+        assert!(matches!(parse("tocnd"), Command::Refused(_)));
     }
 
     #[test]
@@ -452,6 +599,47 @@ mod tests {
             Command::ConnectRemote { address: "127.0.0.1:1234".into(), executable: some("/tmp/my prog") }
         );
         assert_eq!(parse("remote nonsense"), Command::Gdb("remote nonsense".into()));
+    }
+
+    #[test]
+    fn x64dbg_commands_report_their_own_errors() {
+        let refused = |line: &str| match parse(line) {
+            Command::Refused(message) => message,
+            other => panic!("{line}: {other:?}"),
+        };
+        assert_eq!(refused("bp nosuch"), "bp: \"nosuch\": unknown identifier \"nosuch\". Usage: bp address");
+        assert_eq!(refused("bp"), "Usage: bp address");
+        assert!(refused("cmt main").starts_with("Usage: cmt address"));
+        assert_eq!(refused("sti 5"), "sti takes no arguments");
+        assert!(refused("findall main, 4 8").contains("not whole bytes"));
+        // Lone gdb commands run as gdb commands even where they are also registers or symbols.
+        assert_eq!(parse("si"), Command::Gdb("si".into()));
+        assert_eq!(parse("step"), Command::Gdb("step".into()));
+    }
+
+    #[test]
+    fn arithmetic_commands_and_compound_assignments() {
+        let assign = |target: &str, value: &str| Command::Assign { target: target.into(), value: value.into() };
+        assert_eq!(parse("inc rax"), assign("rax", "(rax)+1"));
+        assert_eq!(parse("dec [rsp]"), assign("[rsp]", "([rsp])-1"));
+        assert_eq!(parse("add rax, 10"), assign("rax", "(rax)+(10)"));
+        assert_eq!(parse("xor eax, eax"), assign("eax", "(eax)^(eax)"));
+        assert_eq!(parse("shl rcx, 2"), assign("rcx", "(rcx)<<(2)"));
+        assert_eq!(parse("not rdx"), assign("rdx", "~(rdx)"));
+        assert!(matches!(parse("add rax"), Command::Refused(_)));
+        assert_eq!(parse("rax+=1"), assign("rax", "(rax)+(1)"));
+        assert_eq!(parse("rax <<= 2"), assign("rax", "(rax)<<(2)"));
+        assert_eq!(parse("rax++"), assign("rax", "(rax)+1"));
+        assert_eq!(parse("rcx--"), assign("rcx", "(rcx)-1"));
+        assert_eq!(parse("rax==1"), Command::Evaluate("rax==1".into()));
+    }
+
+    #[test]
+    fn log_text_is_unquoted() {
+        assert_eq!(parse(r#"log "rax={rax}""#), Command::Log("rax={rax}".into()));
+        assert_eq!(parse(r#"log "a" "b""#), Command::Log("a b".into()));
+        assert_eq!(parse("log plain {rcx}"), Command::Log("plain {rcx}".into()));
+        assert_eq!(parse(r#"log "unterminated"#), Command::Log("unterminated".into()));
     }
 
     #[test]
@@ -473,7 +661,7 @@ mod tests {
         assert_eq!(parse("mov rax, 5"), assign("rax", "5"));
         assert_eq!(parse("rax=5"), assign("rax", "5"));
         assert_eq!(parse("[rsp+8] = main"), assign("[rsp+8]", "main"));
-        assert_eq!(parse("mov [rsp, 1"), Command::Gdb("mov [rsp, 1".into()));
+        assert!(matches!(parse("mov [rsp, 1"), Command::Refused(_)));
         assert_eq!(parse("rax==5"), Command::Evaluate("rax==5".into()));
         assert_eq!(parse("rax"), Command::Evaluate("rax".into()));
         assert_eq!(parse("main+10"), Command::Evaluate("main+10".into()));

@@ -30,6 +30,7 @@ const MAX_LINES_PER_STEP: usize = 1000;
 /// Nested script calls; more is a script calling itself without end.
 const MAX_CALL_DEPTH: usize = 10_000;
 
+/// Comparisons are unsigned, as in x64dbg, where `jg` and `jl` are other names of `ja` and `jb`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Condition {
     Always,
@@ -39,10 +40,6 @@ enum Condition {
     AboveOrEqual,
     Below,
     BelowOrEqual,
-    Greater,
-    GreaterOrEqual,
-    Less,
-    LessOrEqual,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +51,8 @@ enum Line {
     Call(String),
     Return,
     Pause,
+    /// `error "message"`: stops the script with this error.
+    Error(String),
 }
 
 #[derive(Debug, Clone)]
@@ -103,6 +102,23 @@ impl Script {
                         }
                         _ => return Err(error("cmp needs two operands".into())),
                     },
+                    // `test a, b` compares a & b with zero, for je/jne.
+                    "test" => match rest.split_once(',') {
+                        Some((left, right)) if !left.trim().is_empty() && !right.trim().is_empty() => {
+                            Line::Compare(format!("({})&({})", left.trim(), right.trim()), "0".to_owned())
+                        }
+                        _ => return Err(error("test needs two operands".into())),
+                    },
+                    // There is no message box here; the text goes to the log.
+                    "msg" => Line::Command(format!("log {rest}")),
+                    "error" => Line::Error(rest.trim_matches('"').to_owned()),
+                    // Signals are passed or not as the Signals view says, so these are the plain forms.
+                    "erun" | "ego" if rest.is_empty() => Line::Command("run".into()),
+                    "esto" | "estepover" if rest.is_empty() => Line::Command("sto".into()),
+                    "esti" | "estepinto" if rest.is_empty() => Line::Command("sti".into()),
+                    "msgyn" | "var" | "vardel" | "varlist" => {
+                        return Err(error(format!("{word} is not supported in cutegdb scripts")));
+                    }
                     "call" if !rest.is_empty() => Line::Call(rest.to_owned()),
                     "ret" if rest.is_empty() => Line::Return,
                     "ret" => return Err(error("ret takes no operand".into())),
@@ -142,13 +158,34 @@ impl Script {
         self.comparison = Some((left, right));
     }
 
-    /// Runs control flow until the host has something to do.
+    /// Whether every line has run, so that running again starts from the top.
+    pub fn is_finished(&self) -> bool {
+        self.next >= self.lines.len()
+    }
+
+    /// Makes `line` run next: after the host failed to carry it out, so that running again
+    /// retries it rather than skipping it.
+    pub fn retry(&mut self, line: usize) {
+        self.next = line.min(self.lines.len());
+    }
+
+    /// Runs control flow until the host has something to do. After an error the failing line is
+    /// the one that runs next.
     pub fn step(&mut self) -> Result<ScriptStep, ScriptError> {
+        let result = self.advance();
+        if let Err(e) = &result {
+            self.next = e.line;
+        }
+        result
+    }
+
+    fn advance(&mut self) -> Result<ScriptStep, ScriptError> {
         for _ in 0..MAX_LINES_PER_STEP {
             let index = self.next;
             let Some(line) = self.lines.get(index).cloned() else { return Ok(ScriptStep::Finished) };
             self.next += 1;
             match line {
+                Line::Error(message) => return Err(ScriptError { line: index, message }),
                 Line::Nothing => {}
                 Line::Command(text) => return Ok(ScriptStep::Command { line: index, text }),
                 Line::Compare(left, right) => return Ok(ScriptStep::Compare { line: index, left, right }),
@@ -184,7 +221,6 @@ impl Script {
         let (a, b) = self
             .comparison
             .ok_or_else(|| ScriptError { line, message: "conditional jump without a preceding cmp".into() })?;
-        let (sa, sb) = (a as i64, b as i64);
         Ok(match condition {
             Condition::Always => true,
             Condition::Equal => a == b,
@@ -193,10 +229,6 @@ impl Script {
             Condition::AboveOrEqual => a >= b,
             Condition::Below => a < b,
             Condition::BelowOrEqual => a <= b,
-            Condition::Greater => sa > sb,
-            Condition::GreaterOrEqual => sa >= sb,
-            Condition::Less => sa < sb,
-            Condition::LessOrEqual => sa <= sb,
         })
     }
 }
@@ -220,14 +252,10 @@ fn jump_condition(word: &str) -> Option<Condition> {
         "jmp" | "goto" => Condition::Always,
         "je" | "jz" | "ifeq" | "ife" | "ifz" => Condition::Equal,
         "jne" | "jnz" | "ifneq" | "ifne" | "ifnz" => Condition::NotEqual,
-        "ja" | "ifa" => Condition::Above,
-        "jae" | "ifae" => Condition::AboveOrEqual,
-        "jb" | "ifb" => Condition::Below,
-        "jbe" | "ifbe" => Condition::BelowOrEqual,
-        "jg" | "ifg" | "ifgt" => Condition::Greater,
-        "jge" | "ifge" => Condition::GreaterOrEqual,
-        "jl" | "ifl" | "iflt" => Condition::Less,
-        "jle" | "ifle" => Condition::LessOrEqual,
+        "ja" | "ifa" | "jg" | "ifg" | "ifgt" => Condition::Above,
+        "jae" | "ifae" | "ifaeq" | "jge" | "ifge" | "ifgeq" => Condition::AboveOrEqual,
+        "jb" | "ifb" | "jl" | "ifl" | "iflt" => Condition::Below,
+        "jbe" | "ifbe" | "ifbeq" | "jle" | "ifle" | "ifleq" => Condition::BelowOrEqual,
         _ => return None,
     })
 }
@@ -249,7 +277,11 @@ mod tests {
                     seen.push(text);
                 }
                 ScriptStep::Compare { left, right, .. } => {
-                    let value = |s: &str| if s == "rax" { rax } else { u64::from_str_radix(s, 16).unwrap() };
+                    let value = |s: &str| match s {
+                        "rax" => rax,
+                        "(rax)&(1)" => rax & 1,
+                        _ => u64::from_str_radix(s, 16).unwrap(),
+                    };
                     script.set_comparison(value(&left), value(&right));
                 }
                 other => return (seen, rax, other),
@@ -269,10 +301,45 @@ mod tests {
     }
 
     #[test]
-    fn signed_and_unsigned_comparisons() {
-        // rax = -1: above 3 when unsigned, less than 3 when signed.
-        let (seen, _, _) = run("cmp rax, 3\nja big\nlog small\nret\nbig:\nlog big\ncmp rax, 3\njl negative\nret\nnegative:\nlog negative", u64::MAX);
-        assert_eq!(seen, ["log big", "log negative"]);
+    fn comparisons_are_unsigned_as_in_x64dbg() {
+        // rax = -1 is above 3; x64dbg's jg and jl are other names of ja and jb.
+        let (seen, _, _) = run("cmp rax, 3\nja big\nlog small\nret\nbig:\nlog big\ncmp rax, 3\njl negative\njg greater\nret\nnegative:\nlog negative\nret\ngreater:\nlog greater", u64::MAX);
+        assert_eq!(seen, ["log big", "log greater"]);
+        let (seen, _, _) = run("cmp rax, 3\nifbeq low\nlog high\nret\nlow:\nifaeq same\nret\nsame:\nlog same", 3);
+        assert_eq!(seen, ["log same"]);
+    }
+
+    #[test]
+    fn test_msg_error_and_unsupported_statements() {
+        let (seen, _, end) = run("test rax, 1\njz even\nmsg \"odd\"\nret\neven:\nlog even", 4);
+        assert_eq!((seen, end), (vec!["log even".to_owned()], ScriptStep::Finished));
+        let mut script = Script::parse("test rax, 1\njnz odd\nret\nodd:\nmsg \"odd\"").unwrap();
+        assert_eq!(script.step().unwrap(), ScriptStep::Compare { line: 0, left: "(rax)&(1)".into(), right: "0".into() });
+        script.set_comparison(1, 0);
+        assert_eq!(script.step().unwrap(), ScriptStep::Command { line: 4, text: "log \"odd\"".into() });
+
+        let mut script = Script::parse("log a\nerror \"bad state\"\nlog b").unwrap();
+        script.step().unwrap();
+        let error = script.step().unwrap_err();
+        assert_eq!((error.line, error.message.as_str()), (1, "bad state"));
+        assert_eq!(script.next_line(), 1, "the failing line runs again");
+
+        assert!(Script::parse("var x").is_err());
+        assert!(Script::parse("msgyn \"sure?\"").is_err());
+    }
+
+    #[test]
+    fn a_failed_line_is_retried() {
+        let mut script = Script::parse("log a\nbp nosuch\nlog c").unwrap();
+        script.step().unwrap();
+        assert_eq!(script.step().unwrap(), ScriptStep::Command { line: 1, text: "bp nosuch".into() });
+        // The host could not carry it out.
+        script.retry(1);
+        assert!(!script.is_finished());
+        assert_eq!(script.step().unwrap(), ScriptStep::Command { line: 1, text: "bp nosuch".into() });
+        script.step().unwrap();
+        assert_eq!(script.step().unwrap(), ScriptStep::Finished);
+        assert!(script.is_finished());
     }
 
     #[test]

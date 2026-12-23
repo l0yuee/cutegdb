@@ -3,6 +3,7 @@
 #include "cutegdb/src/session.cxxqt.h"
 
 #include <QGraphicsView>
+#include <QPlainTextEdit>
 #include <QTableWidget>
 #include <QWidget>
 #include <cstdint>
@@ -10,7 +11,22 @@
 
 class QLabel;
 class QLineEdit;
-class QPlainTextEdit;
+
+// Plain text editor with line numbers in a left margin.
+class NumberedEditor : public QPlainTextEdit {
+    Q_OBJECT
+
+public:
+    explicit NumberedEditor(QWidget* parent = nullptr);
+    void paintNumbers(QPaintEvent* event);
+    int numberWidth() const;
+
+protected:
+    void resizeEvent(QResizeEvent* event) override;
+
+private:
+    QWidget* m_numbers;
+};
 
 // Read-only table in the debugger's colours. Each row carries a key (an address, a number...).
 class TableView : public QTableWidget {
@@ -151,9 +167,11 @@ private:
     bool loadText(const QString& text);
     void setLoaded(bool loaded);
     void highlight(int line, bool running);
+    void showError(int line, const QString& message);
+    bool save();
 
     DebugSession* m_session;
-    QPlainTextEdit* m_editor;
+    NumberedEditor* m_editor;
     QLabel* m_status;
     QString m_path;
     bool m_loaded = false;

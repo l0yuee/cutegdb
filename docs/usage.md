@@ -43,6 +43,7 @@ cutegdb uses x64dbg's default keybindings. The most common:
 | F8 | Step over |
 | Ctrl+F9 | Execute till return |
 | F2 | Toggle breakpoint |
+| Shift+F2 | Edit the breakpoint's condition and log text (sets one if the line has none) |
 | F4 | Run to selection |
 | Ctrl+G | Go to expression |
 | G | Function graph of the selection |
@@ -65,6 +66,10 @@ chooses **Default** or **Python**.
   `rax=1234`, `g` (go), `sti`/`sto` (step into/over), `ticnd`/`tocnd`
   (conditional trace), `d` (go to cip in the disassembly), `skip` (step past the
   current instruction without executing it).
+  The arithmetic commands work on registers and memory: `inc rax`,
+  `add rax, 10`, `xor [rsp], ff`, `shl rcx, 2`, as do `rax+=10` and `rax++`.
+  An x64dbg command that is mistyped reports what is wrong and how it is used
+  (`bp nosuch` → `"nosuch": unknown identifier`), rather than going to GDB.
 - **Raw GDB** — anything GDB understands passes straight through (`info
   registers`, `-data-evaluate-expression …`, etc.). Where an x64dbg command has
   the same name as a GDB abbreviation, the x64dbg meaning wins, so GDB's
@@ -74,16 +79,47 @@ chooses **Default** or **Python**.
 - **Python** — with the dropdown set to Python, the line runs in GDB's embedded
   interpreter (`print(gdb.selected_frame().pc())`).
 
-Expressions accept registers, symbols, `module.symbol`, hex/dec numbers and
-`[addr]` memory dereferences.
+Expressions accept registers, flags (`_zf`, `_cf`, …), symbols, labels,
+`module.symbol`, `module:$rva`, a bare module name (its base), hex numbers
+(`.123` for decimal), `[addr]` and sized dereferences (`byte:[rsp]`,
+`dword:[rax+8]`), and `fs:[28]`/`gs:[0]` on x86-64. A lone GDB command word such
+as `si`, `step` or `bt` runs as that command, never as a value. A label must
+be a name that can't be read as anything else: not a hex number (`dead`) and
+not a register. Where a label and a symbol share a name, the label wins, in the
+command bar and in the assembler alike.
+
+`log` writes to the log with placeholders filled in, as in x64dbg:
+`log "rax={rax} count={d:rcx} at {a:rip}"`. Formats are `x` (hex, the default),
+`d` (signed), `u` (unsigned), `p` (pointer), `s` (the string at an address),
+`a` (an address with its symbol) and `i` (the instruction there); `{{` and `}}`
+are literal braces. `bplog address, "text"` uses the same text for a log
+breakpoint (all but `i`), and setting it again replaces the old text.
+
+Memory breakpoints (`bpm address[, restore][, a|r|w|x]`) watch the
+pointer-sized value at the address through a debug register, since GDB has no
+page-wide guard; `r` watches reads only, `a` any access. Without restore `1`
+the breakpoint is removed when it is hit, as in x64dbg. `bc`, `bpe` and `bpd`
+apply to log breakpoints too, and `bphe`/`bphd` are accepted.
+
+The bar remembers what you typed: **Up** and **Down** walk the history, which is
+kept between runs, and the completer offers it with the command names. A command
+that fails comes back to the bar so it can be corrected. Each command is echoed
+to the log with `>`.
 
 ## 5. Scripting
 
 The **Script** tab runs x64dbg-style scripts: one command per line, `label:`
-definitions, `cmp` with conditional jumps (`je`/`jne`/`jl`/…), `call`/`ret`, and
-`pause`. Controls follow x64dbg: **Ctrl+O** open, **Ctrl+L** load the edited text,
-**Ctrl+R** reload, **Ctrl+U** unload to edit, **Space** run, **Tab** step,
-**Esc** abort. The running line is highlighted.
+definitions, `cmp` and `test` with conditional jumps, `call`/`ret`, `pause`,
+`msg` (to the log), `error "text"`, and `erun`/`esto`/`esti`. Comparisons are
+unsigned, as in x64dbg, where `jg`/`jl` are other names of `ja`/`jb`;
+`ifeq`/`ifneq`/`ifbeq`/`ifaeq` and the other `if…` forms are accepted. `var`,
+`msgyn` and the other unsupported statements are reported when the script is
+loaded. Controls follow x64dbg: **Ctrl+O** open, **Ctrl+S** save, **Ctrl+L**
+load the edited text, **Ctrl+R** reload (it asks first if you changed the
+text), **Ctrl+U** unload to edit, **Space** run, **Tab** step, **Esc** abort. The
+running line is highlighted. When a line fails, the status line shows why and
+the line stays current, so **Space** retries it; running a finished script
+starts it again.
 
 For heavier automation, use Python from the command bar or GDB's `source`.
 

@@ -55,6 +55,7 @@ private:
 
 protected:
     void closeEvent(QCloseEvent* event) override;
+    bool eventFilter(QObject* watched, QEvent* event) override;
 
 private:
 
@@ -67,6 +68,10 @@ private:
     QTabWidget* m_tabs;
     QPlainTextEdit* m_log;
     QLineEdit* m_command;
+    QStringList m_history;
+    int m_historyIndex = 0;
+    class QStringListModel* m_completions = nullptr;
+    void updateCompletions();
     QLabel* m_stateLabel;
     QLabel* m_messageLabel;
     QList<class QAction*> m_pluginActions;
