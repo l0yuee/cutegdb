@@ -26,6 +26,12 @@ an info box and arguments panel, memory dumps and the stack (bottom). Jump arrow
 are drawn in the disassembly, changed registers are highlighted, and the info box
 explains the selected instruction.
 
+Comments, labels and bookmarks are saved per executable in
+`~/.local/share/cutegdb/db/` (`$XDG_DATA_HOME/cutegdb/db/`). If one of these files
+can't be read, for example after a hand edit, cutegdb renames it to
+`….json.corrupt-<time>` and starts a new one, so its contents are not lost; the
+log says where it went.
+
 ## 3. Keyboard shortcuts
 
 cutegdb uses x64dbg's default keybindings. The most common:
@@ -56,9 +62,15 @@ The bar at the bottom accepts three kinds of input; the dropdown on the right
 chooses **Default** or **Python**.
 
 - **x64dbg commands**, translated to GDB — e.g. `bp add`, `bph counter,w,4`,
-  `rax=1234`, `g` (go), `t`/`p` (step), `ticnd`/`tocnd` (conditional trace).
+  `rax=1234`, `g` (go), `sti`/`sto` (step into/over), `ticnd`/`tocnd`
+  (conditional trace), `d` (go to cip in the disassembly), `skip` (step past the
+  current instruction without executing it).
 - **Raw GDB** — anything GDB understands passes straight through (`info
-  registers`, `-data-evaluate-expression …`, etc.).
+  registers`, `-data-evaluate-expression …`, etc.). Where an x64dbg command has
+  the same name as a GDB abbreviation, the x64dbg meaning wins, so GDB's
+  `delete`, `disable` and `return` have to be typed in full (`d`, `dis` and `ret`
+  never reach GDB). `q`, `quit` and `exit` are refused, since GDB would exit and
+  leave cutegdb without a debugger; close the window instead.
 - **Python** — with the dropdown set to Python, the line runs in GDB's embedded
   interpreter (`print(gdb.selected_frame().pc())`).
 

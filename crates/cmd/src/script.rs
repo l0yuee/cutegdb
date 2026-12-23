@@ -105,6 +105,7 @@ impl Script {
                     },
                     "call" if !rest.is_empty() => Line::Call(rest.to_owned()),
                     "ret" if rest.is_empty() => Line::Return,
+                    "ret" => return Err(error("ret takes no operand".into())),
                     "pause" if rest.is_empty() => Line::Pause,
                     _ => Line::Command(code.to_owned()),
                 }
@@ -312,6 +313,7 @@ mod tests {
         assert_eq!(Script::parse("a:\n\na:").unwrap_err().line, 2);
         assert!(Script::parse("cmp rax").is_err());
         assert!(Script::parse("je").is_err());
+        assert_eq!(Script::parse("ret 4").unwrap_err().message, "ret takes no operand");
         let mut script = Script::parse("x:\nje x").unwrap();
         let error = script.step().unwrap_err();
         assert_eq!((error.line, error.to_string()), (1, "line 2: conditional jump without a preceding cmp".to_owned()));

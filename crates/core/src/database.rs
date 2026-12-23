@@ -9,6 +9,16 @@ use std::hash::{Hash, Hasher};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// What `Database::open` found wrong with an existing database file.
+#[derive(Debug)]
+pub enum OpenProblem {
+    /// The file is not a database. It was renamed to `backup`, so saving starts a new file.
+    MovedAside { error: io::Error, backup: PathBuf },
+    /// The file could not be read, or not renamed. Nothing must be saved over it.
+    Kept(io::Error),
+}
 
 const PAGE_MASK: u64 = !0xfff;
 
@@ -59,6 +69,19 @@ impl Database {
             Ok(data) => serde_json::from_slice(&data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Database::default()),
             Err(e) => Err(e),
+        }
+    }
+
+    /// Loads the database for a debugging session. Unlike `load`, a file that cannot be parsed
+    /// is renamed instead of being left to be overwritten, and lost, by the next save.
+    pub fn open(path: &Path) -> (Database, Option<OpenProblem>) {
+        match Database::load(path) {
+            Ok(database) => (database, None),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => match move_aside(path) {
+                Ok(backup) => (Database::default(), Some(OpenProblem::MovedAside { error, backup })),
+                Err(_) => (Database::default(), Some(OpenProblem::Kept(error))),
+            },
+            Err(error) => (Database::default(), Some(OpenProblem::Kept(error))),
         }
     }
 
@@ -141,6 +164,29 @@ fn set(list: &mut Vec<Annotation>, location: ModuleAddress, text: &str) {
         list.push(Annotation { location, text: text.to_owned() });
         list.sort_by(|a, b| a.location.cmp(&b.location));
     }
+}
+
+/// Renames `path` to `<path>.corrupt-<unix time>`, never replacing an earlier backup.
+fn move_aside(path: &Path) -> io::Result<PathBuf> {
+    let time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    for attempt in 0..100 {
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".corrupt-{time}"));
+        if attempt > 0 {
+            name.push(format!("-{attempt}"));
+        }
+        let backup = PathBuf::from(name);
+        // Unlike a rename, a hard link fails rather than replace an existing file.
+        match std::fs::hard_link(path, &backup) {
+            Ok(()) => {
+                std::fs::remove_file(path)?;
+                return Ok(backup);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free name for a backup"))
 }
 
 /// Where the database of `executable` lives: `$XDG_DATA_HOME/cutegdb/db/<name>-<build id>.json`
@@ -258,6 +304,39 @@ mod tests {
 
         std::fs::write(&path, b"{ not json").unwrap();
         assert_eq!(Database::load(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_database_is_moved_aside_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("cutegdb-db-corrupt-{}", std::process::id()));
+        let path = dir.join("hello.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        let damaged = br#"{ "comments": [ { "location": { "module": "hello", "rva": 1 }, "text": "precious" }, ] }"#;
+        std::fs::write(&path, damaged).unwrap();
+
+        let (database, problem) = Database::open(&path);
+        assert_eq!(database, Database::default());
+        let Some(OpenProblem::MovedAside { error, backup }) = problem else { panic!("{problem:?}") };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(&backup).unwrap(), damaged);
+
+        // A second damaged file in the same second keeps the first backup.
+        std::fs::write(&path, b"{").unwrap();
+        let (_, problem) = Database::open(&path);
+        let Some(OpenProblem::MovedAside { backup: second, .. }) = problem else { panic!("{problem:?}") };
+        assert_ne!(second, backup);
+        assert_eq!(std::fs::read(&backup).unwrap(), damaged);
+        assert_eq!(std::fs::read(&second).unwrap(), b"{");
+
+        // A file that can't be read at all stays where it is.
+        std::fs::create_dir_all(&path).unwrap();
+        let (_, problem) = Database::open(&path);
+        assert!(matches!(problem, Some(OpenProblem::Kept(_))), "{problem:?}");
+        assert!(path.is_dir());
+        // A missing file is simply a new database.
+        assert!(Database::open(&dir.join("new.json")).1.is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

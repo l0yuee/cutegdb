@@ -42,7 +42,7 @@ DisassemblyView::DisassemblyView(DebugSession* session, QWidget* parent)
     });
     addViewAction(QKeySequence(Qt::Key_Space), [this] {
         if (rowIndex(m_selection) >= 0)
-            emit assembleRequested(m_selection, selectedInstructionText());
+            emit assembleRequested(m_selection, selectedInstructionText(), selectedInstructionSize());
     });
     addViewAction(QKeySequence(QStringLiteral("Ctrl+B")), [this] {
         if (m_loaded)
@@ -144,7 +144,9 @@ void DisassemblyView::contextMenuEvent(QContextMenuEvent* event)
     add(breakpoint, tr("Set Hardware on Execution"), nullptr, [this, address] { session()->setHardwareBreakpoint(address); });
     add(breakpoint, tr("Edit"), "Shift+F2", [this, address] { emit editBreakpointRequested(address); });
     menu.addSeparator();
-    add(&menu, tr("&Assemble"), "Space", [this, address] { emit assembleRequested(address, selectedInstructionText()); });
+    add(&menu, tr("&Assemble"), "Space", [this, address] {
+        emit assembleRequested(address, selectedInstructionText(), selectedInstructionSize());
+    });
     add(&menu, tr("&Edit binary"), "Ctrl+E", [this, address] { emit binaryEditRequested(address, selectedInstructionSize()); });
     add(&menu, tr("&Label"), ":", [this, address] { emit labelRequested(address); });
     add(&menu, tr("&Comment"), ";", [this, address] { emit commentRequested(address); });

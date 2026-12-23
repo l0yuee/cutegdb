@@ -34,8 +34,7 @@ pub fn assemble(arch: Arch, text: &str, address: u64, resolve: &dyn Fn(&str) -> 
         Arch::AArch64 => ("aarch64-linux-gnu-as", &[], ""),
     };
 
-    let dir = std::env::temp_dir().join(format!("cutegdb-asm-{}-{:x}", std::process::id(), address ^ unique()));
-    std::fs::create_dir_all(&dir).map_err(|e| AsmError::Tool(e.to_string()))?;
+    let dir = private_dir().map_err(|e| AsmError::Tool(e.to_string()))?;
     let source = dir.join("input.s");
     let object_path = dir.join("input.o");
     let program = format!("{header}.text\n__cutegdb_start:\n{}\n", statements.join("\n"));
@@ -48,8 +47,11 @@ pub fn assemble(arch: Arch, text: &str, address: u64, resolve: &dyn Fn(&str) -> 
             .arg(&source)
             .output()
             .map_err(|e| AsmError::Tool(format!("{tool}: {e}")))?;
-        if !output.status.success() {
-            return Err(AsmError::Invalid(gas_message(&String::from_utf8_lossy(&output.stderr))));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // GAS warns, and still succeeds, when it changes what was written, such as shortening an
+        // immediate that does not fit. Writing that code would silently do something else.
+        if !output.status.success() || stderr.contains("Warning: ") {
+            return Err(AsmError::Invalid(gas_message(&stderr)));
         }
         let data = std::fs::read(&object_path).map_err(|e| AsmError::Tool(e.to_string()))?;
         let file = object::File::parse(&*data).map_err(|e| AsmError::Tool(e.to_string()))?;
@@ -64,19 +66,29 @@ pub fn assemble(arch: Arch, text: &str, address: u64, resolve: &dyn Fn(&str) -> 
     result
 }
 
-fn unique() -> u64 {
+/// A new directory for one run of the assembler, created exclusively and readable only by the
+/// user. A name that exists already, made by another run or planted by another user, is skipped,
+/// so nobody else can put files where the assembler reads and writes.
+fn private_dir() -> std::io::Result<std::path::PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    for _ in 0..100 {
+        let name = format!("cutegdb-asm-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let dir = std::env::temp_dir().join(name);
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free name for a temporary directory"))
 }
 
-/// First error line from GAS without the `file:line:` prefix.
+/// First error line from GAS, or else its first warning, without the `file:line:` prefix.
 fn gas_message(stderr: &str) -> String {
-    stderr
-        .lines()
-        .find(|l| l.contains("Error"))
-        .map(|l| l.split_once("Error: ").map_or(l, |(_, m)| m).trim().to_owned())
-        .unwrap_or_else(|| stderr.trim().to_owned())
+    let first = |kind: &str| stderr.lines().find_map(|l| l.split_once(kind).map(|(_, m)| m.trim().to_owned()));
+    first("Error: ").or_else(|| first("Warning: ")).unwrap_or_else(|| stderr.trim().to_owned())
 }
 
 /// Instruction prefixes written before the mnemonic.
@@ -324,11 +336,36 @@ mod tests {
     }
 
     #[test]
+    fn temporary_directories_are_private_and_never_shared() {
+        use std::os::unix::fs::PermissionsExt;
+        let (a, b) = (private_dir().unwrap(), private_dir().unwrap());
+        assert_ne!(a, b);
+        assert_eq!(std::fs::metadata(&a).unwrap().permissions().mode() & 0o777, 0o700);
+        // Directories someone else created under the next names are not used. (Other tests may
+        // take some of those names first; only the ones made here are planted.)
+        let n: u64 = b.to_string_lossy().rsplit('-').next().unwrap().parse().unwrap();
+        let planted: Vec<_> = (n + 1..n + 4)
+            .map(|i| b.with_file_name(format!("cutegdb-asm-{}-{i}", std::process::id())))
+            .filter(|dir| std::fs::create_dir(dir).is_ok())
+            .collect();
+        let c = private_dir().unwrap();
+        assert!(!planted.contains(&c));
+        for dir in [a, b, c].iter().chain(&planted) {
+            std::fs::remove_dir(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn errors() {
         assert!(matches!(asm(Arch::X86_64, "mov rax,", 0), Err(AsmError::Invalid(_))));
         assert!(matches!(asm(Arch::X86_64, "bogus rax", 0), Err(AsmError::Invalid(_))));
         assert!(matches!(asm(Arch::X86_64, "call unknown_function", 0), Err(AsmError::Invalid(_))));
         assert!(matches!(asm(Arch::X86_64, "  ", 0), Err(AsmError::Invalid(_))));
+        // GAS only warns when it changes the code; that must not be written.
+        let shortened = asm(Arch::X86_64, "mov eax, 1234567890", 0).unwrap_err();
+        assert_eq!(shortened.to_string(), "0x1234567890 shortened to 0x34567890", "{shortened:?}");
+        assert!(asm(Arch::X86_64, "add al, 1FF", 0).is_err());
+        assert_eq!(asm(Arch::X86_64, "mov eax, FFFFFFFF", 0).unwrap(), [0xb8, 0xff, 0xff, 0xff, 0xff]);
         assert!(matches!(asm(Arch::X86_64, ".incbin \"/etc/passwd\"", 0), Err(AsmError::Invalid(_))));
         // A directive smuggled onto a second line must be rejected, not handed to the assembler.
         assert!(matches!(asm(Arch::X86_64, "push rax\n.incbin \"/etc/passwd\"", 0), Err(AsmError::Invalid(_))));

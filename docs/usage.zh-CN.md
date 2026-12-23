@@ -20,6 +20,10 @@
 默认标签页仿照 x64dbg：反汇编（左上）、寄存器（右上）、信息框与参数面板、内存转储与栈
 （底部）。反汇编中绘制跳转箭头，变化的寄存器会高亮，信息框解释当前所选指令。
 
+注释、标签和书签按可执行文件保存在 `~/.local/share/cutegdb/db/`
+（`$XDG_DATA_HOME/cutegdb/db/`）。如果某个文件无法读取（例如手动编辑出错），cutegdb 会把它
+重命名为 `….json.corrupt-<时间>` 并新建一个，因此其中的内容不会丢失；日志会说明它的去向。
+
 ## 3. 快捷键
 
 cutegdb 采用 x64dbg 的默认快捷键，最常用的有：
@@ -49,9 +53,12 @@ cutegdb 采用 x64dbg 的默认快捷键，最常用的有：
 底部命令栏接受三类输入；右侧下拉框在 **Default** 与 **Python** 之间切换。
 
 - **x64dbg 命令**，会被翻译为 GDB —— 例如 `bp add`、`bph counter,w,4`、`rax=1234`、
-  `g`（继续）、`t`/`p`（单步）、`ticnd`/`tocnd`（条件跟踪）。
+  `g`（继续）、`sti`/`sto`（单步步入/步过）、`ticnd`/`tocnd`（条件跟踪）、`d`（在反汇编中
+  转到 cip）、`skip`（跳过当前指令而不执行它）。
 - **原始 GDB** —— GDB 能识别的一切都会直接透传（`info registers`、
-  `-data-evaluate-expression …` 等）。
+  `-data-evaluate-expression …` 等）。若某个 x64dbg 命令与 GDB 的缩写同名，则以 x64dbg 的含义为准，
+  因此 GDB 的 `delete`、`disable` 和 `return` 必须写全（`d`、`dis` 和 `ret` 不会交给 GDB）。
+  `q`、`quit` 和 `exit` 会被拒绝，因为 GDB 会因此退出，使 cutegdb 失去调试器；请直接关闭窗口。
 - **Python** —— 将下拉框切到 Python 后，该行会在 GDB 内嵌解释器中执行
   （`print(gdb.selected_frame().pc())`）。
 

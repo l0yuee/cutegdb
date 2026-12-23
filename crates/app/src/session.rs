@@ -137,6 +137,14 @@ pub mod qobject {
         size: u64,
     }
 
+    /// What the Assemble dialog shows while typing.
+    struct Encoding {
+        /// The number of bytes, or -1 when `error` says why the text does not assemble.
+        size: i32,
+        bytes: String,
+        error: String,
+    }
+
     struct PatchRow {
         address: u64,
         module: String,
@@ -527,6 +535,13 @@ pub mod qobject {
         #[cxx_name = "instructionText"]
         fn instruction_text(self: &Self, address: u64) -> QString;
 
+        /// The machine code `instruction` would assemble to at `address`; nothing is written.
+        fn encode(self: &Self, address: u64, instruction: &QString) -> Encoding;
+
+        /// The number of bytes in a string of hex bytes, or -1 if it is not one.
+        #[cxx_name = "hexByteCount"]
+        fn hex_byte_count(self: &Self, hex: &QString) -> i32;
+
         #[cxx_name = "previousInstruction"]
         fn previous_instruction(self: &Self, address: u64) -> u64;
 
@@ -550,8 +565,8 @@ pub mod qobject {
 }
 
 use qobject::{
-    AnnotationRow, BreakpointRow, DisasmRow, FrameRow, GraphBlock, HandleRow, MapRow, ModuleRow, PatchRow, PluginRow,
-    PluginStatRow, ProcessRow, ReferenceRow, RegisterRow, SignalRow, StackRow, SymbolRow, ThreadRow, TraceRow,
+    AnnotationRow, BreakpointRow, DisasmRow, Encoding, FrameRow, GraphBlock, HandleRow, MapRow, ModuleRow, PatchRow,
+    PluginRow, PluginStatRow, ProcessRow, ReferenceRow, RegisterRow, SignalRow, StackRow, SymbolRow, ThreadRow, TraceRow,
 };
 
 const VIEW_DISASSEMBLY: i32 = 0;
@@ -924,6 +939,23 @@ impl qobject::DebugSession {
             }
         }
         rows
+    }
+
+    fn encode(&self, address: u64, instruction: &QString) -> Encoding {
+        let failed = |error: String| Encoding { size: -1, bytes: String::new(), error };
+        let Some(debugger) = self.rust().debugger.clone() else { return failed("gdb is not running".into()) };
+        match debugger.encode(address, &instruction.to_string()) {
+            Ok(bytes) => Encoding {
+                size: i32::try_from(bytes.len()).unwrap_or(i32::MAX),
+                bytes: bytes.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" "),
+                error: String::new(),
+            },
+            Err(e) => failed(e.to_string()),
+        }
+    }
+
+    fn hex_byte_count(&self, hex: &QString) -> i32 {
+        parse_hex_bytes(&hex.to_string()).map_or(-1, |bytes| i32::try_from(bytes.len()).unwrap_or(i32::MAX))
     }
 
     fn instruction_text(&self, address: u64) -> QString {
@@ -2213,6 +2245,15 @@ async fn run_command(
             Ok(None)
         }
         Command::Log(text) => Ok(Some(text)),
+        Command::Skip => {
+            let pc = evaluate(debugger, resolver, "cip").await?;
+            let instruction = debugger
+                .instruction_at(pc)
+                .await
+                .ok_or_else(|| format!("skip: no instruction at {pc:X}"))?;
+            done(debugger.assign(&format!("$pc = 0x{:x}", pc + instruction.len() as u64)).await)
+        }
+        Command::Refused(message) => Err(message),
         Command::Gdb(line) => debugger.execute_user_command(&line).await.map_err(|e| e.to_string()),
     }
 }

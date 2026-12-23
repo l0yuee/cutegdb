@@ -21,11 +21,13 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFontDatabase>
+#include <QFontMetrics>
 #include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMap>
 #include <QMenu>
+#include <QMessageBox>
 #include <QMenuBar>
 #include <QPlainTextEdit>
 #include <QStatusBar>
@@ -623,24 +625,80 @@ void MainWindow::findPattern(std::uint64_t address)
     m_session->searchPattern(address, pattern->text(), scope->currentIndex() == 1);
 }
 
-void MainWindow::assembleAt(std::uint64_t address, const QString& text)
+/// "1 byte", "7 bytes".
+static QString byteCount(int count)
 {
+    return count == 1 ? MainWindow::tr("1 byte") : MainWindow::tr("%1 bytes").arg(count);
+}
+
+void MainWindow::assembleAt(std::uint64_t address, const QString& text, int size)
+{
+    const QString where = m_session->formatAddress(address);
     QDialog dialog(this);
-    dialog.setWindowTitle(tr("Assemble at %1").arg(m_session->formatAddress(address)));
+    dialog.setWindowTitle(tr("Assemble at %1").arg(where));
     auto* edit = new QLineEdit(text);
     edit->setFont(theme::monospaceFont());
     edit->setMinimumWidth(480);
     edit->selectAll();
+    // Like x64dbg, show the encoding while typing, so a mistake is seen before it is written.
+    auto* encoding = new QLabel;
+    encoding->setFont(theme::monospaceFont());
+    encoding->setWordWrap(true);
+    encoding->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    encoding->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+    // Room for the bytes and a warning; the dialog doesn't grow when the text wraps.
+    encoding->setMinimumHeight(3 * QFontMetrics(encoding->font()).lineSpacing());
     auto* fill = new QCheckBox(tr("Fill with NOP's"));
     fill->setChecked(true);
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     auto* layout = new QVBoxLayout(&dialog);
     layout->addWidget(edit);
+    layout->addWidget(encoding);
     layout->addWidget(fill);
     layout->addWidget(buttons);
-    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+
+    // Shows the encoding of the current text and returns its size, or -1 if it doesn't assemble.
+    const auto show = [this, address, size, edit, encoding]() -> int {
+        if (edit->text().trimmed().isEmpty()) {
+            encoding->clear();
+            return -1;
+        }
+        const Encoding result = m_session->encode(address, edit->text());
+        if (result.size < 0) {
+            encoding->setText(tr("Error: %1").arg(qs(result.error)));
+            return -1;
+        }
+        QString message = tr("%1 (%2)").arg(qs(result.bytes), byteCount(result.size));
+        if (size > 0 && result.size > size)
+            message += QLatin1Char('\n')
+                + tr("Longer than the %1-byte instruction here: it also overwrites the code after it.").arg(size);
+        encoding->setText(message);
+        return result.size;
+    };
+    auto* typing = new QTimer(&dialog);
+    typing->setSingleShot(true);
+    typing->setInterval(150);
+    connect(typing, &QTimer::timeout, &dialog, [show] { show(); });
+    connect(edit, &QLineEdit::textChanged, typing, qOverload<>(&QTimer::start));
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    if (dialog.exec() != QDialog::Accepted || edit->text().trimmed().isEmpty())
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [&dialog, &show, typing, size, where] {
+        typing->stop();
+        const int encoded = show();
+        if (encoded < 0)
+            return; // the error is shown, and the text stays for correcting
+        if (size > 0 && encoded > size
+            && QMessageBox::question(&dialog, tr("Assemble"),
+                   tr("The new code is %1, longer than the %2-byte instruction at %3. "
+                      "The rest overwrites the code that follows.\n\nWrite it anyway?")
+                       .arg(byteCount(encoded))
+                       .arg(size)
+                       .arg(where))
+                != QMessageBox::Yes)
+            return;
+        dialog.accept();
+    });
+    show();
+    if (dialog.exec() != QDialog::Accepted)
         return;
     traceAction("Assemble");
     m_session->assemble(address, edit->text(), fill->isChecked());
@@ -673,11 +731,28 @@ void MainWindow::editBytes(std::uint64_t address, int size)
     QStringList current;
     for (const std::int16_t byte : m_session->readMemory(address, qMax(size, 1)))
         current << (byte < 0 ? QStringLiteral("??") : QStringLiteral("%1").arg(byte, 2, 16, QLatin1Char('0')).toUpper());
-    bool ok = false;
-    const QString hex = QInputDialog::getText(this, tr("Edit data at %1").arg(m_session->formatAddress(address)),
-        tr("Hex:"), QLineEdit::Normal, current.join(QLatin1Char(' ')), &ok);
-    if (!ok)
-        return;
+    const QString title = tr("Edit data at %1").arg(m_session->formatAddress(address));
+    QString hex = current.join(QLatin1Char(' '));
+    for (;;) {
+        bool ok = false;
+        hex = QInputDialog::getText(this, title, tr("Hex:"), QLineEdit::Normal, hex, &ok);
+        if (!ok)
+            return;
+        const int count = m_session->hexByteCount(hex);
+        if (count < 0) {
+            QMessageBox::warning(this, title, tr("\"%1\" is not a list of hex bytes.").arg(hex));
+            continue;
+        }
+        if (size > 0 && count > size
+            && QMessageBox::question(this, title,
+                   tr("That is %1, more than the selected %2-byte instruction. "
+                      "The rest overwrites the code that follows.\n\nWrite it anyway?")
+                       .arg(byteCount(count))
+                       .arg(size))
+                != QMessageBox::Yes)
+            continue;
+        break;
+    }
     traceAction("Edit bytes");
     m_session->writeBytes(address, hex);
 }

@@ -61,6 +61,11 @@ pub enum Command {
     Evaluate(String),
     ClearLog,
     Log(String),
+    /// `skip`: move cip past the current instruction without executing it.
+    Skip,
+    /// A line that must not be passed to gdb, because there it means something else; the
+    /// message says why.
+    Refused(String),
     Gdb(String),
 }
 
@@ -228,7 +233,23 @@ pub fn parse_command(line: &str, resolver: &impl Resolver) -> Command {
         }
         "strref" | "refstr" => optional_expr(Command::StringReferences),
         "reffind" | "findref" | "ref" => with_expr(Command::FindReferences),
-        "disasm" | "dis" | "d" => with_expr(Command::GotoDisassembly),
+        // In gdb these delete and disable every breakpoint.
+        "disasm" | "dis" | "d" => match args.as_slice() {
+            [] => Command::GotoDisassembly("cip".into()),
+            [arg] if is_expr(arg) => Command::GotoDisassembly(arg.clone()),
+            _ => Command::Refused(format!(
+                "{name}: \"{rest}\" is not an address. gdb's delete and disable have to be typed in full."
+            )),
+        },
+        // gdb's `ret` would pop the debuggee's current frame.
+        "ret" => Command::Refused(
+            "ret is a script statement. To run to the return, use Ctrl+F9 or rtr; gdb's return has to be typed in full."
+                .into(),
+        ),
+        // gdb would exit, leaving cutegdb without a debugger.
+        "q" | "quit" | "exit" => Command::Refused("To quit cutegdb, close its window.".into()),
+        // gdb's `skip` with no argument skips the current function when stepping.
+        "skip" if args.is_empty() => Command::Skip,
         "dump" => with_expr(Command::GotoDump),
         "sdump" => with_expr(Command::GotoStack),
         "mov" | "set" if args.len() == 2 && translate_assignment(&args[0], &args[1], resolver).is_ok() => {
@@ -456,6 +477,21 @@ mod tests {
         assert_eq!(parse("rax==5"), Command::Evaluate("rax==5".into()));
         assert_eq!(parse("rax"), Command::Evaluate("rax".into()));
         assert_eq!(parse("main+10"), Command::Evaluate("main+10".into()));
+    }
+
+    #[test]
+    fn x64dbg_words_never_become_other_gdb_commands() {
+        for line in ["d", "dis", "DISASM"] {
+            assert_eq!(parse(line), Command::GotoDisassembly("cip".into()), "{line}");
+        }
+        for line in ["d breakpoints", "dis display 1", "d 1 2", "ret", "RET 4", "q", "quit", "exit", "Quit 1"] {
+            assert!(matches!(parse(line), Command::Refused(_)), "{line}");
+        }
+        assert_eq!(parse("skip"), Command::Skip);
+        // Spelled out, they are gdb's.
+        for line in ["delete", "delete 2", "disable", "return", "skip function add"] {
+            assert_eq!(parse(line), Command::Gdb(line.into()), "{line}");
+        }
     }
 
     #[test]

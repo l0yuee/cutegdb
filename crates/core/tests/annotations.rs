@@ -73,7 +73,8 @@ async fn assemble_patch_export_and_persistent_annotations() {
     // And the patched process behaves the same.
     s.dbg.run().await.unwrap();
     s.wait_state(DebugState::Terminated).await;
-    assert!(s.output.iter().any(|l| l == "x=7"), "{:?}", s.output);
+    // The program's output can still arrive after the exit is reported.
+    s.wait_output("x=7").await;
     assert!(s.logs.iter().any(|l| l.contains("exit code 0x2")), "{:#?}", s.logs);
     s.dbg.stop().await.ok();
 
@@ -87,5 +88,26 @@ async fn assemble_patch_export_and_persistent_annotations() {
     assert!(dbg.patches().is_empty(), "patches are not persisted");
     let files: Vec<_> = std::fs::read_dir(data_home.join("cutegdb/db")).unwrap().collect();
     assert_eq!(files.len(), 1);
+
+    // A file damaged by a hand edit is set aside, not overwritten by the next annotation.
+    let database = files[0].as_ref().unwrap().path();
+    let mut damaged = std::fs::read_to_string(&database).unwrap();
+    damaged.insert(damaged.rfind('}').unwrap(), ',');
+    std::fs::write(&database, &damaged).unwrap();
+    let (dbg, rx) = Debugger::spawn(GdbOptions::default()).await.unwrap();
+    let mut s = Session { dbg, rx, logs: Vec::new(), output: Vec::new() };
+    s.dbg.load(&exe, &[]).await.unwrap();
+    s.wait_log("could not be read").await;
+    let warning = s.logs.iter().find(|l| l.contains("could not be read")).unwrap();
+    assert!(warning.contains("It was renamed to"), "{warning}");
+    assert_eq!(s.dbg.comment_at(static_add), None);
+    s.dbg.set_comment(static_add, "new comment").unwrap();
+    let mut files: Vec<_> = std::fs::read_dir(data_home.join("cutegdb/db")).unwrap().map(|f| f.unwrap().path()).collect();
+    files.sort();
+    assert_eq!(files.len(), 2, "{files:?}");
+    assert_eq!(files[0], database);
+    assert!(std::fs::read_to_string(&files[0]).unwrap().contains("new comment"));
+    assert!(files[1].to_string_lossy().contains(".json.corrupt-"));
+    assert_eq!(std::fs::read_to_string(&files[1]).unwrap(), damaged, "the old annotations are kept");
     std::fs::remove_dir_all(&data_home).unwrap();
 }

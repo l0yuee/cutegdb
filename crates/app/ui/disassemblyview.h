@@ -24,7 +24,8 @@ signals:
     // Shift+F2 on a line.
     void editBreakpointRequested(std::uint64_t address);
     // Space: `text` is the current instruction.
-    void assembleRequested(std::uint64_t address, const QString& text);
+    /// `size` is the length of the instruction the new code replaces.
+    void assembleRequested(std::uint64_t address, const QString& text, int size);
     void commentRequested(std::uint64_t address);
     void labelRequested(std::uint64_t address);
     // Ctrl+E: `size` is the length of the selected instruction.

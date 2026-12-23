@@ -71,6 +71,24 @@ async fn break_step_inspect_exit() {
         other => panic!("expected gdb error, got {other:?}"),
     }
 
+    // A failing console command's error comes back as the error only, not also as a log line,
+    // and without the colour codes and emoji gdb adds when it thinks it writes to a terminal.
+    while ev.try_recv().is_ok() {}
+    match gdb.console("print no_such_symbol").await {
+        Err(MiError::Gdb(msg)) => assert_eq!(msg, "No symbol \"no_such_symbol\" in current context."),
+        other => panic!("expected gdb error, got {other:?}"),
+    }
+    // Other log output of a command (warnings, stderr of Python) is still shown.
+    gdb.console("python gdb.write('to the log\\n', gdb.STDERR)").await.unwrap();
+    gdb.execute("-gdb-version").await.unwrap();
+    let mut logs = Vec::new();
+    while let Ok(event) = ev.try_recv() {
+        if let Event::Log(text) = event {
+            logs.push(text);
+        }
+    }
+    assert_eq!(logs, ["to the log\n"]);
+
     gdb.execute("-exec-next").await.unwrap();
     let stop = wait_stopped(&mut ev).await;
     assert_eq!(stop.get_str("reason"), Some("end-stepping-range"));

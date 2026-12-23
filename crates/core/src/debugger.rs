@@ -8,7 +8,7 @@ use crate::registers::{RegValue, Register, parse_value};
 use crate::assembler::assemble;
 use crate::breakpoints::{Breakpoint, BreakpointKind, WatchAccess, parse_breakpoint, parse_breakpoint_table};
 use crate::ida_sync::{IdaRequest, RetSyncClient, RetSyncConfig};
-use crate::database::{Database, ModuleAddress, Patch, database_path, export_patched_file};
+use crate::database::{Database, ModuleAddress, OpenProblem, Patch, database_path, export_patched_file};
 use crate::disasm::Reference;
 use crate::search::{Pattern, StringReference, find_strings};
 use crate::inspect::{FileHandle, Frame, SignalInfo, ThreadInfo, parse_frames, parse_process_id, parse_signals, parse_threads};
@@ -318,17 +318,16 @@ impl Debugger {
         self.gdb.execute_quiet(&format!("-exec-arguments {}", shell_join(args))).await?;
         self.gdb.execute_quiet("-break-delete").await?;
         let database_file = database_path(&path);
-        let (database, database_error) = match Database::load(&database_file) {
-            Ok(database) => (database, None),
-            Err(e) => (Database::default(), Some(e)),
-        };
+        let (database, database_problem) = Database::open(&database_file);
         let symbols = SymbolTable::from_executable(&path);
         {
             let mut inner = self.inner.lock().unwrap();
             inner.database = database;
             inner.database.patches.clear();
             inner.reference_cache.clear();
-            inner.database_path = Some(database_file.clone());
+            // A file that could not be read or moved aside is never saved over.
+            inner.database_path =
+                (!matches!(database_problem, Some(OpenProblem::Kept(_)))).then(|| database_file.clone());
             inner.arch = Arch::of_file(&path);
             inner.executable = Some(path.clone());
             inner.register_names.clear();
@@ -345,8 +344,18 @@ impl Debugger {
         self.emit(DebugEvent::BreakpointsChanged);
         self.emit(DebugEvent::AnnotationsChanged);
         self.log(format!("File loaded: {}", path.display()));
-        if let Some(e) = database_error {
-            self.log(format!("Failed to load database {}: {e}", database_file.display()));
+        match database_problem {
+            None => {}
+            Some(OpenProblem::MovedAside { error, backup }) => self.log(format!(
+                "The annotations file {} could not be read ({error}). It was renamed to {} and a new one started.",
+                database_file.display(),
+                backup.display()
+            )),
+            Some(OpenProblem::Kept(error)) => self.log(format!(
+                "The annotations file {} could not be read ({error}). Comments, labels and bookmarks \
+                 made now will not be saved, so the file is left as it is.",
+                database_file.display()
+            )),
         }
         self.set_state(DebugState::Loaded);
         Ok(())
@@ -978,16 +987,20 @@ impl Debugger {
         Ok(())
     }
 
+    /// The machine code for `text` placed at `address`, without writing it.
+    pub fn encode(&self, address: u64, text: &str) -> Result<Vec<u8>> {
+        let arch = self.arch().ok_or_else(|| DebugError::Invalid("no executable loaded".into()))?;
+        let symbols = self.symbols();
+        let database = self.inner.lock().unwrap().database.clone();
+        assemble(arch, text, address, &|name| resolve_name(&symbols, &database, name))
+            .map_err(|e| DebugError::Invalid(e.to_string()))
+    }
+
     /// Assembles `text` at `address` (x64dbg: Space) and writes it; returns the number of bytes written.
     /// With `fill_nops`, the code is padded with NOPs to the end of the last instruction it overwrites.
     pub async fn assemble_at(&self, address: u64, text: &str, fill_nops: bool) -> Result<usize> {
         let arch = self.arch().ok_or_else(|| DebugError::Invalid("no executable loaded".into()))?;
-        let mut bytes = {
-            let symbols = self.symbols();
-            let database = self.inner.lock().unwrap().database.clone();
-            assemble(arch, text, address, &|name| resolve_name(&symbols, &database, name))
-                .map_err(|e| DebugError::Invalid(e.to_string()))?
-        };
+        let mut bytes = self.encode(address, text)?;
         let (mut replaced, mut count) = (0, 0);
         for old in self.disassemble(address, bytes.len()).await {
             if replaced >= bytes.len() {
@@ -1283,6 +1296,9 @@ impl Debugger {
 
     /// Runs a command typed by the user: `-mi-command` through MI, anything else as a gdb CLI command.
     pub async fn execute_user_command(&self, command: &str) -> Result<Option<String>> {
+        if ends_gdb(command) {
+            return Err(DebugError::Invalid("gdb would exit; to quit cutegdb, close its window".into()));
+        }
         if command.starts_with('-') {
             let r = self.gdb.execute(command).await?;
             Ok((!r.results.is_empty()).then(|| format!("{:?}", r.results)))
@@ -1995,6 +2011,20 @@ fn parse_number(value: &str) -> Option<u64> {
         })
 }
 
+/// Whether a command typed for gdb would make it exit: `quit` and its aliases and abbreviations,
+/// MI's `-gdb-exit`, or either wrapped in `-interpreter-exec`.
+fn ends_gdb(command: &str) -> bool {
+    let mut words = command.split_whitespace();
+    match words.next().map(str::to_ascii_lowercase).as_deref() {
+        Some("q" | "qui" | "quit" | "exi" | "exit" | "-gdb-exit") => true,
+        Some("-interpreter-exec") => {
+            let rest: Vec<&str> = words.skip(1).collect();
+            ends_gdb(rest.join(" ").trim_matches(|c: char| c == '"' || c.is_whitespace()))
+        }
+        _ => false,
+    }
+}
+
 /// Joins arguments for `-exec-arguments`, which gdb passes through a shell.
 fn shell_join(args: &[String]) -> String {
     args.iter()
@@ -2042,5 +2072,15 @@ mod tests {
     fn shell_quotes_arguments() {
         let args = ["loop".to_owned(), "a b".to_owned(), "it's".to_owned(), String::new()];
         assert_eq!(shell_join(&args), r#"loop 'a b' 'it'\''s' ''"#);
+    }
+
+    #[test]
+    fn commands_that_end_gdb_are_recognised() {
+        for command in ["q", "quit", "QUIT 1", "qui", "exit", "exi", "-gdb-exit", "-interpreter-exec console \"quit\""] {
+            assert!(ends_gdb(command), "{command}");
+        }
+        for command in ["queue-signal 2", "info registers", "-exec-continue", "-interpreter-exec console \"bt\"", ""] {
+            assert!(!ends_gdb(command), "{command}");
+        }
     }
 }

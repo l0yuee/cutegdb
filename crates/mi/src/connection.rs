@@ -73,6 +73,9 @@ fn default_gdb() -> String {
 struct Pending {
     token: u64,
     console: Vec<String>,
+    /// gdb's log stream (warnings and errors), held until the result so that an error is not
+    /// shown twice: once as this text and once as the error the caller reports.
+    log: Vec<String>,
     /// Stream output produced while this command runs is captured but not emitted as events.
     quiet: bool,
     tx: oneshot::Sender<MiResult>,
@@ -148,6 +151,9 @@ impl Gdb {
             "-gdb-set width 0",
             "-gdb-set height 0",
             "-gdb-set disassembly-flavor intel",
+            // Started from a terminal, gdb would colour its messages with escape codes and prefix
+            // errors with an emoji. TERM is left alone: the debuggee inherits it.
+            "-gdb-set style enabled off",
         ] {
             gdb.execute_quiet(cmd).await?;
         }
@@ -203,7 +209,7 @@ impl Gdb {
         let (tx, rx) = oneshot::channel();
         // Holding the stdin lock keeps queue order identical to write order.
         let mut stdin = self.stdin.lock().await;
-        self.pending.lock().unwrap().push_back(Pending { token, console: Vec::new(), quiet, tx });
+        self.pending.lock().unwrap().push_back(Pending { token, console: Vec::new(), log: Vec::new(), quiet, tx });
         let line = format!("{token}{}\n", cmd.trim());
         self.trace.line(">>", &line);
         stdin.write_all(line.as_bytes()).await?;
@@ -257,6 +263,13 @@ async fn read_stdout(
                 };
                 match waiting {
                     Some(p) => {
+                        let error = (class == ResultClass::Error).then(|| results.get_str("msg")).flatten();
+                        for text in p.log {
+                            // The caller reports the error itself.
+                            if error.is_none_or(|msg| text.trim_end() != msg.trim_end()) {
+                                let _ = ev.send(Event::Log(text));
+                            }
+                        }
                         let _ = p.tx.send(MiResult { class, results, console: p.console });
                     }
                     None => {
@@ -273,16 +286,23 @@ async fn read_stdout(
             }
             Ok(Record::Stream { kind, text }) => {
                 // gdb executes commands in order, so stream output belongs to the oldest pending one.
-                let quiet = match pending.lock().unwrap().front_mut() {
-                    Some(p) => {
-                        if kind == StreamKind::Console {
+                let emit = match pending.lock().unwrap().front_mut() {
+                    Some(p) => match kind {
+                        StreamKind::Console => {
                             p.console.push(text.clone());
+                            !p.quiet
                         }
-                        p.quiet
-                    }
-                    None => false,
+                        StreamKind::Log => {
+                            if !p.quiet {
+                                p.log.push(text.clone());
+                            }
+                            false
+                        }
+                        StreamKind::Target => !p.quiet,
+                    },
+                    None => true,
                 };
-                if !quiet {
+                if emit {
                     let _ = ev.send(match kind {
                         StreamKind::Console => Event::Console(text),
                         StreamKind::Target => Event::Target(text),
@@ -299,6 +319,9 @@ async fn read_stdout(
                     q.iter().position(|p| Some(p.token) == token).and_then(|pos| q.remove(pos))
                 };
                 if let Some(p) = waiting {
+                    for text in p.log {
+                        let _ = ev.send(Event::Log(text));
+                    }
                     let _ = p.tx.send(MiResult { class, results: Tuple::default(), console: p.console });
                 }
                 let _ = ev.send(Event::Raw(format!("unparsed gdb result: {line}")));

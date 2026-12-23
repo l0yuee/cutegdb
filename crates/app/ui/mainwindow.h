@@ -41,7 +41,7 @@ private:
     void askGotoExpression(int view);
     void onGotoRequested(int view, std::uint64_t address);
     void editBreakpoint(std::uint64_t address);
-    void assembleAt(std::uint64_t address, const QString& text);
+    void assembleAt(std::uint64_t address, const QString& text, int size);
     void editComment(std::uint64_t address);
     void editLabel(std::uint64_t address);
     void editBytes(std::uint64_t address, int size);
