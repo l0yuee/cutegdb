@@ -51,9 +51,12 @@ GDB。如果找不到 GDB，cutegdb 会说明如何安装。
 程序带有行号信息（用 `-g` 编译）时，**Source** 标签页显示当前所在的源代码行；按 F11 和 F10
 按源代码行单步，并停留在该标签页。**Notes** 标签页为每个程序保存自由书写的笔记。
 
-注释、标签和书签按可执行文件保存在 `~/.local/share/cutegdb/db/`
-（`$XDG_DATA_HOME/cutegdb/db/`）。如果某个文件无法读取（例如手动编辑出错），cutegdb 会把它
-重命名为 `….json.corrupt-<时间>` 并新建一个，因此其中的内容不会丢失；日志会说明它的去向。
+注释、标签、书签、断点和补丁按可执行文件保存在 `~/.local/share/cutegdb/db/`
+（`$XDG_DATA_HOME/cutegdb/db/`），文件名取自程序名及其 build id。再次打开该程序时，断点会在其
+模块加载后立即恢复，并保留条件与启用状态。补丁不会自动写入新进程：日志会说明有多少补丁待写入，
+补丁管理器（Ctrl+P）中的 **Reapply** 会在进程仍保留原始字节的位置写入它们。如果某个文件无法
+读取（例如手动编辑出错），cutegdb 会把它重命名为 `….json.corrupt-<时间>` 并新建一个，因此其中的
+内容不会丢失；日志会说明它的去向。由更新版本 cutegdb 写入的文件会原样保留，不会被覆盖。
 
 ## 3. 快捷键
 
@@ -76,10 +79,10 @@ cutegdb 采用 x64dbg 的默认快捷键，最常用的有：
 | G | 所选函数的控制流图 |
 | X | 查找对所选地址的引用 |
 | Ctrl+B | 查找字节模式（支持 `?` 通配）；搜索较久时按 F12 停止 |
-| Space | 在所选指令处汇编 |
+| Space | 在所选指令处汇编（数字为十六进制；在 AArch64 上，`adr`、`adrp`、`ldr` 及跳转的目标即显示的地址，`=` 字面量会被拒绝） |
 | ; | 添加注释 |
 | : | 添加标签 |
-| Ctrl+P | 补丁管理器：每个补丁一行；可还原所选补丁或全部补丁，还原前会确认 |
+| Ctrl+P | 补丁管理器：每个补丁一行；可还原所选补丁或全部补丁，还原前会确认；可重新写入上次运行的补丁，或导出打过补丁的可执行文件副本 |
 | Ctrl+Shift+F7 / Ctrl+Shift+F8 | 跟踪步入 / 步过（x64dbg：Ctrl+Alt+F7 / F8） |
 | Ctrl+C | 复制所选内容 |
 | Alt+B / Alt+K / Alt+M | 断点 / 调用栈 / 内存映射 |
@@ -106,6 +109,27 @@ F3）在命中之前会显示在断点标签页中。在命令栏中对尚未加
   算术命令可作用于寄存器和内存：`inc rax`、`add rax, 10`、`xor [rsp], ff`、`shl rcx, 2`，
   也可写成 `rax+=10`、`rax++`。写错的 x64dbg 命令会说明错在哪里以及用法
   （`bp nosuch` → `"nosuch": unknown identifier`），而不会交给 GDB。
+  常用命令：
+
+  | 命令 | 作用 |
+  |---|---|
+  | `g`、`run` / `pause` / `stop` | 运行 / 中断 / 结束进程 |
+  | `sti`、`sto`、`rtr`、`rtu`、`skip` | 步入、步过、执行到返回、执行到用户代码、跳过当前指令 |
+  | `bp`、`bc`、`bpe`、`bpd` `地址` | 设置、删除、启用、禁用断点 |
+  | `bph 地址[, r\|w\|x[, 大小]]` | 硬件断点或观察点 |
+  | `bpm 地址[, restore][, a\|r\|w\|x]` | 内存断点 |
+  | `bpcnd 地址, 条件` / `bplog 地址, "文本"` | 断点的条件 / 日志文本 |
+  | `cmt`、`lbl`、`bookmark` `地址[, 文本]` | 注释、标签、书签（`cmtc`、`lblc`、`bookmarkc` 删除它们） |
+  | `d 地址` / `dump 地址` | 在反汇编 / 转储中显示该地址 |
+  | `asm 地址, "指令"` | 在某地址处汇编 |
+  | `find`、`findall`、`findallmem` `起始, 模式` | 搜索字节 |
+  | `strref`、`ref 地址` | 字符串引用 / 对某地址的引用 |
+  | `ticnd`、`tocnd` `条件[, 次数]` | 步入 / 步过跟踪，直到条件成立 |
+  | `attach pid`、`init 路径` | 附加到进程（pid 为十六进制）/ 打开程序 |
+  | `rax=1`、`inc rax`、`add rax, 10`、`log "..."` | 修改寄存器和内存，写入日志 |
+  | `cls` | 清空日志 |
+
+  数字默认为十六进制，带点号的（`.123`）为十进制，因此 `attach 1234` 附加的是 pid 0x1234（4660）。
 - **原始 GDB** —— GDB 能识别的一切都会直接透传（`info registers`、
   `-data-evaluate-expression …` 等）。若某个 x64dbg 命令与 GDB 的缩写同名，则以 x64dbg 的含义为准，
   因此 GDB 的 `delete`、`disable` 和 `return` 必须写全（`d`、`dis` 和 `ret` 不会交给 GDB）。
@@ -208,7 +232,7 @@ IDA 插件** 通信——IDA 一侧无需安装任何额外东西，本地或远
 
 ### 同步内容
 
-- **调试器 → IDA** —— 每次暂停（单步、步入/步过、执行到返回、命中断点、跳转、跟踪结束……）
+- **调试器 → IDA** —— 每次暂停（单步、步入/步过、执行到返回、命中断点、跟踪结束……）
   都会把 IDA 光标移动到同一条指令并高亮当前行。由于 cutegdb 每个操作只在最终指令处上报一次
   暂停，IDA 不会在步过或执行到返回的中间步骤间闪烁。在 cutegdb 中设置的断点会在 IDA 中于其
   地址处标记（尽力而为的着色；ret-sync 没有专门的调试器→IDA 断点标记）。
@@ -266,9 +290,14 @@ cd examples && make
 ## 10. 测试
 
 ```sh
-cargo test -p cutegdb-mi -p cutegdb-core -p cutegdb-cmd   # 单元 + 集成（需要 gdb、gcc）
+cargo test --workspace                       # 单元 + 集成（需要 gdb、gcc）
 cargo clippy --workspace --all-targets
+cargo fmt --all -- --check
 ```
+
+需要未安装工具（交叉编译器、`qemu-aarch64`、`gdbserver`）的测试会跳过并打印提示。设置
+`CUTEGDB_REQUIRE_TOOLS=1` 时它们会失败；CI 任务（`.github/workflows/ci.yml`）设置了该变量，
+并在 Debian testing 上安装了全部工具。
 
 - **无界面冒烟测试**：`QT_QPA_PLATFORM=offscreen cargo run -- --smoke-test out.png <程序>`
   会打开程序、运行到入口断点并对 CPU 标签页截图。
@@ -280,3 +309,12 @@ cargo clippy --workspace --all-targets
 
 - **截图**：`scripts/screenshots.sh` 会通过在 `anti-vm/cpuid` 示例上启用插件来驱动 cutegdb，
   重新生成本文档中的图片。
+
+### 诊断
+
+- `CUTEGDB_MI_TRACE=目录` 会把收发的每一行 GDB/MI 连同时间戳写入 `目录/mi-<pid>-<n>.log`，
+  每个 GDB 会话一个文件。
+- `CUTEGDB_UI_LOG=1` 会把日志和界面操作打印到标准输出。
+- `CUTEGDB_GDB` 指定要运行的 GDB（见第 1 节）。
+- cutegdb 崩溃时，错误信息和回溯会追加到 `~/.local/state/cutegdb/crash.log`
+  （`$XDG_STATE_HOME/cutegdb/crash.log`）；报告问题时请附上该文件。

@@ -32,6 +32,9 @@ async fn assemble_patch_export_and_persistent_annotations() {
     assert!(s.dbg.set_label(main, "my_add").is_err(), "labels are unique");
     assert!(s.dbg.set_label(main, "two words").is_err());
     assert!(s.dbg.set_comment(0x10, "nowhere").is_err());
+    // Breakpoints are kept with them, conditions and all (this one never stops).
+    let breakpoint = s.dbg.set_breakpoint(add, false).await.unwrap();
+    s.dbg.set_translated_condition(breakpoint, "$rdi == 9", "rdi==9").await.unwrap();
 
     // Patch `mov esi, 3` in main to pass 5 instead: add(2, 5) = 7.
     let mut at = main;
@@ -66,7 +69,7 @@ async fn assemble_patch_export_and_persistent_annotations() {
 
     // The exported file carries the patch on its own.
     let exported = exe.with_file_name("anno_hello64.patched");
-    assert_eq!(s.dbg.export_patches(&exported).unwrap(), 1);
+    assert_eq!(s.dbg.export_patches(&exported).await.unwrap().written, 1);
     let run = Command::new(&exported).output().unwrap();
     assert_eq!((String::from_utf8_lossy(&run.stdout).trim(), run.status.code()), ("x=7", Some(2)));
 
@@ -77,6 +80,7 @@ async fn assemble_patch_export_and_persistent_annotations() {
     s.wait_output("x=7").await;
     assert!(s.logs.iter().any(|l| l.contains("exit code 0x2")), "{:#?}", s.logs);
     s.dbg.stop().await.ok();
+    s.dbg.flush_saves();
 
     // A new session finds the annotations, before and after the process maps the executable.
     let (dbg, _events) = Debugger::spawn(GdbOptions::default()).await.unwrap();
@@ -85,7 +89,17 @@ async fn assemble_patch_export_and_persistent_annotations() {
     assert_eq!(dbg.comment_at(static_add).as_deref(), Some("adds two numbers"));
     assert_eq!(dbg.label_at(static_add).as_deref(), Some("my_add"));
     assert!(dbg.is_bookmarked(static_add));
-    assert!(dbg.patches().is_empty(), "patches are not persisted");
+    assert!(dbg.patches().is_empty(), "a new process starts unpatched");
+    assert_eq!(dbg.saved_patch_count(), 1, "the patch is kept, to be written again");
+    dbg.start().await.unwrap();
+    let runtime_add = dbg.symbols().find("anno_hello64.add").unwrap();
+    let restored = dbg.breakpoint_at(runtime_add).expect("the saved breakpoint is set again");
+    assert_eq!(restored.condition_text.as_deref(), Some("rdi==9"));
+    assert_eq!(dbg.reapply_patches().await.unwrap(), (1, Vec::new()));
+    assert_eq!((dbg.patches().len(), dbg.saved_patch_count()), (1, 0));
+    dbg.flush_saves();
+    dbg.stop().await.ok();
+    drop(dbg);
     let files: Vec<_> = std::fs::read_dir(data_home.join("cutegdb/db")).unwrap().collect();
     assert_eq!(files.len(), 1);
 
@@ -102,6 +116,7 @@ async fn assemble_patch_export_and_persistent_annotations() {
     assert!(warning.contains("It was renamed to"), "{warning}");
     assert_eq!(s.dbg.comment_at(static_add), None);
     s.dbg.set_comment(static_add, "new comment").unwrap();
+    s.dbg.flush_saves();
     let mut files: Vec<_> = std::fs::read_dir(data_home.join("cutegdb/db")).unwrap().map(|f| f.unwrap().path()).collect();
     files.sort();
     assert_eq!(files.len(), 2, "{files:?}");

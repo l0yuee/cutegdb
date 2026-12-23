@@ -53,23 +53,57 @@ pub struct Patch {
     pub patched: u8,
 }
 
+/// A code breakpoint kept with the program's annotations, as x64dbg keeps them in its database.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedBreakpoint {
+    pub location: ModuleAddress,
+    #[serde(default)]
+    pub hardware: bool,
+    #[serde(default = "enabled")]
+    pub enabled: bool,
+    /// The condition as gdb evaluates it, and as the user wrote it.
+    #[serde(default)]
+    pub condition: String,
+    #[serde(default)]
+    pub condition_text: String,
+}
+
+fn enabled() -> bool {
+    true
+}
+
+/// The format written by this version. Files without a version are version 0, which differs only
+/// in lacking fields that default to empty.
+pub const DATABASE_VERSION: u32 = 1;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Database {
+    pub version: u32,
     pub comments: Vec<Annotation>,
     pub labels: Vec<Annotation>,
     pub bookmarks: Vec<ModuleAddress>,
+    /// Bytes the user changed and has not restored, whether or not the current process has them.
     pub patches: Vec<Patch>,
+    pub breakpoints: Vec<SavedBreakpoint>,
 }
 
 impl Database {
     /// Loads a database; a missing file is an empty database.
     pub fn load(path: &Path) -> io::Result<Database> {
-        match std::fs::read(path) {
-            Ok(data) => serde_json::from_slice(&data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Database::default()),
-            Err(e) => Err(e),
+        let database: Database = match std::fs::read(path) {
+            Ok(data) => serde_json::from_slice(&data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Database::default()),
+            Err(e) => return Err(e),
+        };
+        // Saving it would drop what this version does not know about.
+        if database.version > DATABASE_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("it was written by a newer cutegdb (format {})", database.version),
+            ));
         }
+        Ok(database)
     }
 
     /// Loads the database for a debugging session. Unlike `load`, a file that cannot be parsed
@@ -90,10 +124,15 @@ impl Database {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let data = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
-        let temporary = path.with_extension("json.tmp");
+        let mut current = self.clone();
+        current.version = DATABASE_VERSION;
+        let data = serde_json::to_vec_pretty(&current).map_err(io::Error::other)?;
+        // Two cutegdb windows on one program must not write the same temporary file.
+        let temporary = path.with_extension(format!("json.tmp.{}", std::process::id()));
         std::fs::write(&temporary, data)?;
-        std::fs::rename(temporary, path)
+        std::fs::rename(&temporary, path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&temporary);
+        })
     }
 
     pub fn comment(&self, location: &ModuleAddress) -> Option<&str> {
@@ -166,6 +205,85 @@ fn set(list: &mut Vec<Annotation>, location: ModuleAddress, text: &str) {
     }
 }
 
+enum SaveRequest {
+    Save(PathBuf, Database),
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+/// Writes databases on a thread of its own, so that neither the window nor the debugger's async
+/// workers wait for the disk; changes queued meanwhile are written once.
+pub(crate) struct Saver {
+    requests: Option<std::sync::mpsc::Sender<SaveRequest>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Saver {
+    /// `report` is told about files that could not be written.
+    pub(crate) fn new(report: impl Fn(String) + Send + 'static) -> Saver {
+        let (requests, queue) = std::sync::mpsc::channel::<SaveRequest>();
+        let thread = std::thread::Builder::new()
+            .name("cutegdb-db".into())
+            .spawn(move || {
+                while let Ok(first) = queue.recv() {
+                    let mut latest: Vec<(PathBuf, Database)> = Vec::new();
+                    let mut flushes = Vec::new();
+                    let mut next = Some(first);
+                    while let Some(request) = next.take().or_else(|| queue.try_recv().ok()) {
+                        match request {
+                            SaveRequest::Save(path, database) => match latest.iter_mut().find(|(p, _)| *p == path) {
+                                Some(slot) => slot.1 = database,
+                                None => latest.push((path, database)),
+                            },
+                            SaveRequest::Flush(done) => flushes.push(done),
+                        }
+                    }
+                    for (path, database) in latest {
+                        if let Err(e) = database.save(&path) {
+                            report(format!("Failed to save database {}: {e}", path.display()));
+                        }
+                    }
+                    for done in flushes {
+                        let _ = done.send(());
+                    }
+                }
+            })
+            .ok();
+        Saver { requests: Some(requests), thread }
+    }
+
+    pub(crate) fn save(&self, path: PathBuf, database: Database) {
+        match (&self.requests, &self.thread) {
+            (Some(requests), Some(_)) => {
+                let _ = requests.send(SaveRequest::Save(path, database));
+            }
+            // No thread could be started: write here.
+            _ => {
+                let _ = database.save(&path);
+            }
+        }
+    }
+
+    /// Waits until everything asked for so far is written, or `timeout` has passed.
+    pub(crate) fn flush(&self, timeout: std::time::Duration) {
+        let (done, finished) = std::sync::mpsc::channel();
+        if let Some(requests) = &self.requests
+            && requests.send(SaveRequest::Flush(done)).is_ok()
+        {
+            let _ = finished.recv_timeout(timeout);
+        }
+    }
+}
+
+impl Drop for Saver {
+    fn drop(&mut self) {
+        // Closing the queue ends the thread once it has written what was asked for.
+        self.requests.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// Renames `path` to `<path>.corrupt-<unix time>`, never replacing an earlier backup.
 fn move_aside(path: &Path) -> io::Result<PathBuf> {
     let time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -192,20 +310,47 @@ fn move_aside(path: &Path) -> io::Result<PathBuf> {
 /// Where the database of `executable` lives: `$XDG_DATA_HOME/cutegdb/db/<name>-<build id>.json`
 /// (falling back to a hash of the path for binaries without a build id).
 pub fn database_path(executable: &Path) -> PathBuf {
+    let data = std::fs::read(executable).ok();
+    database_path_of(executable, data.as_deref())
+}
+
+/// `database_path` for an executable whose contents were already read.
+pub fn database_path_of(executable: &Path, data: Option<&[u8]>) -> PathBuf {
     let data_home = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
         .unwrap_or_else(std::env::temp_dir);
-    let name = executable.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "unknown".into());
-    let build_id = std::fs::read(executable)
-        .ok()
-        .and_then(|data| object::File::parse(&*data).ok()?.build_id().ok().flatten().map(hex));
-    let id = build_id.unwrap_or_else(|| {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        executable.hash(&mut hasher);
-        format!("path{:016x}", hasher.finish())
+    let name = file_name(executable);
+    // FNV-1a of the path: unlike the standard library's hasher it is the same in every build.
+    let id = build_id(data).unwrap_or_else(|| {
+        let hash = executable
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, &b| (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+        format!("path{hash:016x}")
     });
     data_home.join("cutegdb/db").join(format!("{name}-{id}.json"))
+}
+
+/// Where earlier versions kept the database of an executable without a build id: named with the
+/// standard library's hasher, whose results may change from one Rust version to the next.
+pub fn legacy_database_path(executable: &Path, data: Option<&[u8]>) -> Option<PathBuf> {
+    if build_id(data).is_some() {
+        return None;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    executable.hash(&mut hasher);
+    let current = database_path_of(executable, data);
+    Some(current.with_file_name(format!("{}-path{:016x}.json", file_name(executable), hasher.finish())))
+}
+
+fn file_name(executable: &Path) -> String {
+    executable.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "unknown".into())
+}
+
+fn build_id(data: Option<&[u8]>) -> Option<String> {
+    data.and_then(|data| object::File::parse(data).ok()?.build_id().ok().flatten().map(hex))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -224,26 +369,44 @@ pub fn file_offset(file_data: &[u8], rva: u64) -> Option<u64> {
     })
 }
 
-/// Writes a copy of `executable` with the patches of `module` applied; returns how many bytes changed.
-pub fn export_patched_file(executable: &Path, module: &str, patches: &[Patch], output: &Path) -> io::Result<usize> {
+/// What `export_patched_file` wrote, and the patched bytes it could not write, with why.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ExportReport {
+    pub written: usize,
+    pub skipped: Vec<String>,
+}
+
+/// Writes a copy of `executable` with the patches of `module` applied. A byte the file can't hold
+/// (`.bss`, another module) is reported instead of failing the whole export.
+pub fn export_patched_file(executable: &Path, module: &str, patches: &[Patch], output: &Path) -> io::Result<ExportReport> {
     let mut data = std::fs::read(executable)?;
-    let mut applied = 0;
-    for patch in patches.iter().filter(|p| p.location.module == module) {
-        let offset = file_offset(&data, patch.location.rva).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, format!("{}+{:X} is not backed by the file", module, patch.location.rva))
-        })?;
+    let mut report = ExportReport::default();
+    for patch in patches {
+        let place = format!("{}+{:X}", patch.location.module, patch.location.rva);
+        if patch.location.module != module {
+            report.skipped.push(format!("{place}: in another module"));
+            continue;
+        }
+        let Some(offset) = file_offset(&data, patch.location.rva) else {
+            report.skipped.push(format!("{place}: not stored in the file (.bss or a gap)"));
+            continue;
+        };
         // A truncated file can declare segments past its end.
-        let byte = data.get_mut(offset as usize).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, format!("{}+{:X} is past the end of the file", module, patch.location.rva))
-        })?;
+        let Some(byte) = data.get_mut(offset as usize) else {
+            report.skipped.push(format!("{place}: past the end of the file"));
+            continue;
+        };
         *byte = patch.patched;
-        applied += 1;
+        report.written += 1;
+    }
+    if report.written == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "no patched byte is stored in the executable file"));
     }
     std::fs::write(output, data)?;
     // The copy must be as runnable as the original (but never setuid).
     let mode = std::fs::metadata(executable)?.permissions().mode() & 0o777;
     std::fs::set_permissions(output, std::fs::Permissions::from_mode(mode))?;
-    Ok(applied)
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -298,9 +461,26 @@ mod tests {
         db.set_label(at(0x1149), "my_add");
         db.toggle_bookmark(at(0x115d));
         db.record_patch(at(0x1150), 0x01, 0x29);
+        db.breakpoints.push(SavedBreakpoint {
+            location: at(0x1153),
+            hardware: true,
+            enabled: false,
+            condition: "$rax == 1".into(),
+            condition_text: "rax==1".into(),
+        });
         db.save(&path).unwrap();
-        assert_eq!(Database::load(&path).unwrap(), db);
-        assert!(!path.with_extension("json.tmp").exists());
+        let loaded = Database::load(&path).unwrap();
+        assert_eq!(loaded.version, DATABASE_VERSION);
+        assert_eq!(Database { version: 0, ..loaded }, db);
+        assert!(std::fs::read_dir(dir.join("nested")).unwrap().count() == 1, "no temporary file is left");
+
+        // A file from a newer cutegdb is not read, so it is never saved over.
+        std::fs::write(&path, br#"{ "version": 99, "comments": [] }"#).unwrap();
+        assert_eq!(Database::load(&path).unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert!(matches!(Database::open(&path).1, Some(OpenProblem::Kept(_))));
+        // Files from before versions were written are version 0.
+        std::fs::write(&path, br#"{ "comments": [] }"#).unwrap();
+        assert_eq!(Database::load(&path).unwrap().version, 0);
 
         std::fs::write(&path, b"{ not json").unwrap();
         assert_eq!(Database::load(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
@@ -349,5 +529,11 @@ mod tests {
         assert!(name.ends_with(".json") && path.parent().unwrap().ends_with("cutegdb/db"));
         let missing = database_path(Path::new("/nonexistent/prog"));
         assert!(missing.file_name().unwrap().to_string_lossy().starts_with("prog-path"));
+        // The same name in every build: an FNV-1a hash of the path.
+        assert_eq!(missing.file_name().unwrap(), "prog-path6457e9e5a416d9ae.json");
+        let legacy = legacy_database_path(Path::new("/nonexistent/prog"), None).unwrap();
+        assert!(legacy.file_name().unwrap().to_string_lossy().starts_with("prog-path"));
+        assert_eq!(legacy.parent(), missing.parent());
+        assert!(legacy_database_path(&exe, std::fs::read(&exe).ok().as_deref()).is_none(), "named by build id");
     }
 }

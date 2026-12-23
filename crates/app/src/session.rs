@@ -210,6 +210,8 @@ pub mod qobject {
         edge_labels: Vec<String>,
         /// Set on every block when part of the function could not be decoded.
         truncated: bool,
+        /// Set with `truncated` while code it needs is still being read from the debuggee.
+        loading: bool,
     }
 
     /// A built-in countermeasure plugin; category is 0 for anti-anti-debug, 1 for anti-anti-VM.
@@ -386,6 +388,15 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "exportPatches"]
         fn export_patches(self: Pin<&mut Self>, path: &QString);
+
+        /// Patched bytes from an earlier process or session that the current one doesn't have.
+        #[cxx_name = "savedPatchCount"]
+        fn saved_patch_count(self: &Self) -> i32;
+
+        /// Writes them where the process still has the original bytes.
+        #[qinvokable]
+        #[cxx_name = "reapplyPatches"]
+        fn reapply_patches(self: Pin<&mut Self>);
 
         #[cxx_name = "commentAt"]
         fn comment_at(self: &Self, address: u64) -> QString;
@@ -812,11 +823,12 @@ fn kind_code(kind: InsnKind) -> u8 {
     }
 }
 
+#[derive(Clone)]
 struct SessionResolver {
     arch: Arch,
     symbols: Arc<SymbolTable>,
     /// User labels with their current addresses.
-    labels: Vec<(String, u64)>,
+    labels: Arc<Vec<(String, u64)>>,
 }
 
 impl SessionResolver {
@@ -828,7 +840,7 @@ impl SessionResolver {
             .iter()
             .filter_map(|label| Some((label.text.clone(), label.location.resolve(&symbols)?)))
             .collect();
-        Self { arch: debugger.arch().unwrap_or(Arch::X86_64), symbols, labels }
+        Self { arch: debugger.arch().unwrap_or(Arch::X86_64), symbols, labels: Arc::new(labels) }
     }
 }
 
@@ -1196,6 +1208,7 @@ impl qobject::DebugSession {
             // Never keep the window open for a gdb that does not answer.
             let _ = tokio::time::timeout(Duration::from_secs(10), debugger.shutdown()).await;
         });
+        debugger.flush_saves();
     }
 
     fn toggle_breakpoint(self: Pin<&mut Self>, address: u64) {
@@ -1798,8 +1811,29 @@ impl qobject::DebugSession {
         let path = path.to_string();
         let thread = self.qt_thread();
         self.spawn_action(move |d| async move {
-            let changed = d.export_patches(Path::new(&path))?;
-            log_later(&thread, format!("{changed} patched byte(s) written to {path}"));
+            let report = d.export_patches(Path::new(&path)).await?;
+            let mut message = format!("{} patched byte(s) written to {path}", report.written);
+            if !report.skipped.is_empty() {
+                message += &format!("; {} not written: {}", report.skipped.len(), report.skipped.join(", "));
+            }
+            log_later(&thread, message);
+            Ok(())
+        });
+    }
+
+    fn saved_patch_count(&self) -> i32 {
+        self.rust().debugger.as_ref().map_or(0, |d| d.saved_patch_count() as i32)
+    }
+
+    fn reapply_patches(self: Pin<&mut Self>) {
+        let thread = self.qt_thread();
+        self.spawn_action(move |d| async move {
+            let (written, problems) = d.reapply_patches().await?;
+            let mut message = format!("Reapplied {written} patched byte(s)");
+            if !problems.is_empty() {
+                message += &format!("; {} not: {}", problems.len(), problems.join(", "));
+            }
+            log_later(&thread, message);
             Ok(())
         });
     }
@@ -1954,7 +1988,7 @@ impl qobject::DebugSession {
         let path = path.to_string();
         let thread = self.qt_thread();
         self.spawn_action(move |d| async move {
-            let count = d.export_trace(Path::new(&path))?;
+            let count = d.export_trace(Path::new(&path)).await?;
             log_later(&thread, format!("{count} trace entries written to {path}"));
             Ok(())
         });
@@ -1990,6 +2024,7 @@ impl qobject::DebugSession {
                 GraphBlock {
                     start: block.start,
                     truncated: graph.truncated,
+                    loading: graph.truncated && !self.rust().fetching.locked().is_empty(),
                     text: lines.join("\n"),
                     edge_targets: block.edges.iter().map(|(target, _)| *target).collect(),
                     edge_labels: block
@@ -2475,6 +2510,16 @@ async fn run_script_steps(
         }
         (line, message)
     };
+    // Built again only when the symbols or labels changed.
+    let mut resolver: Option<(Arc<SymbolTable>, Arc<Database>, SessionResolver)> = None;
+    let mut current_resolver = || {
+        let (symbols, database) = (debugger.symbols(), debugger.database());
+        let fresh = resolver.as_ref().is_some_and(|(s, d, _)| Arc::ptr_eq(s, &symbols) && Arc::ptr_eq(d, &database));
+        if !fresh {
+            resolver = Some((symbols, database, SessionResolver::new(debugger)));
+        }
+        resolver.as_ref().map(|(_, _, r)| r.clone()).expect("just built")
+    };
     loop {
         if abort.load(Ordering::SeqCst) {
             log_later(thread, "Script aborted");
@@ -2500,7 +2545,7 @@ async fn run_script_steps(
             }
             ScriptStep::Command { line, text } => {
                 let _ = thread.queue(move |obj| obj.script_state_changed(line as i32, true));
-                let resolver = SessionResolver::new(debugger);
+                let resolver = current_resolver();
                 let command = parse_command(&text, &resolver);
                 match run_command(debugger, &resolver, command, thread, references).await {
                     Ok(Some(message)) => log_later(thread, message),
@@ -2510,7 +2555,7 @@ async fn run_script_steps(
                 wait_until_stopped(debugger, abort).await;
             }
             ScriptStep::Compare { line, left, right } => {
-                let resolver = SessionResolver::new(debugger);
+                let resolver = current_resolver();
                 let left = evaluate(debugger, &resolver, &left).await.map_err(|e| failed(line, e))?;
                 let right = evaluate(debugger, &resolver, &right).await.map_err(|e| failed(line, e))?;
                 if let Some(loaded) = script.locked().as_mut() {
@@ -2525,12 +2570,11 @@ async fn run_script_steps(
 }
 
 /// Scripts continue once a resumed debuggee has stopped again or exited, however long it runs.
+/// A line that didn't resume it goes on at once: sleeping after each one made a script of ten
+/// thousand steps spend minutes asleep.
 async fn wait_until_stopped(debugger: &Debugger, abort: &AtomicBool) {
-    loop {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        if debugger.state() != DebugState::Running || abort.load(Ordering::SeqCst) {
-            return;
-        }
+    while debugger.state() == DebugState::Running && !abort.load(Ordering::SeqCst) {
+        debugger.wait_for_stop(Duration::from_millis(100)).await;
     }
 }
 

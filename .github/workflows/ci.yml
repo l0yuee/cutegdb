@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    # gdb needs ptrace, and turns off address randomization with personality().
+    container:
+      image: debian:testing
+      options: --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
+    env:
+      CARGO_TERM_COLOR: always
+      # A test whose tool is missing fails instead of passing silently.
+      CUTEGDB_REQUIRE_TOOLS: "1"
+    steps:
+      - name: Install the toolchain and the debugging tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential pkg-config lld \
+            qt6-base-dev qt6-base-dev-tools qmake6 \
+            gdb gdb-multiarch gdbserver python3 \
+            gcc-i686-linux-gnu gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu qemu-user
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --component clippy,rustfmt
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@v2
+      - name: Formatting
+        run: cargo fmt --all -- --check
+      - name: Lint
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Python plugin sources
+        run: python3 -m py_compile crates/core/src/plugins.py crates/core/src/arm.py scripts/xkey.py
+      - name: Tests
+        run: cargo test --workspace --no-fail-fast
+      - name: Headless smoke test
+        run: |
+          cargo build
+          QT_QPA_PLATFORM=offscreen target/debug/cutegdb --smoke-test smoke.png /bin/true | tee smoke.txt
+          grep -q "SMOKE OK" smoke.txt

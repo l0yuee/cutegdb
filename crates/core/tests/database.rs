@@ -33,12 +33,19 @@ fn patches_land_at_the_right_file_offsets() {
         Patch { location: ModuleAddress { module: "libc".into(), rva: 0 }, original: 0, patched: 1 },
     ];
     let output = exe.with_file_name("db_hello64.patched");
-    assert_eq!(export_patched_file(&exe, "db_hello64", &patches, &output).unwrap(), 2);
+    let report = export_patched_file(&exe, "db_hello64", &patches, &output).unwrap();
+    assert_eq!(report.written, 2);
+    assert_eq!(report.skipped, ["libc+0: in another module"]);
     let patched = std::fs::read(&output).unwrap();
     assert_eq!((patched[add_offset], patched[main_offset + 1]), (0xc3, 0x90));
     let changed = data.iter().zip(&patched).filter(|(a, b)| a != b).count();
     assert_eq!(changed, 2);
 
-    let bad = [Patch { location: at(rva_of("counter")), original: 0, patched: 1 }];
-    assert!(export_patched_file(&exe, "db_hello64", &bad, &output).is_err());
+    // A byte in .bss is reported rather than failing the export; with nothing else, there is
+    // nothing to write.
+    let bss = Patch { location: at(rva_of("counter")), original: 0, patched: 1 };
+    let report = export_patched_file(&exe, "db_hello64", &[patches[0].clone(), bss.clone()], &output).unwrap();
+    assert_eq!(report.written, 1);
+    assert!(report.skipped[0].contains("not stored in the file"), "{report:?}");
+    assert!(export_patched_file(&exe, "db_hello64", &[bss], &output).is_err());
 }

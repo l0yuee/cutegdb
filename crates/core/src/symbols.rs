@@ -512,10 +512,15 @@ impl SymbolTable {
     /// Symbols for an executable at its link-time addresses (before it runs, or without /proc).
     pub fn from_executable(path: &Path) -> SymbolTable {
         let Ok(data) = std::fs::read(path) else { return SymbolTable::default() };
-        let Ok(file) = object::File::parse(&*data) else { return SymbolTable::default() };
+        SymbolTable::from_executable_image(path, &data)
+    }
+
+    /// `from_executable` for a file already read.
+    pub fn from_executable_image(path: &Path, data: &[u8]) -> SymbolTable {
+        let Ok(file) = object::File::parse(data) else { return SymbolTable::default() };
         let base = file.segments().map(|s| s.address()).min().unwrap_or(0) & PAGE_MASK;
         let end = file.segments().map(|s| s.address() + s.size()).max().unwrap_or(0);
-        let module = Module::load(&path.to_string_lossy(), base, end);
+        let module = Module::from_image(&path.to_string_lossy(), data, base, end);
         SymbolTable { modules: vec![Arc::new(module)] }
     }
 

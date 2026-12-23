@@ -45,7 +45,7 @@ async fn conditional_trace_records_instructions() {
     assert_eq!(s.dbg.trace_entries().len(), 2);
 
     let path = exe.with_file_name("trace_hello64.trace.txt");
-    assert_eq!(s.dbg.export_trace(&path).unwrap(), 2);
+    assert_eq!(s.dbg.export_trace(&path).await.unwrap(), 2);
     let text = std::fs::read_to_string(&path).unwrap();
     assert_eq!(text.lines().count(), 2);
     assert_eq!(text.lines().next().unwrap().matches(" | ").count(), 3);

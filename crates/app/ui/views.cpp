@@ -558,9 +558,10 @@ void GraphView::rebuild()
         text->setPos(rects[int(i)].topLeft() + QPointF(padding, padding) - rect->pos());
     }
     if (blocks[0].truncated) {
-        auto* note = m_scene->addSimpleText(
-            tr("Part of this function was not decoded (too large, or its code could not be read). Dashed arrows "
-               "lead to code outside the graph; double-click one to follow it."),
+        auto* note = m_scene->addSimpleText(blocks[0].loading
+                ? tr("Reading the rest of this function from the debuggee...")
+                : tr("Part of this function was not decoded (too large, or its code could not be read). Dashed "
+                     "arrows lead to code outside the graph; double-click one to follow it."),
             font);
         note->setBrush(theme::Text);
         note->setPos(m_scene->itemsBoundingRect().left(), m_scene->itemsBoundingRect().top() - metrics.height() * 2);

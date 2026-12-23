@@ -1,8 +1,8 @@
 # cutegdb
 
 一个用 Rust 编写、仿照 [x64dbg](https://x64dbg.com/) 的 **GDB** 图形前端。它保留了
-x64dbg 的界面布局、快捷键与操作逻辑，底层通过 GDB/MI 驱动，因此 GDB 能调试的目标它都能
-调试；此外还内置了面向恶意软件分析人员的**反反调试与反反虚拟机**对抗功能。
+x64dbg 的界面布局、快捷键与操作逻辑，底层通过 GDB/MI 驱动，用于调试 Linux 上的 x86-64、
+x86 与 AArch64 程序；此外还内置了面向恶意软件分析人员的**反反调试与反反虚拟机**对抗功能。
 
 📖 [English](README.md) · [使用文档](docs/usage.zh-CN.md)（[English](docs/usage.md)）
 
@@ -19,11 +19,11 @@ x64dbg 的界面布局、快捷键与操作逻辑，底层通过 GDB/MI 驱动�
 - **完整的调试能力** —— 软件/硬件断点、观察点（watchpoint）、条件断点与日志断点、调用栈、
   线程、内存映射、信号、符号、句柄。
 - **补丁与标注** —— 内联汇编、字节编辑、补丁管理器，以及保存在按二进制文件区分的数据库中的
-  注释、标签与书签。
+  注释、标签、书签、断点与补丁。
 - **搜索与分析** —— 模式（支持通配符）与字符串搜索、交叉引用、字符串引用。
 - **跟踪、图与脚本** —— 带中断条件的指令跟踪、控制流图（G）、x64dbg 风格的脚本解释器，
   以及通过 GDB 内嵌解释器运行的 Python。
-- **广泛的目标支持** —— x86-64 与 x86 ELF、ARM/AArch64，以及经由 `gdbserver`/QEMU 的
+- **目标支持** —— x86-64 与 x86 ELF、AArch64（64 位 ARM），以及经由 `gdbserver`/QEMU 的
   远程目标。
 - **双模式命令栏** —— 输入 x64dbg 命令（翻译为 GDB）或原始 GDB 命令；下拉框可切换到
   Python 单行执行。
@@ -63,7 +63,7 @@ x64dbg 的界面布局、快捷键与操作逻辑，底层通过 GDB/MI 驱动�
 它使用 [ret-sync](https://github.com/bootleg/ret-sync) 协议，因此直接驱动 **官方 ret-sync
 IDA 插件**——IDA 一侧无需安装任何额外东西。
 
-- **调试器 → IDA** —— cutegdb 每次暂停（单步、步入/步过、执行到返回、命中断点、跳转、跟踪
+- **调试器 → IDA** —— cutegdb 每次暂停（单步、步入/步过、执行到返回、命中断点、跟踪
   结束……）时，IDA 都会跳转到同一条指令并高亮。步过或执行到返回只在最终指令处同步一次，因此
   IDA 不会在中间步骤间闪烁。在 cutegdb 中设置的断点也会在 IDA 中标记。
 - **IDA → 调试器** —— ret-sync 在 IDA 中的快捷键可反向驱动 cutegdb：步过（F10）、步入
@@ -101,7 +101,19 @@ cargo run --release -- --smoke-test out.png prog  # 无界面截图（offscreen�
 ```
 
 `cargo build` 会通过 `cxx-qt-build` 自行编译精简的 C++ Qt Widgets 层，无需单独的 CMake
-步骤。若 `qmake6` 不在 `PATH` 中，请在 `.cargo/config.toml` 的 `QMAKE` 指向它。
+步骤。它使用 `/usr/bin/qmake6`（在 `.cargo/config.toml` 中设置）；如需使用其他 qmake，请在
+环境变量中设置 `QMAKE`。需要 Rust 1.88 或更新版本。
+
+为当前用户安装并添加菜单项：
+
+```sh
+cargo build --release
+install -Dm755 target/release/cutegdb ~/.local/bin/cutegdb
+install -Dm644 packaging/cutegdb.desktop ~/.local/share/applications/cutegdb.desktop
+install -Dm644 packaging/cutegdb.svg ~/.local/share/icons/hicolor/scalable/apps/cutegdb.svg
+```
+
+`THIRD-PARTY-NOTICES.md` 列出了编译进程序的库及其许可证。
 
 ## 快速上手：击败一次检测
 
@@ -116,13 +128,16 @@ cargo run --release -- examples/build/anti-vm/cpuid
 ## 测试
 
 ```sh
-cargo test -p cutegdb-mi -p cutegdb-core -p cutegdb-cmd   # 单元 + 集成测试
+cargo test --workspace                                    # 单元 + 集成测试
 cargo clippy --workspace --all-targets                    # lint
+cargo fmt --all -- --check                                # 代码格式
 QT_QPA_PLATFORM=offscreen cargo run -- --smoke-test /tmp/s.png examples/build/anti-vm/cpuid
 scripts/x11-test.sh                                        # 真实 GUI 工作流（X11）
 ```
 
-反虚拟机测试假定宿主本身是虚拟机来宾；在裸机上会自动跳过（并打印提示）。
+反虚拟机测试假定宿主本身是虚拟机来宾；在裸机上会自动跳过（并打印提示）。需要未安装工具的测试
+也会跳过，除非设置了 `CUTEGDB_REQUIRE_TOOLS=1`（CI 任务 `.github/workflows/ci.yml` 即如此设置），
+此时这些测试会失败。
 
 ## 项目结构
 

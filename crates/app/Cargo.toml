@@ -2,6 +2,7 @@
 name = "cutegdb"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 cutegdb-mi = { path = "../mi" }

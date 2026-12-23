@@ -68,11 +68,17 @@ The **Source** tab shows the current line when the program has line information
 (built with `-g`); F11 and F10 step one source line and stay on that tab. The
 **Notes** tab keeps free text for each program.
 
-Comments, labels and bookmarks are saved per executable in
-`~/.local/share/cutegdb/db/` (`$XDG_DATA_HOME/cutegdb/db/`). If one of these files
-can't be read, for example after a hand edit, cutegdb renames it to
+Comments, labels, bookmarks, breakpoints and patches are saved per executable in
+`~/.local/share/cutegdb/db/` (`$XDG_DATA_HOME/cutegdb/db/`), in a file named
+after the program and its build id. Breakpoints come back when the program is
+opened again, as soon as their module is loaded, with their conditions and
+enabled state. Patches are not written into a new process by themselves: the
+log says how many are waiting, and **Reapply** in the patch manager (Ctrl+P)
+writes them where the process still has the original bytes. If one of these
+files can't be read, for example after a hand edit, cutegdb renames it to
 `….json.corrupt-<time>` and starts a new one, so its contents are not lost; the
-log says where it went.
+log says where it went. A file written by a newer cutegdb is left alone and
+nothing is saved over it.
 
 ## 3. Keyboard shortcuts
 
@@ -95,10 +101,10 @@ cutegdb uses x64dbg's default keybindings. The most common:
 | G | Function graph of the selection |
 | X | Find references to the selected address |
 | Ctrl+B | Find pattern (bytes, with `?` wildcards); F12 stops a long search |
-| Space | Assemble at the selected instruction |
+| Space | Assemble at the selected instruction (numbers are hex; on AArch64 the targets of `adr`, `adrp`, `ldr` and branches are the addresses shown, and `=` literals are refused) |
 | ; | Set a comment |
 | : | Set a label |
-| Ctrl+P | Patch manager: one row per patch; restore the selected ones or all, after a confirmation |
+| Ctrl+P | Patch manager: one row per patch; restore the selected ones or all, after a confirmation; reapply patches from an earlier run; export a patched copy of the executable |
 | Ctrl+Shift+F7 / Ctrl+Shift+F8 | Trace into / over (x64dbg: Ctrl+Alt+F7 / F8) |
 | Ctrl+C | Copy the selection |
 | Alt+B / Alt+K / Alt+M | Breakpoints / Call stack / Memory map |
@@ -131,6 +137,28 @@ chooses **Default** or **Python**.
   `add rax, 10`, `xor [rsp], ff`, `shl rcx, 2`, as do `rax+=10` and `rax++`.
   An x64dbg command that is mistyped reports what is wrong and how it is used
   (`bp nosuch` → `"nosuch": unknown identifier`), rather than going to GDB.
+  The common commands:
+
+  | Command | Does |
+  |---|---|
+  | `g`, `run` / `pause` / `stop` | run / break in / end the process |
+  | `sti`, `sto`, `rtr`, `rtu`, `skip` | step into, step over, run to return, run to user code, skip the instruction |
+  | `bp`, `bc`, `bpe`, `bpd` `address` | set, delete, enable, disable a breakpoint |
+  | `bph address[, r\|w\|x[, size]]` | hardware breakpoint or watchpoint |
+  | `bpm address[, restore][, a\|r\|w\|x]` | memory breakpoint |
+  | `bpcnd address, condition` / `bplog address, "text"` | condition / log text of a breakpoint |
+  | `cmt`, `lbl`, `bookmark` `address[, text]` | comment, label, bookmark (`cmtc`, `lblc`, `bookmarkc` remove them) |
+  | `d address` / `dump address` | show the address in the disassembly / the dump |
+  | `asm address, "instruction"` | assemble at an address |
+  | `find`, `findall`, `findallmem` `start, pattern` | search for bytes |
+  | `strref`, `ref address` | string references / references to an address |
+  | `ticnd`, `tocnd` `condition[, count]` | trace into / over until the condition holds |
+  | `attach pid`, `init path` | attach to a process (the pid is hex) / open a program |
+  | `rax=1`, `inc rax`, `add rax, 10`, `log "..."` | change registers and memory, write to the log |
+  | `cls` | clear the log |
+
+  Numbers are hex unless written with a dot (`.123`), so `attach 1234` attaches
+  to pid 0x1234 (4660).
 - **Raw GDB** — anything GDB understands passes straight through (`info
   registers`, `-data-evaluate-expression …`, etc.). Where an x64dbg command has
   the same name as a GDB abbreviation, the x64dbg meaning wins, so GDB's
@@ -264,7 +292,7 @@ IDA.
 ### What syncs
 
 - **Debugger → IDA** — every pause (single-step, step over/into, run-to-return,
-  a breakpoint hit, *goto*, the end of a trace, …) moves IDA's cursor to the same
+  a breakpoint hit, the end of a trace, …) moves IDA's cursor to the same
   instruction and highlights the line. Because cutegdb reports one pause per
   action — at the final instruction — IDA does not flicker through the
   intermediate steps of a synthesized step-over or run-to-return. Breakpoints set
@@ -331,9 +359,15 @@ for the full table.
 ## 10. Testing
 
 ```sh
-cargo test -p cutegdb-mi -p cutegdb-core -p cutegdb-cmd   # unit + integration (needs gdb, gcc)
+cargo test --workspace                       # unit + integration (needs gdb, gcc)
 cargo clippy --workspace --all-targets
+cargo fmt --all -- --check
 ```
+
+Tests that need a tool that isn't installed (a cross compiler, `qemu-aarch64`,
+`gdbserver`) skip themselves with a message. With `CUTEGDB_REQUIRE_TOOLS=1` they
+fail instead; the CI job (`.github/workflows/ci.yml`) sets it and installs every
+tool on Debian testing.
 
 - **Headless smoke test**: `QT_QPA_PLATFORM=offscreen cargo run -- --smoke-test out.png <prog>`
   opens the program, runs to the entry breakpoint and screenshots the CPU tab.
@@ -347,3 +381,13 @@ hypervisor guest; on bare metal they skip with a message.
 
 - **Screenshots**: `scripts/screenshots.sh` regenerates the images in this guide
   by driving cutegdb on the `anti-vm/cpuid` example with the plugin enabled.
+
+### Diagnostics
+
+- `CUTEGDB_MI_TRACE=DIRECTORY` writes every GDB/MI line sent and received, with
+  timestamps, to `DIRECTORY/mi-<pid>-<n>.log`, one file per GDB session.
+- `CUTEGDB_UI_LOG=1` prints the log and the UI actions to standard output.
+- `CUTEGDB_GDB` chooses the GDB to run (see section 1).
+- If cutegdb crashes, the message and a backtrace are appended to
+  `~/.local/state/cutegdb/crash.log` (`$XDG_STATE_HOME/cutegdb/crash.log`);
+  please attach it to a bug report.

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=cutegdb
+GenericName=Debugger
+Comment=x64dbg-style graphical debugger on top of GDB
+Exec=cutegdb %f
+Icon=cutegdb
+Terminal=false
+Categories=Development;Debugger;
+Keywords=gdb;debugger;disassembler;reverse engineering;
+MimeType=application/x-executable;application/x-sharedlib;

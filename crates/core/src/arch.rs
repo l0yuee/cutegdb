@@ -22,9 +22,12 @@ impl Arch {
 
     /// Reads the architecture from an ELF header.
     pub fn of_file(path: &Path) -> Option<Arch> {
+        Arch::of_image(&std::fs::read(path).ok()?)
+    }
+
+    pub fn of_image(data: &[u8]) -> Option<Arch> {
         use object::Object;
-        let data = std::fs::read(path).ok()?;
-        match object::File::parse(&*data).ok()?.architecture() {
+        match object::File::parse(data).ok()?.architecture() {
             object::Architecture::X86_64 => Some(Arch::X86_64),
             object::Architecture::I386 => Some(Arch::X86),
             object::Architecture::Aarch64 => Some(Arch::AArch64),

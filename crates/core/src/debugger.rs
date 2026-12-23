@@ -8,7 +8,10 @@ use crate::registers::{RegValue, Register, parse_value};
 use crate::assembler::assemble;
 use crate::breakpoints::{Breakpoint, BreakpointKind, WatchAccess, parse_breakpoint, parse_breakpoint_table};
 use crate::ida_sync::{IdaRequest, RetSyncClient, RetSyncConfig};
-use crate::database::{Database, ModuleAddress, OpenProblem, Patch, database_path, export_patched_file};
+use crate::database::{
+    Database, ExportReport, ModuleAddress, OpenProblem, Patch, SavedBreakpoint, Saver, database_path_of, export_patched_file,
+    legacy_database_path,
+};
 use crate::disasm::Reference;
 use crate::format::display_operands;
 use crate::search::{Pattern, StringReference, referenced_string};
@@ -153,6 +156,14 @@ struct Inner {
     // Shared with the views, which read it for every row they draw; a change copies it.
     database: Arc<Database>,
     database_path: Option<PathBuf>,
+    /// Patches the user made in an earlier process or session that this process doesn't have;
+    /// `database.patches` are the ones it has.
+    saved_patches: Vec<Patch>,
+    /// Breakpoints from the database not set yet, because their module isn't loaded.
+    pending_breakpoints: Vec<SavedBreakpoint>,
+    /// The breakpoints last written to the database, so that a hit count changing doesn't
+    /// rewrite it.
+    written_breakpoints: Vec<SavedBreakpoint>,
     /// Code references per module (path, base); cleared whenever code may have changed.
     reference_cache: HashMap<(String, u64), CachedReferences>,
     /// Instructions recorded by the last trace.
@@ -223,6 +234,7 @@ pub struct Debugger {
     tty: InferiorTty,
     /// ret-sync client that mirrors pauses to IDA Pro (the "IDA Pro sync" plugin).
     ida_sync: Arc<RetSyncClient>,
+    saver: Saver,
 }
 
 impl Inner {
@@ -273,10 +285,16 @@ impl Debugger {
             lifecycle: tokio::sync::Mutex::new(()),
             tty,
             ida_sync,
+            saver: Saver::new({
+                let events = events.clone();
+                move |message| {
+                    let _ = events.send(DebugEvent::Log(message));
+                }
+            }),
         });
         supervise(tokio::spawn(event_loop(Arc::downgrade(&debugger), mi_events)), "gdb's messages", events.clone());
         // Carry out what IDA asks for (steps, breakpoints, ...) like the same actions in the UI.
-        tokio::spawn({
+        let ida_requests = tokio::spawn({
             let weak = Arc::downgrade(&debugger);
             async move {
                 while let Some(request) = ida_inbound.recv().await {
@@ -285,7 +303,8 @@ impl Debugger {
                 }
             }
         });
-        tokio::spawn({
+        supervise(ida_requests, "IDA Pro's requests", events.clone());
+        let ida_messages = tokio::spawn({
             let weak = Arc::downgrade(&debugger);
             async move {
                 while let Some(message) = ida_status.recv().await {
@@ -294,6 +313,7 @@ impl Debugger {
                 }
             }
         });
+        supervise(ida_messages, "IDA Pro sync messages", events.clone());
         let output_events = events.clone();
         let output = tokio::spawn(async move {
             let events = output_events;
@@ -457,18 +477,42 @@ impl Debugger {
         self.gdb.execute_quiet(&format!("-exec-arguments {}", shell_join(args))).await?;
         self.inner.locked().program_args = args.to_vec();
         self.gdb.execute_quiet("-break-delete").await?;
-        let database_file = database_path(&path);
-        let (database, database_problem) = Database::open(&database_file);
-        let symbols = SymbolTable::from_executable(&path);
+        // Reading and parsing the file is no work for the async workers, and one read is enough.
+        let (database_file, database, database_problem, symbols, arch) = {
+            let file = path.clone();
+            tokio::task::spawn_blocking(move || {
+                let data = std::fs::read(&file).ok();
+                let database_file = database_path_of(&file, data.as_deref());
+                if !database_file.exists()
+                    && let Some(legacy) = legacy_database_path(&file, data.as_deref())
+                    && legacy.exists()
+                {
+                    let _ = std::fs::rename(&legacy, &database_file);
+                }
+                let (database, problem) = Database::open(&database_file);
+                let symbols = match &data {
+                    Some(data) => SymbolTable::from_executable_image(&file, data),
+                    None => SymbolTable::default(),
+                };
+                let arch = data.as_deref().and_then(Arch::of_image);
+                (database_file, database, problem, symbols, arch)
+            })
+            .await
+            .map_err(|e| DebugError::Invalid(format!("reading {}: {e}", path.display())))?
+        };
         {
             let mut inner = self.inner.locked();
+            let mut database = database;
+            // Patches in the file are from an earlier process; this one starts unpatched.
+            inner.saved_patches = std::mem::take(&mut database.patches);
+            inner.pending_breakpoints = database.breakpoints.clone();
+            inner.written_breakpoints = database.breakpoints.clone();
             inner.database = Arc::new(database);
-            Arc::make_mut(&mut inner.database).patches.clear();
             inner.reference_cache.clear();
             // A file that could not be read or moved aside is never saved over.
             inner.database_path =
                 (!matches!(database_problem, Some(OpenProblem::Kept(_)))).then(|| database_file.clone());
-            inner.arch = Arch::of_file(&path);
+            inner.arch = arch;
             inner.executable = Some(path.clone());
             inner.register_names.clear();
             inner.last_values.clear();
@@ -520,8 +564,14 @@ impl Debugger {
         {
             let mut inner = self.inner.locked();
             inner.expect_system_breakpoint = true;
-            // A new process starts from the unmodified file.
-            Arc::make_mut(&mut inner.database).patches.clear();
+            // A new process starts from the unmodified file. Its patches are kept, to be written
+            // again with Reapply.
+            let applied = std::mem::take(&mut Arc::make_mut(&mut inner.database).patches);
+            for patch in applied {
+                inner.saved_patches.retain(|p| p.location != patch.location);
+                inner.saved_patches.push(patch);
+            }
+            inner.saved_patches.sort_by(|a, b| a.location.cmp(&b.location));
             inner.reference_cache.clear();
         }
         self.emit(DebugEvent::AnnotationsChanged);
@@ -533,6 +583,12 @@ impl Debugger {
         }
         self.log(format!("Process started: {}", path.display()));
         let _ = tokio::time::timeout(Duration::from_secs(10), stops.changed()).await;
+        let saved = self.inner.locked().saved_patches.len();
+        if saved > 0 {
+            self.log(format!(
+                "{saved} patched byte(s) from an earlier run are not in this process; Patches (Ctrl+P) → Reapply writes them."
+            ));
+        }
         Ok(())
     }
 
@@ -818,6 +874,12 @@ impl Debugger {
         result
     }
 
+    /// Returns at the next stop, exit or state change, or after `timeout`.
+    pub async fn wait_for_stop(&self, timeout: Duration) {
+        let mut stops = self.stops.subscribe();
+        let _ = tokio::time::timeout(timeout, stops.changed()).await;
+    }
+
     /// Steps the current or last trace has taken; more than it keeps past `MAX_TRACE_ENTRIES`.
     pub fn trace_steps(&self) -> usize {
         self.inner.locked().trace_steps
@@ -828,7 +890,7 @@ impl Debugger {
     }
 
     /// Writes the last trace as text, one instruction per line; returns the number of entries.
-    pub fn export_trace(&self, path: &Path) -> Result<usize> {
+    pub async fn export_trace(&self, path: &Path) -> Result<usize> {
         use std::fmt::Write as _;
         let (entries, arch) = {
             let inner = self.inner.locked();
@@ -847,7 +909,11 @@ impl Debugger {
                 changes.join(" ")
             );
         }
-        std::fs::write(path, text).map_err(|e| DebugError::Invalid(format!("{}: {}", path.display(), io_message(&e))))?;
+        let file = path.to_owned();
+        tokio::task::spawn_blocking(move || std::fs::write(&file, text))
+            .await
+            .map_err(|e| DebugError::Invalid(e.to_string()))?
+            .map_err(|e| DebugError::Invalid(format!("{}: {}", path.display(), io_message(&e))))?;
         Ok(entries.len())
     }
 
@@ -1397,16 +1463,27 @@ impl Debugger {
             .ok_or_else(|| DebugError::Invalid(format!("memory at {} is not readable", self.format_address(address))))?;
         let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         self.gdb.execute_quiet(&format!("-data-write-memory-bytes 0x{address:x} {hex}")).await?;
-        {
+        let patched = {
             let mut inner = self.inner.locked();
             inner.memory.write(address, bytes);
             inner.reference_cache.clear();
             let symbols = inner.symbols.clone();
+            let mut patched = false;
             for (i, (&new, &old)) in bytes.iter().zip(&original).enumerate() {
                 if let Some(location) = ModuleAddress::from_address(&symbols, address + i as u64) {
+                    // The same byte again changes nothing.
+                    if new == old {
+                        continue;
+                    }
                     Arc::make_mut(&mut inner.database).record_patch(location, old, new);
+                    patched = true;
                 }
             }
+            patched
+        };
+        // Patches are kept with the program, to be written again in a later process.
+        if patched {
+            self.write_database();
         }
         self.emit(DebugEvent::MemoryWritten);
         self.emit(DebugEvent::AnnotationsChanged);
@@ -1422,11 +1499,21 @@ impl Debugger {
             .map_err(|e| DebugError::Invalid(e.to_string()))
     }
 
+    /// `encode`, with GNU as run on a blocking thread rather than an async worker.
+    async fn encode_blocking(&self, address: u64, text: &str) -> Result<Vec<u8>> {
+        let arch = self.arch().ok_or_else(|| DebugError::Invalid("no executable loaded".into()))?;
+        let (symbols, database, text) = (self.symbols(), self.inner.locked().database.clone(), text.to_owned());
+        tokio::task::spawn_blocking(move || assemble(arch, &text, address, &|name| resolve_name(&symbols, &database, name)))
+            .await
+            .map_err(|e| DebugError::Invalid(e.to_string()))?
+            .map_err(|e| DebugError::Invalid(e.to_string()))
+    }
+
     /// Assembles `text` at `address` (x64dbg: Space) and writes it; returns the number of bytes written.
     /// With `fill_nops`, the code is padded with NOPs to the end of the last instruction it overwrites.
     pub async fn assemble_at(&self, address: u64, text: &str, fill_nops: bool) -> Result<usize> {
         let arch = self.arch().ok_or_else(|| DebugError::Invalid("no executable loaded".into()))?;
-        let mut bytes = self.encode(address, text)?;
+        let mut bytes = self.encode_blocking(address, text).await?;
         let (mut replaced, mut count) = (0, 0);
         for old in self.disassemble(address, bytes.len()).await {
             if replaced >= bytes.len() {
@@ -1700,8 +1787,9 @@ impl Debugger {
         Ok(originals.len())
     }
 
-    /// Saves a copy of the executable with this session's patches applied; returns the bytes changed.
-    pub fn export_patches(&self, output: &Path) -> Result<usize> {
+    /// Saves a copy of the executable with this process's patches applied; reports the bytes
+    /// written and those the file can't hold.
+    pub async fn export_patches(&self, output: &Path) -> Result<ExportReport> {
         let (executable, module, patches) = {
             let inner = self.inner.locked();
             let executable = inner.executable.clone().ok_or_else(|| DebugError::Invalid("no executable loaded".into()))?;
@@ -1720,7 +1808,70 @@ impl Debugger {
             let module = module.name.clone();
             (executable, module, inner.database.patches.clone())
         };
-        export_patched_file(&executable, &module, &patches, output).map_err(|e| DebugError::Invalid(e.to_string()))
+        if patches.is_empty() {
+            return Err(DebugError::Invalid("this process has no patches".into()));
+        }
+        let output = output.to_owned();
+        tokio::task::spawn_blocking(move || export_patched_file(&executable, &module, &patches, &output))
+            .await
+            .map_err(|e| DebugError::Invalid(e.to_string()))?
+            .map_err(|e| DebugError::Invalid(e.to_string()))
+    }
+
+    /// Patched bytes from an earlier process or session that this process doesn't have.
+    pub fn saved_patch_count(&self) -> usize {
+        self.inner.locked().saved_patches.len()
+    }
+
+    /// Writes the saved patches into this process where its bytes are still the originals.
+    /// Returns how many bytes now hold their patch, and why the others don't.
+    pub async fn reapply_patches(&self) -> Result<(usize, Vec<String>)> {
+        self.require_paused()?;
+        let (saved, symbols) = {
+            let inner = self.inner.locked();
+            (inner.saved_patches.clone(), inner.symbols.clone())
+        };
+        let mut remaining = Vec::new();
+        let mut problems = Vec::new();
+        let mut writes: Vec<(u64, u8)> = Vec::new();
+        let mut present = 0;
+        for patch in saved {
+            let place = format!("{}+{:X}", patch.location.module, patch.location.rva);
+            let Some(address) = patch.location.resolve(&symbols) else {
+                problems.push(format!("{place}: {} is not loaded", patch.location.module));
+                remaining.push(patch);
+                continue;
+            };
+            match self.read_memory(address, 1).await.first().copied().flatten() {
+                Some(byte) if byte == patch.original => writes.push((address, patch.patched)),
+                Some(byte) if byte == patch.patched => {
+                    Arc::make_mut(&mut self.inner.locked().database).record_patch(patch.location, patch.original, patch.patched);
+                    present += 1;
+                }
+                Some(byte) => {
+                    problems.push(format!("{place} holds {byte:02X}, not the original {:02X}", patch.original));
+                    remaining.push(patch);
+                }
+                None => {
+                    problems.push(format!("{place} can't be read"));
+                    remaining.push(patch);
+                }
+            }
+        }
+        writes.sort_unstable();
+        let mut at = 0;
+        while at < writes.len() {
+            let start = writes[at].0;
+            let mut bytes = vec![writes[at].1];
+            while at + bytes.len() < writes.len() && writes[at + bytes.len()].0 == start + bytes.len() as u64 {
+                bytes.push(writes[at + bytes.len()].1);
+            }
+            self.write_memory(start, &bytes).await?;
+            at += bytes.len();
+        }
+        self.inner.locked().saved_patches = remaining;
+        self.save_database();
+        Ok((writes.len() + present, problems))
     }
 
     pub fn comment_at(&self, address: u64) -> Option<String> {
@@ -1798,18 +1949,107 @@ impl Debugger {
     }
 
     fn save_database(&self) {
-        let (mut database, path) = {
-            let inner = self.inner.locked();
-            (Database::clone(&inner.database), inner.database_path.clone())
-        };
-        // Patches describe the running process and are not persisted.
-        database.patches.clear();
-        if let Some(path) = path
-            && let Err(e) = database.save(&path)
-        {
-            self.log(format!("Failed to save database {}: {e}", path.display()));
-        }
+        self.write_database();
         self.emit(DebugEvent::AnnotationsChanged);
+    }
+
+    /// Hands the database to the saver: annotations, the patches whether or not this process has
+    /// them, and the breakpoints.
+    fn write_database(&self) {
+        let breakpoints = self.breakpoints_to_save();
+        let (mut database, path) = {
+            let mut inner = self.inner.locked();
+            inner.written_breakpoints = breakpoints.clone();
+            let mut database = Database::clone(&inner.database);
+            for patch in &inner.saved_patches {
+                if !database.patches.iter().any(|p| p.location == patch.location) {
+                    database.patches.push(patch.clone());
+                }
+            }
+            (database, inner.database_path.clone())
+        };
+        database.patches.sort_by(|a, b| a.location.cmp(&b.location));
+        database.breakpoints = breakpoints;
+        if let Some(path) = path {
+            self.saver.save(path, database);
+        }
+    }
+
+    /// Code breakpoints by module and offset, with those from the database still waiting for
+    /// their module.
+    fn breakpoints_to_save(&self) -> Vec<SavedBreakpoint> {
+        let list = self.breakpoint_list();
+        let inner = self.inner.locked();
+        let mut saved: Vec<SavedBreakpoint> = list
+            .iter()
+            .filter(|b| b.is_code() && !b.temporary)
+            .filter_map(|b| {
+                Some(SavedBreakpoint {
+                    location: ModuleAddress::from_address(&inner.symbols, b.address?)?,
+                    hardware: b.kind == BreakpointKind::Hardware,
+                    enabled: b.enabled,
+                    condition: b.condition.clone().unwrap_or_default(),
+                    condition_text: b.condition_text.clone().unwrap_or_default(),
+                })
+            })
+            .collect();
+        for pending in &inner.pending_breakpoints {
+            if !saved.iter().any(|s| s.location == pending.location) {
+                saved.push(pending.clone());
+            }
+        }
+        saved.sort_by(|a, b| a.location.cmp(&b.location));
+        saved
+    }
+
+    /// Saves the breakpoints if they differ from what the database has.
+    fn save_breakpoints_if_changed(&self) {
+        if self.inner.locked().database_path.is_none() {
+            return;
+        }
+        let breakpoints = self.breakpoints_to_save();
+        if breakpoints != self.inner.locked().written_breakpoints {
+            self.write_database();
+        }
+    }
+
+    /// Sets the breakpoints from the database whose module is loaded now.
+    async fn restore_saved_breakpoints(&self) {
+        let (pending, symbols) = {
+            let inner = self.inner.locked();
+            (inner.pending_breakpoints.clone(), inner.symbols.clone())
+        };
+        let mut restored = 0;
+        for saved in pending {
+            let Some(address) = saved.location.resolve(&symbols) else { continue };
+            self.inner.locked().pending_breakpoints.retain(|p| p.location != saved.location);
+            if self.breakpoint_at(address).is_some() {
+                continue;
+            }
+            let number = match self.set_breakpoint(address, saved.hardware).await {
+                Ok(number) => number,
+                Err(e) => {
+                    self.log(format!("The saved breakpoint at {} could not be set: {e}", self.format_address(address)));
+                    continue;
+                }
+            };
+            if !saved.condition.is_empty() {
+                let text = if saved.condition_text.is_empty() { &saved.condition } else { &saved.condition_text };
+                let _ = self.set_translated_condition(number, &saved.condition, text).await;
+            }
+            if !saved.enabled {
+                let _ = self.set_breakpoint_enabled(number, false).await;
+            }
+            restored += 1;
+        }
+        if restored > 0 {
+            self.log(format!("{restored} breakpoint(s) saved with the program were set again"));
+        }
+    }
+
+    /// Writes what is waiting to be saved; for the window closing.
+    pub fn flush_saves(&self) {
+        self.saver.flush(Duration::from_secs(3));
     }
 
     pub async fn disassemble(&self, address: u64, count: usize) -> Vec<Instruction> {
@@ -1968,6 +2208,9 @@ impl Debugger {
     }
 
     fn emit(&self, event: DebugEvent) {
+        if matches!(event, DebugEvent::BreakpointsChanged) {
+            self.save_breakpoints_if_changed();
+        }
         // Mirror every user-visible pause to IDA. This is the single choke point
         // for the coalesced final-PC pause, so step loops sync once, not per step.
         if let DebugEvent::Paused(snapshot) = &event
@@ -2394,6 +2637,7 @@ impl Debugger {
         if refresh_symbols {
             self.refresh_symbols().await;
             self.enable_mapped_breakpoints(stop == StopReason::EntryBreakpoint).await;
+            self.restore_saved_breakpoints().await;
         }
         let thread_id = results.get_str("thread-id").and_then(|t| t.parse().ok());
         let registers = self.fetch_registers(thread_id).await.unwrap_or_default();
@@ -2578,7 +2822,8 @@ impl Debugger {
             .find_map(|name| module.symbols().iter().find(|s| s.name == name).cloned())?;
         let runtime = self.evaluate(&format!("(unsigned long)&{}", probe.name)).await.ok()?;
         let bias = runtime.wrapping_sub(probe.address);
-        let relocated = Module::load(&module.path, module.base.wrapping_add(bias), module.end.wrapping_add(bias));
+        let (path, base, end) = (module.path.clone(), module.base.wrapping_add(bias), module.end.wrapping_add(bias));
+        let relocated = tokio::task::spawn_blocking(move || Module::load(&path, base, end)).await.ok()?;
         Some(SymbolTable::from_modules(vec![relocated]))
     }
 

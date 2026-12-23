@@ -185,7 +185,7 @@ async fn pause_restart_and_stop() {
 #[tokio::test(flavor = "multi_thread")]
 async fn x86_32_target() {
     let Some(exe) = fixture("core_hello32", "i686-linux-gnu-gcc") else {
-        eprintln!("i686-linux-gnu-gcc not installed; skipping");
+        common::skip("i686-linux-gnu-gcc not installed");
         return;
     };
     let mut s = Session::open(&exe, &[]).await;

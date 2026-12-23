@@ -75,7 +75,7 @@ async fn symbols_hold_up_against_self_mappings_devices_aliases_and_rebuilds() {
     assert!(executable.deleted);
     assert!(executable.symbols().is_empty(), "the new file's symbols would be at the wrong addresses");
     assert_eq!(s.dbg.comment_at(checkpoint).as_deref(), Some("kept across the rebuild"));
-    let error = s.dbg.export_patches(&exe.with_file_name("core_selfmap_patched")).unwrap_err().to_string();
+    let error = s.dbg.export_patches(&exe.with_file_name("core_selfmap_patched")).await.unwrap_err().to_string();
     assert!(error.contains("replaced on disk"), "{error}");
 
     s.dbg.run().await.unwrap();

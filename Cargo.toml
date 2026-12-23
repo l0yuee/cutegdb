@@ -5,7 +5,14 @@ members = ["crates/mi", "crates/core", "crates/cmd", "crates/app"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+# let-chains, and the cxx crates, need 1.88.
+rust-version = "1.88"
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["process", "io-util", "sync", "rt-multi-thread", "macros", "time", "net"] }
 thiserror = "2"
+
+[profile.release]
+lto = "thin"
+# Function names stay, so that a crash report's backtrace can be read.
+strip = "debuginfo"

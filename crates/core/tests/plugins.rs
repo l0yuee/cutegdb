@@ -9,7 +9,7 @@ use cutegdb_core::{DebugEvent, DebugState};
 #[tokio::test]
 async fn framework_installs_and_reports_activity() {
     let Some(exe) = fixture("hello_plugins", "hello.c", "gcc", &[]) else {
-        eprintln!("gcc not installed; skipping");
+        common::skip("gcc not installed");
         return;
     };
     let mut session = Session::open(&exe, &[]).await;
@@ -61,7 +61,10 @@ async fn output_with(exe: &std::path::Path, plugins: &[&str]) -> Vec<String> {
 #[tokio::test]
 async fn instruction_operands_are_not_mistaken_for_instructions() {
     // The directory also covers module paths with spaces, which the instruction scan has to read.
-    let Some(built) = fixture("opcodes", "opcodes.c", "gcc", &[]) else { return };
+    let Some(built) = fixture("opcodes", "opcodes.c", "gcc", &[]) else {
+        common::skip("gcc not installed");
+        return;
+    };
     let dir = built.with_file_name("with a space");
     std::fs::create_dir_all(&dir).unwrap();
     let exe = dir.join("opcodes");
@@ -75,7 +78,10 @@ async fn instruction_operands_are_not_mistaken_for_instructions() {
 
 #[tokio::test]
 async fn reused_descriptors_are_read_unmodified() {
-    let Some(exe) = fixture("fdreuse", "fdreuse.c", "gcc", &[]) else { return };
+    let Some(exe) = fixture("fdreuse", "fdreuse.c", "gcc", &[]) else {
+        common::skip("gcc not installed");
+        return;
+    };
     for plugins in [&[][..], &["swbp_cloak"]] {
         assert_eq!(output_with(&exe, plugins).await, ["same descriptor: 1", "ELF magic: 1"], "{plugins:?}");
     }

@@ -23,7 +23,12 @@ pub fn assemble(arch: Arch, text: &str, address: u64, resolve: &dyn Fn(&str) -> 
         .split([';', '\n'])
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| prepare_statement(arch, s, address, resolve))
+        .enumerate()
+        .map(|(index, s)| match arch {
+            // Every AArch64 instruction is 4 bytes, so each statement's address is known.
+            Arch::AArch64 => prepare_aarch64(s, address, address.wrapping_add(4 * index as u64), resolve),
+            _ => prepare_statement(arch, s, address, resolve),
+        })
         .collect::<Result<_, _>>()?;
     if statements.is_empty() {
         return Err(AsmError::Invalid("nothing to assemble".into()));
@@ -60,6 +65,12 @@ pub fn assemble(arch: Arch, text: &str, address: u64, resolve: &dyn Fn(&str) -> 
             return Err(AsmError::Invalid("unresolved symbol".into()));
         }
         let bytes = text_section.data().map_err(|e| AsmError::Tool(e.to_string()))?.to_vec();
+        // GAS can turn one statement into more (a literal pool, a far branch veneer); the
+        // addresses computed for the statements after it would be wrong, and the rest
+        // overwrites code nobody asked to change.
+        if arch == Arch::AArch64 && bytes.len() != 4 * statements.len() {
+            return Err(AsmError::Invalid("each statement must be a single instruction".into()));
+        }
         if bytes.is_empty() { Err(AsmError::Invalid("no code produced".into())) } else { Ok(bytes) }
     })();
     let _ = std::fs::remove_dir_all(&dir);
@@ -202,6 +213,91 @@ pub fn resolve_address(text: &str, resolve: &dyn Fn(&str) -> Option<u64>) -> Opt
         let (base, offset) = (single(text[..at].trim())?, number(text[at + 1..].trim())?);
         Some(if text[at..].starts_with('+') { base.wrapping_add(offset) } else { base.wrapping_sub(offset) })
     })
+}
+
+/// An AArch64 statement for GAS. `start` is where the code goes, `pc` where this statement goes.
+/// Immediates are hex like everywhere else in cutegdb (`#10` is 0x10), and the targets that the
+/// disassembly shows as addresses (`adr x0, #0x4008`, `ldr x1, #0x4010`, `adrp x2, #0x5000`)
+/// mean those addresses rather than offsets.
+fn prepare_aarch64(statement: &str, start: u64, pc: u64, resolve: &dyn Fn(&str) -> Option<u64>) -> Result<String, AsmError> {
+    let checked = prepare_statement(Arch::AArch64, statement, start, resolve)?;
+    let (mnemonic, operands) = match statement.split_once(char::is_whitespace) {
+        Some((m, o)) => (m.to_ascii_lowercase(), o.trim()),
+        None => (statement.to_ascii_lowercase(), ""),
+    };
+    if operands.contains('=') {
+        return Err(AsmError::Invalid("`=` literals need a literal pool, which cutegdb does not place; load the value with mov/movk".into()));
+    }
+    if rewrite_branch_target(Arch::AArch64, &mnemonic, operands, start, resolve).is_some() {
+        return Ok(checked);
+    }
+    let (first, target) = match operands.rsplit_once(',') {
+        Some((first, target)) => (first.trim(), target.trim()),
+        None => ("", operands),
+    };
+    let address = || resolve_address(target.trim_start_matches('#'), resolve);
+    match mnemonic.as_str() {
+        "adrp" => {
+            let target = address().ok_or_else(|| AsmError::Invalid(format!("unknown address {target}")))?;
+            let register = aarch64_x_register(first).ok_or_else(|| AsmError::Invalid(format!("adrp needs an X register, not {first}")))?;
+            let pages = (target >> 12).wrapping_sub(pc >> 12) as i64;
+            if !(-(1 << 20)..1 << 20).contains(&pages) {
+                return Err(AsmError::Invalid(format!("0x{target:x} is out of adrp's reach")));
+            }
+            let imm = pages as u64 & 0x1f_ffff;
+            let word = 0x9000_0000 | ((imm & 3) << 29) | ((imm >> 2) << 5) | register;
+            return Ok(format!(".inst 0x{word:08x}"));
+        }
+        "adr" | "ldr" | "ldrsw" | "prfm" if !target.contains(['[', ']']) && !first.is_empty() => {
+            if let Some(target) = address() {
+                return Ok(format!("{mnemonic} {first}, {}", from_start(target, start)));
+            }
+        }
+        _ => {}
+    }
+    Ok(format!("{mnemonic} {}", hex_immediates(operands)))
+}
+
+/// `x0`..`x30` and `xzr` as their register number.
+fn aarch64_x_register(name: &str) -> Option<u64> {
+    let name = name.trim().to_ascii_lowercase();
+    if name == "xzr" {
+        return Some(31);
+    }
+    let number: u64 = name.strip_prefix('x')?.parse().ok()?;
+    (number <= 30).then_some(number)
+}
+
+/// `#10` → `#0x10`: AArch64 immediates follow the rest of cutegdb, where numbers are hex.
+/// Shift amounts (`lsl #12`) stay decimal, as the disassembly shows them; so do floating-point
+/// immediates (`#1.5`) and numbers already written `0x...`.
+fn hex_immediates(operands: &str) -> String {
+    const SHIFTS: [&str; 13] =
+        ["lsl", "lsr", "asr", "ror", "msl", "uxtb", "uxth", "uxtw", "uxtx", "sxtb", "sxth", "sxtw", "sxtx"];
+    let mut out = String::with_capacity(operands.len() + 8);
+    let mut rest = operands;
+    while let Some(hash) = rest.find('#') {
+        out.push_str(&rest[..=hash]);
+        let before = rest[..hash].trim_end().to_ascii_lowercase();
+        rest = &rest[hash + 1..];
+        if SHIFTS.iter().any(|shift| before.ends_with(shift)) {
+            continue;
+        }
+        if let Some(stripped) = rest.strip_prefix('-') {
+            out.push('-');
+            rest = stripped;
+        }
+        let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_')).unwrap_or(rest.len());
+        let word = &rest[..end];
+        let is_hex = !word.is_empty() && word.chars().all(|c| c.is_ascii_hexdigit()) && word.starts_with(|c: char| c.is_ascii_digit());
+        if is_hex && !word.starts_with("0x") {
+            out.push_str("0x");
+        }
+        out.push_str(word);
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// `address` relative to the start of the assembled code, which GAS can compute with.
@@ -380,6 +476,54 @@ mod tests {
         assert_eq!(asm(Arch::AArch64, "ret", 0).unwrap(), [0xc0, 0x03, 0x5f, 0xd6]);
         assert_eq!(asm(Arch::AArch64, "bl #0x4000", 0x4000).unwrap(), [0x00, 0x00, 0x00, 0x94]);
         assert_eq!(asm(Arch::AArch64, "b 0x4008", 0x4000).unwrap(), [0x02, 0x00, 0x00, 0x14]);
+    }
+
+    /// The displayed text of an AArch64 instruction assembles back to it, and pc-relative
+    /// operands are taken as the addresses the disassembly shows.
+    #[test]
+    fn aarch64_displayed_instructions_assemble_back() {
+        use crate::disasm::Disassembler;
+        let d = Disassembler::new(Arch::AArch64).unwrap();
+        let at = 0x40_1004;
+        for text in [
+            "adr x0, #0x401010",
+            "adr x3, #0x400ff8",
+            "adrp x2, #0x405000",
+            "adrp x1, #0x3ff000",
+            "ldr x1, #0x401010",
+            "ldr w5, #0x401000",
+            "ldrsw x4, #0x401020",
+            "mov x0, #0x10",
+            "add x1, x2, #0xc, lsl #12",
+            "ldr x0, [sp, #0x18]",
+            "movk x0, #0x1234, lsl #32",
+            "ubfx x0, x1, #0x14, #0xc",
+            "add x0, x1, w2, sxtw #2",
+            "ccmp x0, #0xc, #4, eq",
+            "svc #0x80",
+            "tbz w0, #0x1f, #0x401010",
+            "mov v0.b[0xc], w1",
+        ] {
+            let bytes = asm(Arch::AArch64, text, at).unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert_eq!(bytes.len(), 4, "{text}");
+            let insn = d.disassemble(&bytes, at, 1).remove(0);
+            let shown = format!("{} {}", insn.mnemonic, insn.operands);
+            assert_eq!(shown, text, "{bytes:02x?}");
+        }
+        // Immediates are hex, as everywhere else.
+        assert_eq!(asm(Arch::AArch64, "mov x0, #10", 0).unwrap(), asm(Arch::AArch64, "mov x0, #0x10", 0).unwrap());
+        assert_eq!(asm(Arch::AArch64, "fmov d0, #1.5", 0).unwrap(), [0x00, 0x10, 0x6f, 0x1e]);
+        // Several statements each know their own address.
+        let two = asm(Arch::AArch64, "nop; adrp x0, #0x5000", 0x4ffc).unwrap();
+        let second = d.disassemble(&two[4..], 0x5000, 1).remove(0);
+        assert_eq!(format!("{} {}", second.mnemonic, second.operands), "adrp x0, #0x5000");
+    }
+
+    #[test]
+    fn aarch64_literal_pools_are_refused() {
+        assert!(asm(Arch::AArch64, "ldr x0, =0x1234", 0).unwrap_err().to_string().contains("literal"));
+        assert!(asm(Arch::AArch64, "adrp x0, #0x100000000000", 0).is_err(), "out of reach");
+        assert!(asm(Arch::AArch64, "adrp w0, #0x1000", 0).is_err());
     }
 
     #[test]

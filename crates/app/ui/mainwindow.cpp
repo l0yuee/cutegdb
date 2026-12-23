@@ -146,7 +146,17 @@ MainWindow::MainWindow(QWidget* parent)
     m_session->start();
 }
 
-MainWindow::~MainWindow() = default;
+MainWindow::~MainWindow()
+{
+    // The views keep a pointer to the session, a child created before them, which QObject would
+    // delete first. The widgets go first, then the session.
+    m_session->disconnect(this);
+    const QList<QWidget*> widgets = findChildren<QWidget*>(Qt::FindDirectChildrenOnly);
+    for (QWidget* widget : widgets) {
+        m_session->disconnect(widget);
+        delete widget;
+    }
+}
 
 void MainWindow::createTabs()
 {
@@ -1168,7 +1178,9 @@ void MainWindow::closeEvent(QCloseEvent* event)
     settings.setValue(QStringLiteral("window/state"), saveState());
     settings.setValue(QStringLiteral("cpu/layout"), m_cpu->saveLayout());
     // gdb's breakpoints are still written into the code of a running debuggee. If gdb just died, a
-    // process we attached to would run into one and be killed by the SIGTRAP.
+    // process we attached to would run into one and be killed by the SIGTRAP. That can take a
+    // moment; the window is gone meanwhile.
+    hide();
     m_session->shutdown();
     QMainWindow::closeEvent(event);
 }
@@ -1440,10 +1452,12 @@ void MainWindow::showPatches()
     auto* restore = new QPushButton(tr("&Restore selected"));
     auto* restoreAll = new QPushButton(tr("Restore &all"));
     auto* exportButton = new QPushButton(tr("&Export..."));
+    // Patches from an earlier process or session, which this one doesn't have.
+    auto* reapply = new QPushButton;
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close);
     // Enter closes; restoring is never the default.
     buttons->button(QDialogButtonBox::Close)->setDefault(true);
-    for (QPushButton* button : {restore, restoreAll, exportButton}) {
+    for (QPushButton* button : {reapply, restore, restoreAll, exportButton}) {
         button->setAutoDefault(false);
         buttons->addButton(button, QDialogButtonBox::ActionRole);
     }
@@ -1453,7 +1467,11 @@ void MainWindow::showPatches()
 
     // One row per patch: a run of patched bytes, which has to be restored as a whole.
     auto sizes = std::make_shared<QMap<std::uint64_t, int>>();
-    const auto refresh = [this, table, sizes] {
+    const auto refresh = [this, table, sizes, reapply] {
+        const int saved = m_session->savedPatchCount();
+        reapply->setText(tr("Rea&pply %n saved byte(s)", nullptr, saved));
+        reapply->setVisible(saved > 0);
+        reapply->setEnabled(m_session->debugState() == Paused);
         QList<PatchRow> bytes;
         for (const PatchRow& row : m_session->patchRows())
             bytes << row;
@@ -1505,6 +1523,11 @@ void MainWindow::showPatches()
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     connect(restore, &QPushButton::clicked, &dialog, [restorePatches] { restorePatches(false); });
     connect(restoreAll, &QPushButton::clicked, &dialog, [restorePatches] { restorePatches(true); });
+    connect(reapply, &QPushButton::clicked, &dialog, [this] {
+        traceAction("Reapply patches");
+        m_session->reapplyPatches();
+    });
+    connect(m_session, &DebugSession::stateChanged, &dialog, refresh);
     connect(exportButton, &QPushButton::clicked, &dialog, [this, &dialog] {
         const QString path = QFileDialog::getSaveFileName(&dialog, tr("Save patched file"));
         if (!path.isEmpty())

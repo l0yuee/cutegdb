@@ -23,7 +23,8 @@ pub use arch::Arch;
 pub use assembler::{AsmError, assemble, resolve_address};
 pub use breakpoints::{Breakpoint, BreakpointKind, WatchAccess, parse_breakpoint, parse_breakpoint_table};
 pub use database::{
-    Annotation, Database, ModuleAddress, OpenProblem, Patch, database_path, export_patched_file, file_offset,
+    Annotation, DATABASE_VERSION, Database, ExportReport, ModuleAddress, OpenProblem, Patch, SavedBreakpoint, database_path,
+    database_path_of, export_patched_file, file_offset, legacy_database_path,
 };
 pub use debugger::{DebugError, DebugEvent, DebugState, Debugger, Snapshot, StopReason, TraceEntry, TraceOptions, resolve_name};
 pub use disasm::{Disassembler, InsnKind, Instruction, Reference, ReferenceKind};

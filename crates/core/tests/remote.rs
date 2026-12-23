@@ -34,11 +34,11 @@ async fn session() -> Session {
 #[tokio::test(flavor = "multi_thread")]
 async fn aarch64_under_qemu() {
     if !installed("qemu-aarch64") || !installed("gdb-multiarch") {
-        eprintln!("qemu-aarch64 or gdb-multiarch missing; skipping");
+        common::skip("qemu-aarch64 or gdb-multiarch missing");
         return;
     }
     let Some(exe) = common::fixture("remote_arm64", "hello.c", "aarch64-linux-gnu-gcc", &["-static"]) else {
-        eprintln!("aarch64-linux-gnu-gcc missing; skipping");
+        common::skip("aarch64-linux-gnu-gcc missing");
         return;
     };
     let port = free_port();
@@ -89,7 +89,7 @@ async fn aarch64_under_qemu() {
 #[tokio::test(flavor = "multi_thread")]
 async fn x86_64_under_gdbserver() {
     if !installed("gdbserver") {
-        eprintln!("gdbserver missing; skipping");
+        common::skip("gdbserver missing");
         return;
     }
     let exe = common::fixture("remote_x64", "hello.c", "gcc", &[]).unwrap();

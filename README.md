@@ -2,7 +2,7 @@
 
 An [x64dbg](https://x64dbg.com/)-style graphical front-end for **GDB**, written
 in Rust. It keeps x64dbg's layout, keyboard shortcuts and operating logic, but
-drives GDB/MI underneath so it debugs everything GDB does — and adds built-in
+drives GDB/MI underneath to debug Linux x86-64, x86 and AArch64 programs — and adds built-in
 **anti-anti-debugging and anti-anti-VM** countermeasures for malware analysts.
 
 📖 [中文说明](README.zh-CN.md) · [Usage guide](docs/usage.md) ([中文](docs/usage.zh-CN.md))
@@ -20,14 +20,15 @@ drives GDB/MI underneath so it debugs everything GDB does — and adds built-in
 - **Full debugging** — software/hardware breakpoints, watchpoints, conditional and
   log breakpoints, call stack, threads, memory map, signals, symbols, handles.
 - **Patching & annotations** — inline assembler, byte editing, a patch manager,
-  plus comments, labels and bookmarks kept in a per-binary database.
+  plus comments, labels, bookmarks, breakpoints and patches kept in a per-binary
+  database.
 - **Search & analysis** — pattern (with wildcards) and string search, cross-
   references, string references.
 - **Trace, graph & scripting** — instruction trace with a break condition, a
   control-flow graph (G), an x64dbg-style script interpreter, and Python through
   GDB's embedded interpreter.
-- **Wide target support** — x86-64 and x86 ELF, ARM/AArch64, and remote targets
-  over `gdbserver`/QEMU.
+- **Target support** — x86-64 and x86 ELF, AArch64 (64-bit ARM), and remote
+  targets over `gdbserver`/QEMU.
 - **Dual command bar** — type x64dbg commands (translated to GDB) or raw GDB
   commands; a dropdown switches to a Python line.
 - **Anti-anti-debug / anti-anti-VM plugins** — see below.
@@ -70,7 +71,7 @@ protocol, so it drives the **stock ret-sync IDA plugin** — you install nothing
 extra on the IDA side.
 
 - **Debugger → IDA** — every time cutegdb pauses (single-step, step over/into,
-  run-to-return, a breakpoint hit, *goto*, trace end, …) IDA jumps to the same
+  run-to-return, a breakpoint hit, trace end, …) IDA jumps to the same
   instruction and highlights it. A synthesized step-over or run-to-return syncs
   once, at the final instruction, so IDA never flickers through the intermediate
   steps. Breakpoints you set in cutegdb are marked in IDA too.
@@ -111,8 +112,21 @@ cargo run --release -- --smoke-test out.png prog  # headless screenshot (offscre
 ```
 
 `cargo build` compiles the thin C++ Qt Widgets layer itself via `cxx-qt-build`;
-no separate CMake step is needed. If `qmake6` is not on `PATH`, point
-`.cargo/config.toml`'s `QMAKE` at it.
+no separate CMake step is needed. It uses `/usr/bin/qmake6` (set in
+`.cargo/config.toml`); set `QMAKE` in the environment to use another. Rust 1.88
+or newer is needed.
+
+To install for your user, with a menu entry:
+
+```sh
+cargo build --release
+install -Dm755 target/release/cutegdb ~/.local/bin/cutegdb
+install -Dm644 packaging/cutegdb.desktop ~/.local/share/applications/cutegdb.desktop
+install -Dm644 packaging/cutegdb.svg ~/.local/share/icons/hicolor/scalable/apps/cutegdb.svg
+```
+
+`THIRD-PARTY-NOTICES.md` lists the libraries built into the program and their
+licences.
 
 ## Quick start: defeating a check
 
@@ -127,14 +141,17 @@ press **F9**. The program's output in the Log turns from `DETECTED` to `clean`.
 ## Testing
 
 ```sh
-cargo test -p cutegdb-mi -p cutegdb-core -p cutegdb-cmd   # unit + integration
+cargo test --workspace                                    # unit + integration
 cargo clippy --workspace --all-targets                    # lint
+cargo fmt --all -- --check                                # formatting
 QT_QPA_PLATFORM=offscreen cargo run -- --smoke-test /tmp/s.png examples/build/anti-vm/cpuid
 scripts/x11-test.sh                                        # live GUI workflow (X11)
 ```
 
 The anti-VM tests assume the host is itself a hypervisor guest and skip
-themselves (with a message) on bare metal.
+themselves (with a message) on bare metal. Tests that need a missing tool skip
+themselves too, unless `CUTEGDB_REQUIRE_TOOLS=1` is set, as in the CI job
+(`.github/workflows/ci.yml`).
 
 ## Project layout
 

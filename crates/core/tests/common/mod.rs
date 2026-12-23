@@ -11,6 +11,15 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 pub const TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Reports a test that can't run because a tool is missing. With `CUTEGDB_REQUIRE_TOOLS=1`, as in
+/// CI, that fails the test instead: libtest hides the message, so a skipped test looks passed.
+pub fn skip(reason: &str) {
+    if std::env::var_os("CUTEGDB_REQUIRE_TOOLS").is_some_and(|v| v == "1") {
+        panic!("{reason}, and CUTEGDB_REQUIRE_TOOLS=1 requires every tool");
+    }
+    eprintln!("{reason}; skipping");
+}
+
 /// Builds `tests/fixtures/<source>` as `<name>`; `None` when `compiler` is not installed.
 ///
 /// A per-process directory keeps concurrently running test binaries from overwriting each other's

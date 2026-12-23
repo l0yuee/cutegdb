@@ -1,7 +1,18 @@
 use cxx_qt_build::CxxQtBuilder;
 
 fn main() {
-    CxxQtBuilder::new()
+    let builder = CxxQtBuilder::new();
+    // SAFETY: only compiler warning flags are added. They apply to the generated bridge code as
+    // well as ui/; GCC's maybe-uninitialized and sfinae-incomplete warnings are false alarms
+    // about that generated code and Qt's own headers, repeated on every build.
+    let builder = unsafe {
+        builder.cc_builder(|cc| {
+            for flag in ["-Wall", "-Wextra", "-Wno-maybe-uninitialized", "-Wno-sfinae-incomplete"] {
+                cc.flag_if_supported(flag);
+            }
+        })
+    };
+    builder
         .qt_module("Gui")
         .qt_module("Widgets")
         .file("src/session.rs")

@@ -203,7 +203,7 @@ async fn conditions_remember_what_the_user_typed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn rust_programs_accept_c_expressions() {
     let Some(exe) = common::fixture_without_flags("life_rust", "hello.rs", "rustc", &["-g", "--crate-name", "life_rust"]) else {
-        eprintln!("rustc missing; skipping");
+        common::skip("rustc missing");
         return;
     };
     let mut s = at_entry(&exe, &[]).await;
@@ -358,7 +358,7 @@ async fn a_trace_condition_that_cannot_be_evaluated_is_an_error() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_static_program_starts_at_its_entry_point() {
     let Some(exe) = common::fixture("life_static", "hello.c", "gcc", &["-static"]) else {
-        eprintln!("static libc missing; skipping");
+        common::skip("static libc missing");
         return;
     };
     let mut s = Session::open(&exe, &[]).await;
