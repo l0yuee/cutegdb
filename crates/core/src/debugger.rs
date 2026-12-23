@@ -650,6 +650,28 @@ impl Debugger {
         self.resume_or_ignore("-exec-next-instruction").await
     }
 
+    /// F11 and F10: one source line, into or over calls (gdb's `step` and `next`). Without line
+    /// information, gdb runs to the end of the function.
+    pub async fn step_source(&self, over: bool) -> Result<()> {
+        if self.state() == DebugState::Running {
+            return Ok(());
+        }
+        let _action = self.single_action()?;
+        self.resume_or_ignore(if over { "-exec-next" } else { "-exec-step" }).await
+    }
+
+    /// Shift+F9 and Ctrl+Alt+Shift+F9 when the program stopped on a signal: run, delivering the
+    /// signal to it or dropping it (x64dbg: pass or swallow the exception). Otherwise F9.
+    pub async fn run_signal(&self, pass: bool) -> Result<()> {
+        let signal = match self.snapshot().map(|s| s.reason.clone()) {
+            Some(StopReason::Signal(name)) if self.state() == DebugState::Paused => name,
+            _ => return self.run().await,
+        };
+        let _action = self.single_action()?;
+        let command = if pass { format!("signal {signal}") } else { "signal 0".to_owned() };
+        self.resume_or_ignore(&format!("-interpreter-exec console {}", quote(&command))).await
+    }
+
     /// F4: run until `address` is reached.
     pub async fn run_to(&self, address: u64) -> Result<()> {
         let _action = self.single_action()?;
@@ -2571,13 +2593,9 @@ impl Debugger {
         let numbers = {
             let inner = self.inner.locked();
             match inner.arch {
-                Some(arch) => inner
-                    .register_names
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, name)| arch.is_shown_register(name))
-                    .map(|(number, _)| format!(" {number}"))
-                    .collect::<String>(),
+                Some(arch) => {
+                    arch.shown_registers(&inner.register_names).iter().map(|number| format!(" {number}")).collect::<String>()
+                }
                 None => String::new(),
             }
         };
@@ -2598,8 +2616,13 @@ impl Debugger {
             let Some(number) = item.get_str("number").and_then(|n| n.parse::<usize>().ok()) else { continue };
             let Some(name) = inner.register_names.get(number).filter(|n| !n.is_empty()).cloned() else { continue };
             let value = parse_value(item.get_str("value").unwrap_or_default());
-            let changed = same_thread && inner.last_values.get(&name).is_some_and(|old| *old != value);
-            registers.push(Register { name, value, changed });
+            let old = inner.last_values.get(&name).filter(|_| same_thread);
+            let changed = old.is_some_and(|old| *old != value);
+            let changed_bits = match (old.and_then(RegValue::as_u64), value.as_u64()) {
+                (Some(old), Some(new)) => old ^ new,
+                _ => 0,
+            };
+            registers.push(Register { name, value, changed, changed_bits });
         }
         Ok(registers)
     }

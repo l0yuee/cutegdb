@@ -461,3 +461,53 @@ async fn break_typed_for_a_library_not_loaded_yet_is_pending() {
     assert!((work..work + 32).contains(&hit.pc), "stopped at {:#x}, plugin_work is at {work:#x}", hit.pc);
     s.dbg.stop().await.unwrap();
 }
+
+/// Shift+F9 delivers the signal the program stopped with, Ctrl+Alt+Shift+F9 drops it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_can_be_passed_or_swallowed() {
+    let exe = common::fixture("life_signal", "signal.c", "gcc", &["-g", "-O0"]).unwrap();
+    for pass in [true, false] {
+        let mut s = at_entry(&exe, &[]).await;
+        s.dbg.run().await.unwrap();
+        assert_eq!(s.next_pause().await.reason, StopReason::Signal("SIGUSR1".into()));
+        s.dbg.run_signal(pass).await.unwrap();
+        s.wait_output("after 5").await;
+        s.wait_state(DebugState::Terminated).await;
+        let handled = s.output.iter().any(|line| line.starts_with("handled"));
+        assert_eq!(handled, pass, "pass={pass}");
+    }
+}
+
+/// F11 and F10 step one source line, into and over calls.
+#[tokio::test(flavor = "multi_thread")]
+async fn source_lines_can_be_stepped_into_and_over() {
+    let exe = common::fixture("life_source", "hello.c", "gcc", &["-g", "-O0"]).unwrap();
+    let mut s = at_entry(&exe, &[]).await;
+    let symbols = s.dbg.symbols();
+    let main = symbols.find("life_source.main").unwrap();
+    s.dbg.run_to(main).await.unwrap();
+    s.next_pause().await;
+    // From main's first instruction to its first line, `int x = add(2, 3);`.
+    s.dbg.step_source(true).await.unwrap();
+    let first_line = s.next_pause().await;
+    assert!(symbols.label(first_line.pc).unwrap().starts_with("life_source.main+"));
+    // F11 goes into add; F10 from there finishes its line without leaving it.
+    s.dbg.step_source(false).await.unwrap();
+    let inside = s.next_pause().await;
+    let label = symbols.label(inside.pc).unwrap();
+    assert!(label.starts_with("life_source.add"), "{label}");
+    // F10 over the printf line prints and stays in main.
+    s.dbg.execute_till_return().await.unwrap();
+    s.next_pause().await;
+    s.dbg.step_into().await.unwrap();
+    s.next_pause().await;
+    for _ in 0..3 {
+        s.dbg.step_source(true).await.unwrap();
+        let at = s.next_pause().await;
+        assert!(symbols.label(at.pc).unwrap().starts_with("life_source.main+"));
+        if s.output.iter().any(|line| line == "x=5") {
+            return;
+        }
+    }
+    panic!("F10 never stepped over the printf line: {:?}", s.output);
+}

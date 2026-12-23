@@ -18,6 +18,8 @@ public:
     // Selects the instruction pointer, scrolling only when it is not already visible.
     void followCip(std::uint64_t cip);
     void reload();
+    /// Shows nothing until the next pause or goto: the process is gone.
+    void reset();
 
 signals:
     void selectionChanged(std::uint64_t address);
@@ -37,6 +39,7 @@ signals:
     void referencesRequested(std::uint64_t address);
     // G: graph of the function containing the address.
     void graphRequested(std::uint64_t address);
+    void followInDumpRequested(std::uint64_t address);
 
 protected:
     void paintEvent(QPaintEvent* event) override;
@@ -51,12 +54,20 @@ private:
     QString selectedInstructionText() const;
     int selectedInstructionSize() const;
     int rowIndex(std::uint64_t address) const;
-    void select(std::uint64_t address);
+    // `extend` keeps the other end of a multi-row selection (Shift+click, Shift+arrows).
+    void select(std::uint64_t address, bool extend = false);
+    void scrollUp(int lines);
+    bool isSelected(std::uint64_t address) const;
+    void copySelection(int what);
     void followBranch();
     void paintSidebar(QPainter& painter, int rows, std::uint64_t cip, bool paused);
 
     std::uint64_t m_top = 0;
+    // Rows still to scroll up once the memory above m_top has been read.
+    int m_pendingUp = 0;
+    bool m_selectTopWhenScrolled = false;
     std::uint64_t m_selection = 0;
+    std::uint64_t m_anchor = 0;
     bool m_loaded = false;
     rust::Vec<DisasmRow> m_rows;
     QVector<std::uint64_t> m_back;

@@ -111,9 +111,41 @@ impl Arch {
         }
     }
 
-    /// Registers read at every stop: those the register view shows. Wider vector registers (AVX,
-    /// AVX-512) and SVE/SME state are left out; under QEMU AArch64 they are thousands of
-    /// registers, and reading them took longer than the step itself.
+    /// The numbers of the registers read at every stop, out of gdb's register names: those the
+    /// register view shows. Of the x86 vector registers only the widest the target has (ZMM,
+    /// YMM or XMM) are read, since each holds the narrower ones, with the AVX-512 masks. SVE and
+    /// SME state are left out; under QEMU AArch64 they are thousands of registers, and reading
+    /// them took longer than the step itself.
+    pub fn shown_registers(self, names: &[String]) -> Vec<usize> {
+        let has = |name: &str| names.iter().any(|n| n == name);
+        let vectors = if matches!(self, Arch::AArch64) {
+            None
+        } else if has("zmm0") {
+            Some("zmm")
+        } else if has("ymm0") {
+            Some("ymm")
+        } else {
+            Some("xmm")
+        };
+        let numbered = |name: &str, prefix: &str| {
+            name.strip_prefix(prefix).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        };
+        names
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| {
+                let vector = ["xmm", "ymm", "zmm"].iter().any(|p| numbered(name, p));
+                if vector {
+                    return vectors.is_some_and(|p| numbered(name, p));
+                }
+                self.is_shown_register(name) || (vectors.is_some() && numbered(name, "k"))
+            })
+            .map(|(number, _)| number)
+            .collect()
+    }
+
+    /// Whether a register other than a vector register is read at every stop (see
+    /// `shown_registers`).
     pub fn is_shown_register(self, name: &str) -> bool {
         let numbered = |prefix: &str| name.strip_prefix(prefix).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
         if self.general_registers().contains(&name)
@@ -152,6 +184,23 @@ mod tests {
         assert_eq!(Arch::from_gdb("i386"), Some(Arch::X86));
         assert_eq!(Arch::from_gdb("aarch64"), Some(Arch::AArch64));
         assert_eq!(Arch::from_gdb("riscv:rv64"), None);
+    }
+
+    #[test]
+    fn only_the_widest_vector_registers_are_read() {
+        let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let shown = |list: &[&str]| {
+            let all = names(list);
+            Arch::X86_64.shown_registers(&all).into_iter().map(|i| all[i].clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&["rax", "xmm0", "xmm1", "ymm0h", "mxcsr"]), ["rax", "xmm0", "xmm1", "mxcsr"]);
+        assert_eq!(shown(&["rax", "xmm0", "ymm0h", "ymm0", "ymm1"]), ["rax", "ymm0", "ymm1"]);
+        assert_eq!(
+            shown(&["rax", "xmm0", "xmm16", "ymm0", "ymm16", "zmm0", "zmm31", "k0", "k7", "pkru"]),
+            ["rax", "zmm0", "zmm31", "k0", "k7"]
+        );
+        let aarch64 = names(&["x0", "v0", "z0", "pc"]);
+        assert_eq!(Arch::AArch64.shown_registers(&aarch64), [0, 3]);
     }
 
     #[test]

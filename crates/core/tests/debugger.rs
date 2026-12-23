@@ -68,6 +68,14 @@ async fn breakpoints_stepping_memory_and_output() {
     let changed = |name: &str| at_ret.registers.iter().find(|r| r.name == name).map(|r| r.changed);
     assert_eq!(changed("rip"), Some(true));
     assert_eq!(changed("rsp"), Some(false));
+    // The changed bits are exactly the difference, so a flag view can mark one flag.
+    let register = |snapshot: &cutegdb_core::Snapshot, name: &str| {
+        snapshot.registers.iter().find(|r| r.name == name).cloned().unwrap()
+    };
+    let (before, after) = (register(&hit, "eflags"), register(&at_ret, "eflags"));
+    assert_eq!(after.changed_bits, before.value.as_u64().unwrap() ^ after.value.as_u64().unwrap());
+    assert_eq!(after.changed, after.changed_bits != 0);
+    assert_eq!(register(&at_ret, "rip").changed_bits, add ^ at_ret.pc);
     s.dbg.step_into().await.unwrap();
     let back = s.next_pause().await;
     assert!(symbols.label(back.pc).unwrap().starts_with("core_hello64.main+"));

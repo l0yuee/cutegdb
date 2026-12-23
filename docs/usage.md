@@ -43,8 +43,20 @@ entry point) and then to your breakpoints.
 
 The default tab mirrors x64dbg: disassembly (top-left), registers (top-right),
 an info box and arguments panel, memory dumps and the stack (bottom). Jump arrows
-are drawn in the disassembly, changed registers are highlighted, and the info box
-explains the selected instruction.
+are drawn in the disassembly, changed registers and flags are highlighted, and
+the info box explains the selected instruction.
+
+Double-click a register to change it (the value is an x64dbg expression), or a
+flag to flip it; its right-click menu also increments, zeroes, copies and follows
+the value. In the stack, double-click a value to change it. In the disassembly,
+Shift+click or Shift+arrows select several rows. In a dump, drag over bytes to
+select them; Ctrl+E edits them. Ctrl+C copies the selection in any of these
+panes, and the right-click menus follow a value into the disassembly, a dump or
+the stack. When the process ends, the panes are cleared.
+
+The **Source** tab shows the current line when the program has line information
+(built with `-g`); F11 and F10 step one source line and stay on that tab. The
+**Notes** tab keeps free text for each program.
 
 Comments, labels and bookmarks are saved per executable in
 `~/.local/share/cutegdb/db/` (`$XDG_DATA_HOME/cutegdb/db/`). If one of these files
@@ -59,9 +71,13 @@ cutegdb uses x64dbg's default keybindings. The most common:
 | Key | Action |
 |---|---|
 | F9 | Run / continue |
+| Shift+F9 | Run, delivering the signal the program stopped with (x64dbg: pass the exception) |
+| Ctrl+Alt+Shift+F9 | Run, dropping that signal (x64dbg: swallow the exception) |
 | F7 | Step into |
 | F8 | Step over (on a `rep` instruction, all its repetitions) |
+| F11 / F10 | Step into / over one source line |
 | Ctrl+F9 | Execute till return |
+| Ctrl+* | Set new origin: continue from the selected instruction |
 | F2 | Toggle breakpoint |
 | Shift+F2 | Edit the breakpoint's condition and log text (sets one if the line has none) |
 | F4 | Run to selection |
@@ -73,16 +89,21 @@ cutegdb uses x64dbg's default keybindings. The most common:
 | ; | Set a comment |
 | : | Set a label |
 | Ctrl+P | Patch manager: one row per patch; restore the selected ones or all, after a confirmation |
+| Ctrl+C | Copy the selection |
 | Alt+B / Alt+K / Alt+M | Breakpoints / Call stack / Memory map |
+| Alt+Q / Alt+N / Alt+L | Source / Notes / Log |
+| Ctrl+F5 | Keep the window on top |
+| F1 | Open this guide |
 
-The full table is defined in `crates/app/ui/shortcuts.cpp`.
+The full table is in `crates/app/ui/shortcuts.cpp`; every key in it does
+something. Run and step actions are greyed out when they can't be used.
 
 Breakpoints in a shared library stay set when you restart. Until the library
 is loaded they are held back, and they are armed as soon as it loads, before
 its constructors run. This also works for a library the program opens later with
 `dlopen`. A breakpoint at an address that isn't mapped is refused. If one can't
 be written when the program resumes, it is held back the same way, and the log
-says so. One-shot breakpoints (F3, or `tb` from IDA) are listed in the
+says so. One-shot breakpoints (`tb`, F3 in IDA) are listed in the
 Breakpoints tab until they are hit. `break function` typed in the command bar for
 a library that isn't loaded yet sets a pending breakpoint, as in GDB.
 

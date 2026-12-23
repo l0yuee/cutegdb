@@ -31,6 +31,8 @@ public:
 
 signals:
     void gotoExpressionRequested(int view);
+    // Ctrl+E on a selection in a dump.
+    void dumpEditRequested(std::uint64_t address, int size);
 
 private:
     void onPaused(std::uint64_t pc);

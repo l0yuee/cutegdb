@@ -37,6 +37,10 @@ private:
     QAction* addAction(QMenu* menu, const QString& text, const char* shortcutId);
     void showTab(QWidget* tab);
     void setDebugState(int state);
+    // Enables the run and step actions that make sense in the current state.
+    void updateActionStates();
+    QWidget* createNotesTab();
+    QWidget* createSourceTab();
     void updateTitle();
     void appendLog(const QString& text);
     void appendOutput(const QString& text);
@@ -52,7 +56,7 @@ private:
     void assembleAt(std::uint64_t address, const QString& text, int size);
     void editComment(std::uint64_t address);
     void editLabel(std::uint64_t address);
-    void editBytes(std::uint64_t address, int size);
+    void editBytes(std::uint64_t address, int size, bool code);
     void showPatches();
     // kind: 0 comments, 1 labels, 2 bookmarks.
     void showAnnotations(int kind);
@@ -74,6 +78,8 @@ private:
     QWidget* m_trace;
     class QComboBox* m_commandType;
     QTabWidget* m_tabs;
+    enum ActionNeeds { Always, CanRun, NeedsPause, NeedsRunning, NeedsProgram, NeedsProcess };
+    QList<QPair<QAction*, ActionNeeds>> m_stateActions;
     QPlainTextEdit* m_log;
     QLineEdit* m_input;
     QWidget* m_logFindRow = nullptr;

@@ -49,6 +49,7 @@ CpuWidget::CpuWidget(DebugSession* session, QWidget* parent)
     m_info->setMinimumHeight(60);
 
     m_registers = new RegistersView(session);
+    connect(m_registers, &RegistersView::followRequested, this, &CpuWidget::gotoView);
     auto* registersScroll = new QScrollArea;
     registersScroll->setWidget(m_registers);
     registersScroll->setWidgetResizable(true);
@@ -68,8 +69,11 @@ CpuWidget::CpuWidget(DebugSession* session, QWidget* parent)
         m_dumps << dump;
         m_dumpTabs->addTab(dump, tr("Dump %1").arg(i));
         connect(dump, &BaseView::gotoExpressionRequested, this, [this] { emit gotoExpressionRequested(Dump); });
+        connect(dump, &DumpView::binaryEditRequested, this, &CpuWidget::dumpEditRequested);
+        connect(dump, &DumpView::followRequested, this, &CpuWidget::gotoView);
     }
     m_stack = new StackView(session);
+    connect(m_stack, &StackView::followRequested, this, &CpuWidget::gotoView);
 
     auto* left = split(Qt::Vertical, m_disassembly, m_info, 5, 1);
     auto* right = split(Qt::Vertical, registersScroll, argumentsPane, 3, 1);
@@ -91,15 +95,23 @@ CpuWidget::CpuWidget(DebugSession* session, QWidget* parent)
     connect(session, &DebugSession::symbolsChanged, this, &CpuWidget::refreshAll);
     connect(session, &DebugSession::breakpointsChanged, this, [this] { m_disassembly->viewport()->update(); });
     connect(session, &DebugSession::stateChanged, this, [this](int state) {
-        // A new process (restart, attach, remote) has different stack and heap addresses.
+        // The process is gone (exit, detach, stop, gdb ended): as in x64dbg, nothing of it stays
+        // on screen. A new one has different stack and heap addresses anyway.
         if (state == 0) {
             for (DumpView* dump : m_dumps)
                 dump->reset();
+            m_disassembly->reset();
+            m_stack->reset();
+            m_registers->refresh();
+            m_info->clear();
+            m_arguments->clear();
         }
         m_disassembly->viewport()->update();
         m_stack->viewport()->update();
     });
     connect(m_disassembly, &DisassemblyView::selectionChanged, this, &CpuWidget::updateInfo);
+    connect(m_disassembly, &DisassemblyView::followInDumpRequested, this,
+        [this](std::uint64_t address) { gotoView(Dump, address); });
     connect(m_disassembly, &BaseView::gotoExpressionRequested, this, [this] { emit gotoExpressionRequested(Disassembly); });
     connect(m_stack, &BaseView::gotoExpressionRequested, this, [this] { emit gotoExpressionRequested(Stack); });
 }
@@ -167,8 +179,10 @@ void CpuWidget::refreshAll()
 
 void CpuWidget::updateInfo(std::uint64_t address)
 {
-    if (m_session->debugState() == 0)
+    if (m_session->debugState() == 0) {
+        m_info->clear();
         return;
+    }
     const QString text = m_session->instructionInfo(address);
     if (m_info->toPlainText() != text)
         m_info->setPlainText(text);

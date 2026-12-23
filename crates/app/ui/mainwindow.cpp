@@ -35,7 +35,9 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QMenuBar>
+#include <QDesktopServices>
 #include <QFile>
+#include <QUrl>
 #include <QPlainTextEdit>
 #include <QScrollBar>
 #include <QTextBlock>
@@ -82,13 +84,6 @@ QString argumentsKey(const QString& program)
     return QStringLiteral("arguments/") + QString::fromLatin1(program.toUtf8().toPercentEncoding());
 }
 
-QWidget* placeholderTab(const QString& name)
-{
-    auto* w = new QWidget;
-    w->setObjectName(name);
-    return w;
-}
-
 } // namespace
 
 MainWindow::MainWindow(QWidget* parent)
@@ -109,6 +104,7 @@ MainWindow::MainWindow(QWidget* parent)
     // From what was actually loaded and started, not from what was asked for.
     connect(m_session, &DebugSession::stateChanged, this, &MainWindow::updateTitle);
     connect(m_session, &DebugSession::symbolsChanged, this, &MainWindow::updateTitle);
+    connect(m_session, &DebugSession::symbolsChanged, this, &MainWindow::updateActionStates);
     connect(m_session, &DebugSession::paused, this, &MainWindow::updateTitle);
     connect(m_session, &DebugSession::gdbReady, this, [this](QString version) {
         m_gdbVersion = version;
@@ -120,7 +116,11 @@ MainWindow::MainWindow(QWidget* parent)
             text += QStringLiteral("\n\n") + tr("%1 was not opened.").arg(m_pendingExecutable);
         QMessageBox::critical(this, tr("GDB is missing"), text);
     });
-    connect(m_session, &DebugSession::paused, this, [this](std::uint64_t) { showTab(m_cpu); });
+    connect(m_session, &DebugSession::paused, this, [this](std::uint64_t) {
+        // As in x64dbg a pause shows the CPU, except to someone stepping in the Source tab.
+        if (m_tabs->currentWidget()->objectName() != QLatin1String("Source"))
+            showTab(m_cpu);
+    });
     connect(m_session, &DebugSession::gotoRequested, this, &MainWindow::onGotoRequested);
     connect(m_session, &DebugSession::clearLogRequested, this, [this] {
         m_pendingLog.clear();
@@ -151,7 +151,7 @@ void MainWindow::createTabs()
     // Same order as x64dbg's main tab bar.
     m_tabs->addTab(m_cpu, tr("CPU"));
     m_tabs->addTab(createLogTab(), tr("Log"));
-    m_tabs->addTab(placeholderTab(QStringLiteral("Notes")), tr("Notes"));
+    m_tabs->addTab(createNotesTab(), tr("Notes"));
     const auto named = [](QWidget* widget, const char* name) {
         widget->setObjectName(QString::fromLatin1(name));
         return widget;
@@ -171,7 +171,7 @@ void MainWindow::createTabs()
     auto* script = new ScriptView(m_session);
     m_tabs->addTab(named(script, "Script"), tr("Script"));
     m_tabs->addTab(named(symbols, "Symbols"), tr("Symbols"));
-    m_tabs->addTab(placeholderTab(QStringLiteral("Source")), tr("Source"));
+    m_tabs->addTab(createSourceTab(), tr("Source"));
     auto* references = new ReferencesView(m_session);
     m_references = named(references, "References");
     m_tabs->addTab(m_references, tr("References"));
@@ -188,7 +188,10 @@ void MainWindow::createTabs()
     connect(m_cpu->disassembly(), &DisassemblyView::assembleRequested, this, &MainWindow::assembleAt);
     connect(m_cpu->disassembly(), &DisassemblyView::commentRequested, this, &MainWindow::editComment);
     connect(m_cpu->disassembly(), &DisassemblyView::labelRequested, this, &MainWindow::editLabel);
-    connect(m_cpu->disassembly(), &DisassemblyView::binaryEditRequested, this, &MainWindow::editBytes);
+    connect(m_cpu->disassembly(), &DisassemblyView::binaryEditRequested, this,
+        [this](std::uint64_t address, int size) { editBytes(address, size, true); });
+    connect(m_cpu, &CpuWidget::dumpEditRequested, this,
+        [this](std::uint64_t address, int size) { editBytes(address, size, false); });
     connect(m_cpu->disassembly(), &DisassemblyView::searchPatternRequested, this, &MainWindow::findPattern);
     connect(m_cpu->disassembly(), &DisassemblyView::stringReferencesRequested, this, [this](std::uint64_t address) {
         traceAction("String references");
@@ -416,25 +419,37 @@ void MainWindow::createMenus()
     const struct {
         QString text;
         const char* shortcut;
+        ActionNeeds needs;
         std::function<void()> handler;
     } debugItems[] = {
-        {tr("&Run"), "DebugRun", [this] { m_session->run(); }},
-        {tr("&Pause"), "DebugPause", [this] { m_session->pause(); }},
-        {tr("Re&start"), "DebugRestart", [this] { m_session->restart(); }},
-        {tr("&Close"), "DebugClose", [this] { m_session->stop(); }},
-        {tr("Step &into"), "DebugStepInto", [this] { m_session->stepInto(); }},
-        {tr("Step &over"), "DebugStepOver", [this] { m_session->stepOver(); }},
-        {tr("Run to &selection"), "DebugRunSelection",
+        {tr("&Run"), "DebugRun", CanRun, [this] { m_session->run(); }},
+        {tr("Run (pass signal)"), "DebugeRun", NeedsPause, [this] { m_session->runSignal(true); }},
+        {tr("Run (swallow signal)"), "DebugseRun", NeedsPause, [this] { m_session->runSignal(false); }},
+        {tr("&Pause"), "DebugPause", NeedsRunning, [this] { m_session->pause(); }},
+        {tr("Re&start"), "DebugRestart", NeedsProgram, [this] { m_session->restart(); }},
+        {tr("&Close"), "DebugClose", NeedsProcess, [this] { m_session->stop(); }},
+        {QString(), nullptr, Always, nullptr},
+        {tr("Step &into"), "DebugStepInto", NeedsPause, [this] { m_session->stepInto(); }},
+        {tr("Step &over"), "DebugStepOver", NeedsPause, [this] { m_session->stepOver(); }},
+        {tr("Step into source line"), "DebugStepIntoSource", NeedsPause, [this] { m_session->stepSource(false); }},
+        {tr("Step over source line"), "DebugStepOverSource", NeedsPause, [this] { m_session->stepSource(true); }},
+        {tr("Run to &selection"), "DebugRunSelection", NeedsPause,
             [this] { m_session->runToAddress(m_cpu->disassembly()->selectedAddress()); }},
-        {tr("Execute till return"), "DebugRtr", [this] { m_session->executeTillReturn(); }},
-        {tr("Run to user code"), "DebugRtu", [this] { m_session->runToUserCode(); }},
-        {tr("Command"), "DebugCommand", [this] {
+        {tr("Execute till return"), "DebugRtr", NeedsPause, [this] { m_session->executeTillReturn(); }},
+        {tr("Run to user code"), "DebugRtu", NeedsPause, [this] { m_session->runToUserCode(); }},
+        {QString(), nullptr, Always, nullptr},
+        {tr("Command"), "DebugCommand", Always, [this] {
              m_command->setFocus();
              m_command->selectAll();
          }},
     };
     for (const auto& item : debugItems) {
+        if (!item.handler) {
+            debug->addSeparator();
+            continue;
+        }
         QAction* action = addAction(debug, item.text, item.shortcut);
+        m_stateActions.append({action, item.needs});
         const QString name = QString(item.text).remove(QLatin1Char('&'));
         connect(action, &QAction::triggered, this, [name, handler = item.handler] {
             // Lets UI tests confirm which action a key press triggered.
@@ -449,14 +464,177 @@ void MainWindow::createMenus()
 
     // No mnemonics where Alt+<letter> is already a view shortcut (Alt+T threads, Alt+I script, ...).
     QMenu* tracing = menuBar()->addMenu(tr("Tracing"));
-    connect(addAction(tracing, tr("Trace &into..."), "DebugTraceIntoConditional"), &QAction::triggered, this,
-        [this] { showTraceDialog(false); });
-    connect(addAction(tracing, tr("Trace &over..."), "DebugTraceOverConditional"), &QAction::triggered, this,
-        [this] { showTraceDialog(true); });
+    QAction* traceInto = addAction(tracing, tr("Trace &into..."), "DebugTraceIntoConditional");
+    connect(traceInto, &QAction::triggered, this, [this] { showTraceDialog(false); });
+    QAction* traceOver = addAction(tracing, tr("Trace &over..."), "DebugTraceOverConditional");
+    connect(traceOver, &QAction::triggered, this, [this] { showTraceDialog(true); });
+    m_stateActions.append({traceInto, NeedsPause});
+    m_stateActions.append({traceOver, NeedsPause});
     createPluginsMenu();
-    menuBar()->addMenu(tr("Favourites"));
-    menuBar()->addMenu(tr("&Options"));
-    menuBar()->addMenu(tr("&Help"));
+
+    QMenu* options = menuBar()->addMenu(tr("&Options"));
+    QAction* topmost = addAction(options, tr("Always on &top"), "OptionsTopmost");
+    topmost->setCheckable(true);
+    topmost->setChecked(QSettings().value(QStringLiteral("window/topmost"), false).toBool());
+    const auto setTopmost = [this](bool on) {
+        setWindowFlag(Qt::WindowStaysOnTopHint, on);
+        show();
+        QSettings().setValue(QStringLiteral("window/topmost"), on);
+    };
+    connect(topmost, &QAction::toggled, this, setTopmost);
+    if (topmost->isChecked())
+        setWindowFlag(Qt::WindowStaysOnTopHint, true);
+
+    QMenu* help = menuBar()->addMenu(tr("&Help"));
+    connect(addAction(help, tr("&Usage guide"), "HelpManual"), &QAction::triggered, this, [] {
+        QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/l0yuee/cutegdb/blob/main/docs/usage.md")));
+    });
+    connect(addAction(help, tr("&About cutegdb"), nullptr), &QAction::triggered, this, [this] {
+        QMessageBox::about(this, tr("About cutegdb"),
+            tr("<b>cutegdb</b> %1<br>An x64dbg-style front end for GDB.<br><br>GDB: %2")
+                .arg(m_session->appVersion(), m_gdbVersion.section(QLatin1Char('\n'), 0, 0).toHtmlEscaped()));
+    });
+}
+
+QWidget* MainWindow::createNotesTab()
+{
+    // Free text kept for each program, as x64dbg keeps it in the program's database.
+    auto* notes = new QPlainTextEdit;
+    notes->setObjectName(QStringLiteral("Notes"));
+    notes->setFont(theme::monospaceFont());
+    notes->setPlaceholderText(tr("Notes about this program. They are saved for it and shown again next time."));
+    auto* save = new QTimer(notes);
+    save->setSingleShot(true);
+    save->setInterval(500);
+    auto key = std::make_shared<QString>();
+    const auto store = [notes, key] {
+        if (!key->isEmpty())
+            QSettings().setValue(*key, notes->toPlainText());
+    };
+    connect(save, &QTimer::timeout, notes, store);
+    connect(notes, &QPlainTextEdit::textChanged, save, qOverload<>(&QTimer::start));
+    const auto load = [this, notes, key, save, store] {
+        const QString program = m_session->executablePath();
+        const QString next = QStringLiteral("notes/")
+            + (program.isEmpty() ? QStringLiteral("global") : QString::fromLatin1(QUrl::toPercentEncoding(program)));
+        if (next == *key)
+            return;
+        if (save->isActive()) {
+            save->stop();
+            store();
+        }
+        *key = next;
+        const QSignalBlocker block(notes);
+        notes->setPlainText(QSettings().value(next).toString());
+    };
+    load();
+    connect(m_session, &DebugSession::symbolsChanged, notes, load);
+    connect(m_session, &DebugSession::stateChanged, notes, load);
+    connect(qApp, &QCoreApplication::aboutToQuit, notes, [save, store] {
+        if (save->isActive())
+            store();
+    });
+    return notes;
+}
+
+QWidget* MainWindow::createSourceTab()
+{
+    auto* tab = new QWidget;
+    tab->setObjectName(QStringLiteral("Source"));
+    auto* header = new QLabel;
+    header->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    header->setContentsMargins(6, 3, 6, 3);
+    auto* text = new QPlainTextEdit;
+    text->setObjectName(QStringLiteral("SourceText"));
+    text->setReadOnly(true);
+    text->setFont(theme::monospaceFont());
+    text->setLineWrapMode(QPlainTextEdit::NoWrap);
+    QPalette colors = text->palette();
+    colors.setColor(QPalette::Base, theme::Background);
+    colors.setColor(QPalette::Text, theme::Text);
+    text->setPalette(colors);
+    auto* layout = new QVBoxLayout(tab);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+    layout->addWidget(header);
+    layout->addWidget(text, 1);
+
+    auto shownFile = std::make_shared<QString>();
+    const auto refresh = [this, header, text, shownFile] {
+        const SourceLocation where = m_session->sourceLocation();
+        const QString file = qs(where.file);
+        if (m_session->debugState() == 0 || file.isEmpty()) {
+            header->setText(m_session->debugState() == 0
+                    ? tr("The source of the current function shows here while the program is paused.")
+                    : tr("No line information here: the program was not built with -g, or the code is a library's."));
+            text->clear();
+            text->setExtraSelections({});
+            shownFile->clear();
+            return;
+        }
+        if (*shownFile != file) {
+            QFile source(file);
+            if (!source.open(QIODevice::ReadOnly | QIODevice::Text)) {
+                header->setText(tr("%1:%2 (the file can't be read here: %3)").arg(file).arg(where.line).arg(source.errorString()));
+                text->clear();
+                shownFile->clear();
+                return;
+            }
+            const QStringList lines = QString::fromUtf8(source.readAll()).split(QLatin1Char('\n'));
+            QStringList numbered;
+            const int width = int(QString::number(lines.size()).size());
+            for (int i = 0; i < lines.size(); ++i)
+                numbered << QStringLiteral("%1  %2").arg(i + 1, width).arg(lines[i]);
+            text->setPlainText(numbered.join(QLatin1Char('\n')));
+            *shownFile = file;
+        }
+        header->setText(where.level == 0 ? QStringLiteral("%1:%2").arg(file).arg(where.line)
+                                         : tr("%1:%2 (in the caller, frame %3)").arg(file).arg(where.line).arg(where.level));
+        const QTextBlock block = text->document()->findBlockByNumber(where.line - 1);
+        if (!block.isValid())
+            return;
+        QTextEdit::ExtraSelection current;
+        current.cursor = QTextCursor(block);
+        current.format.setBackground(theme::CipBackground);
+        current.format.setForeground(theme::CipText);
+        current.format.setProperty(QTextFormat::FullWidthSelection, true);
+        text->setExtraSelections({current});
+        text->setTextCursor(QTextCursor(block));
+        text->centerCursor();
+    };
+    connect(m_session, &DebugSession::viewsChanged, tab, refresh);
+    connect(m_session, &DebugSession::stateChanged, tab, refresh);
+    refresh();
+    return tab;
+}
+
+void MainWindow::updateActionStates()
+{
+    const int state = m_session->debugState();
+    const bool program = !m_session->executablePath().isEmpty();
+    for (const auto& [action, needs] : std::as_const(m_stateActions)) {
+        bool enabled = true;
+        switch (needs) {
+        case Always:
+            break;
+        case CanRun:
+            enabled = state == Paused || (state != Running && program);
+            break;
+        case NeedsPause:
+            enabled = state == Paused;
+            break;
+        case NeedsRunning:
+            enabled = state == Running;
+            break;
+        case NeedsProgram:
+            enabled = program || state != 0;
+            break;
+        case NeedsProcess:
+            enabled = state != 0;
+            break;
+        }
+        action->setEnabled(enabled);
+    }
 }
 
 void MainWindow::createPluginsMenu()
@@ -656,10 +834,12 @@ void MainWindow::setDebugState(int state)
         color = QStringLiteral("#00ff00");
         break;
     default:
-        text = tr("Terminated");
+        // Nothing to show "Terminated" about before a program is opened.
+        text = m_session->executablePath().isEmpty() ? tr("No program") : tr("Terminated");
         color = QStringLiteral("#c0c0c0");
         break;
     }
+    updateActionStates();
     m_stateLabel->setText(text);
     m_stateLabel->setStyleSheet(QStringLiteral("QLabel { background-color: %1; color: black; padding: 0 6px; }").arg(color));
 }
@@ -1142,7 +1322,7 @@ void MainWindow::editLabel(std::uint64_t address)
     traceAction("Label");
 }
 
-void MainWindow::editBytes(std::uint64_t address, int size)
+void MainWindow::editBytes(std::uint64_t address, int size, bool code)
 {
     QStringList current;
     for (const std::int16_t byte : m_session->readMemory(address, qMax(size, 1)))
@@ -1161,8 +1341,10 @@ void MainWindow::editBytes(std::uint64_t address, int size)
         }
         if (size > 0 && count > size
             && QMessageBox::question(this, title,
-                   tr("That is %1, more than the selected %2-byte instruction. "
-                      "The rest overwrites the code that follows.\n\nWrite it anyway?")
+                   (code ? tr("That is %1, more than the selected %2-byte instruction. "
+                              "The rest overwrites the code that follows.\n\nWrite it anyway?")
+                         : tr("That is %1, more than the %2 selected bytes. "
+                              "The rest overwrites the bytes that follow.\n\nWrite it anyway?"))
                        .arg(byteCount(count))
                        .arg(size))
                 != QMessageBox::Yes)

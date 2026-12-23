@@ -545,6 +545,8 @@ fn json_escape(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            // JSON allows no raw control character in a string.
+            c if u32::from(c) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(c))),
             c => out.push(c),
         }
     }
@@ -635,6 +637,7 @@ mod tests {
     fn json_escapes_paths_with_quotes_and_backslashes() {
         assert_eq!(json_escape("a\\b\"c"), "a\\\\b\\\"c");
         assert_eq!(json_escape("/plain/path"), "/plain/path");
+        assert_eq!(json_escape("a\u{1}b\u{1f}\n"), "a\\u0001b\\u001f\\n");
     }
 
     #[test]

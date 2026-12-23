@@ -378,10 +378,15 @@ fn fallback(line: &str, resolver: &impl Resolver) -> Command {
     {
         return Command::Assign { target, value };
     }
-    if let Some((target, value)) = split_assignment(line)
-        && translate_assignment(target, value, resolver).is_ok()
-    {
-        return Command::Assign { target: target.trim().to_owned(), value: value.trim().to_owned() };
+    if let Some((target, value)) = split_assignment(line) {
+        if translate_assignment(target, value, resolver).is_ok() {
+            return Command::Assign { target: target.trim().to_owned(), value: value.trim().to_owned() };
+        }
+        // `zf=1`: x64dbg names flags with an underscore.
+        let flag = format!("_{}", target.trim());
+        if crate::expr::is_register(resolver.arch(), &flag) && !crate::expr::is_register(resolver.arch(), target.trim()) {
+            return Command::Refused(format!("Flags are written {flag}, as in x64dbg: {flag}={}", value.trim()));
+        }
     }
     if looks_like_expression(line, resolver) {
         return Command::Evaluate(line.to_owned());
@@ -680,6 +685,7 @@ mod tests {
 
     #[test]
     fn assignments_and_expressions() {
+        assert_eq!(parse("zf=1"), Command::Refused("Flags are written _zf, as in x64dbg: _zf=1".into()));
         let assign = |t: &str, v: &str| Command::Assign { target: t.into(), value: v.into() };
         assert_eq!(parse("mov rax, 5"), assign("rax", "5"));
         assert_eq!(parse("rax=5"), assign("rax", "5"));

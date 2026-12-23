@@ -145,6 +145,15 @@ pub mod qobject {
         error: String,
     }
 
+    /// A place in the program's source: the innermost frame of the call stack that has one.
+    struct SourceLocation {
+        /// Empty without line information.
+        file: String,
+        line: i32,
+        /// The frame's level: 0 is where the program stopped, more is a caller.
+        level: i32,
+    }
+
     /// An expression's value as the dialogs that ask for one show it while it is typed.
     struct Evaluation {
         ok: bool,
@@ -421,6 +430,13 @@ pub mod qobject {
         #[cxx_name = "sendInput"]
         fn send_input(self: Pin<&mut Self>, text: &QString, eof: bool);
 
+        #[cxx_name = "sourceLocation"]
+        fn source_location(self: &Self) -> SourceLocation;
+
+        /// cutegdb's version.
+        #[cxx_name = "appVersion"]
+        fn app_version(self: &Self) -> QString;
+
         /// The loaded program's path; empty without one.
         #[cxx_name = "executablePath"]
         fn executable_path(self: &Self) -> QString;
@@ -533,6 +549,17 @@ pub mod qobject {
         #[cxx_name = "executeCommand"]
         fn execute_command(self: Pin<&mut Self>, command: &QString);
 
+        /// Sets a register, x64dbg flag (`_zf`) or memory (`qword:[rsp]`) to an x64dbg
+        /// expression, as editing in the views does: only a mistake is logged.
+        #[qinvokable]
+        #[cxx_name = "setRegister"]
+        fn set_register(self: Pin<&mut Self>, name: &QString, expression: &QString);
+
+        /// Flips one flag of the register view (`ZF`, AArch64's `N`).
+        #[qinvokable]
+        #[cxx_name = "toggleFlag"]
+        fn toggle_flag(self: Pin<&mut Self>, flag: &QString);
+
         #[qinvokable]
         #[cxx_name = "evaluateGoto"]
         fn evaluate_goto(self: Pin<&mut Self>, view: i32, expression: &QString);
@@ -550,6 +577,16 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "stepOver"]
         fn step_over(self: Pin<&mut Self>);
+
+        /// F11 / F10: one source line, into or over calls.
+        #[qinvokable]
+        #[cxx_name = "stepSource"]
+        fn step_source(self: Pin<&mut Self>, over: bool);
+
+        /// Shift+F9 / Ctrl+Alt+Shift+F9: run, passing or dropping the signal the program stopped with.
+        #[qinvokable]
+        #[cxx_name = "runSignal"]
+        fn run_signal(self: Pin<&mut Self>, pass: bool);
 
         #[qinvokable]
         #[cxx_name = "executeTillReturn"]
@@ -621,6 +658,8 @@ pub mod qobject {
         #[cxx_name = "patternError"]
         fn pattern_error(self: &Self, pattern: &QString) -> QString;
 
+        /// The instruction before `address`, or `address` itself while the bytes before it are
+        /// still being read.
         #[cxx_name = "previousInstruction"]
         fn previous_instruction(self: &Self, address: u64) -> u64;
 
@@ -644,7 +683,7 @@ pub mod qobject {
 }
 
 use qobject::{
-    AnnotationRow, BreakpointRow, DisasmRow, Encoding, Evaluation, FrameRow, GraphBlock, HandleRow, MapRow, ModuleRow, PatchRow,
+    AnnotationRow, BreakpointRow, DisasmRow, Encoding, Evaluation, FrameRow, SourceLocation, GraphBlock, HandleRow, MapRow, ModuleRow, PatchRow,
     PluginRow, PluginStatRow, ProcessRow, ReferenceRow, RegisterRow, SignalRow, StackRow, SymbolRow, ThreadRow, TraceRow,
 };
 
@@ -1017,6 +1056,26 @@ impl qobject::DebugSession {
         });
     }
 
+    fn set_register(self: Pin<&mut Self>, name: &QString, expression: &QString) {
+        let (register, value) = (name.to_string(), expression.to_string());
+        self.spawn_action(move |d| async move {
+            let resolver = SessionResolver::new(&d);
+            let expression = translate_assignment(&register, &value, &resolver)
+                .map_err(|e| DebugError::Invalid(format!("{register}={value}: {e}")))?;
+            d.assign(&expression).await
+        });
+    }
+
+    fn toggle_flag(self: Pin<&mut Self>, flag: &QString) {
+        let flag = flag.to_string();
+        let arch = self.arch();
+        let Some(&(_, bit)) = arch.flag_bits().iter().find(|(name, _)| name.eq_ignore_ascii_case(&flag)) else { return };
+        let register = arch.flags_register();
+        // A flags type cannot be cast, but arithmetic turns it into a number.
+        let expression = format!("${register} = (unsigned int)((${register} + 0) ^ {:#x})", 1u64 << bit);
+        self.spawn_action(move |d| async move { d.assign(&expression).await });
+    }
+
     fn evaluate_goto(self: Pin<&mut Self>, view: i32, expression: &QString) {
         let text = expression.to_string();
         let thread = self.qt_thread();
@@ -1046,6 +1105,14 @@ impl qobject::DebugSession {
 
     fn step_over(self: Pin<&mut Self>) {
         self.spawn_action(|d| async move { d.step_over().await });
+    }
+
+    fn step_source(self: Pin<&mut Self>, over: bool) {
+        self.spawn_action(move |d| async move { d.step_source(over).await });
+    }
+
+    fn run_signal(self: Pin<&mut Self>, pass: bool) {
+        self.spawn_action(move |d| async move { d.run_signal(pass).await });
     }
 
     fn execute_till_return(self: Pin<&mut Self>) {
@@ -1233,7 +1300,13 @@ impl qobject::DebugSession {
             return address.saturating_sub(4);
         }
         let start = address.saturating_sub(WINDOW);
+        let pending = !debugger.missing_pages(start, (address - start) as usize).is_empty();
         let bytes = self.bytes(&debugger, start, (address - start) as usize);
+        // Guessing before the bytes arrive would leave the view on a wrong instruction boundary
+        // for good. `address` itself says "not yet"; the view scrolls when memory arrives.
+        if pending {
+            return address;
+        }
         let readable = bytes.iter().rev().take_while(|b| b.is_some()).count();
         let code: Vec<u8> = bytes[bytes.len() - readable..].iter().map(|b| b.unwrap_or_default()).collect();
         self.with_disassembler(arch, |d| d.previous_instruction(&code, address))
@@ -1281,7 +1354,8 @@ impl qobject::DebugSession {
                     name: (*flag).to_owned(),
                     value: ((value >> bit) & 1).to_string(),
                     comment: String::new(),
-                    changed: flags.changed,
+                    // Only the flags that changed, not all of them when one did.
+                    changed: (flags.changed_bits >> bit) & 1 == 1,
                     group: 2,
                 });
             }
@@ -1297,12 +1371,12 @@ impl qobject::DebugSession {
                 });
             }
         }
-        const EXTRA_PREFIXES: [&str; 14] = [
-            "st", "fctrl", "fstat", "ftag", "fiseg", "fioff", "foseg", "fooff", "fop", "xmm", "mxcsr", "fs_base",
-            "gs_base", "fp",
-        ];
+        // The rest of what is read at each stop: x87, SSE/AVX, AVX-512 masks, FS/GS bases.
         for reg in &snapshot.registers {
-            if !EXTRA_PREFIXES.iter().any(|p| reg.name.starts_with(p)) || arch.general_registers().contains(&reg.name.as_str())
+            let name = reg.name.as_str();
+            if arch.general_registers().contains(&name)
+                || arch.segment_registers().contains(&name)
+                || [arch.flags_register(), arch.pc_register(), arch.sp_register()].contains(&name)
             {
                 continue;
             }
@@ -1984,6 +2058,26 @@ impl qobject::DebugSession {
 
     fn attach(self: Pin<&mut Self>, pid: u32) {
         self.spawn_action(move |d| async move { d.attach(pid).await });
+    }
+
+    fn source_location(&self) -> SourceLocation {
+        let views = self.rust().views.locked();
+        views
+            .frames
+            .iter()
+            .find_map(|frame| match (&frame.file, frame.line) {
+                (Some(file), Some(line)) => Some(SourceLocation {
+                    file: file.clone(),
+                    line: i32::try_from(line).unwrap_or(i32::MAX),
+                    level: i32::try_from(frame.level).unwrap_or(i32::MAX),
+                }),
+                _ => None,
+            })
+            .unwrap_or(SourceLocation { file: String::new(), line: 0, level: 0 })
+    }
+
+    fn app_version(&self) -> QString {
+        QString::from(env!("CARGO_PKG_VERSION"))
     }
 
     fn send_input(self: Pin<&mut Self>, text: &QString, eof: bool) {

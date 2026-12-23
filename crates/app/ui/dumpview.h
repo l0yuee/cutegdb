@@ -4,6 +4,7 @@
 #include "cutegdb/src/session.cxxqt.h"
 
 #include <cstdint>
+#include <optional>
 
 class DumpView : public BaseView {
     Q_OBJECT
@@ -17,14 +18,34 @@ public:
     void reset();
     void reload();
 
+signals:
+    // `size` bytes selected at `address`: Ctrl+E edits them.
+    void binaryEditRequested(std::uint64_t address, int size);
+    // CpuWidget::View and an address.
+    void followRequested(int view, std::uint64_t address);
+
 protected:
     void paintEvent(QPaintEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
+    void mousePressEvent(QMouseEvent* event) override;
+    void mouseMoveEvent(QMouseEvent* event) override;
+    void contextMenuEvent(QContextMenuEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     void scrollLines(int lines) override;
 
 private:
     static constexpr int BytesPerRow = 16;
+
+    // The byte under a point, in the hex or the text column.
+    std::optional<std::uint64_t> byteAt(const QPoint& point) const;
+    std::uint64_t selectionStart() const { return qMin(m_anchor, m_cursor); }
+    int selectionSize() const { return int(qMax(m_anchor, m_cursor) - selectionStart() + 1); }
+    void copySelection(int what);
+    std::optional<std::uint64_t> pointerAtSelection() const;
+
+    std::uint64_t m_anchor = 0;
+    std::uint64_t m_cursor = 0;
+    bool m_selected = false;
 
     std::uint64_t m_top = 0;
     bool m_loaded = false;

@@ -1,6 +1,8 @@
 #include "disassemblyview.h"
 #include "theme.h"
 
+#include <QApplication>
+#include <QClipboard>
 #include <QContextMenuEvent>
 #include <QKeyEvent>
 #include <QMenu>
@@ -58,6 +60,15 @@ DisassemblyView::DisassemblyView(DebugSession* session, QWidget* parent)
             emit binaryEditRequested(m_selection, int(m_rows[std::size_t(index)].size));
     });
     addViewAction(QKeySequence(Qt::Key_Return), [this] { followBranch(); });
+    addViewAction(QKeySequence::Copy, [this] {
+        if (m_loaded)
+            copySelection(0);
+    });
+    // x64dbg: Set New Origin Here.
+    addViewAction(QKeySequence(QStringLiteral("Ctrl+*")), [this] {
+        if (m_loaded && this->session()->debugState() == 1)
+            this->session()->setRegister(QStringLiteral("cip"), this->session()->formatAddress(m_selection));
+    });
     addViewAction(QKeySequence(Qt::Key_Enter), [this] { followBranch(); });
 }
 
@@ -68,6 +79,7 @@ void DisassemblyView::gotoAddress(std::uint64_t address, bool recordHistory)
         m_forward.clear();
     }
     m_top = address;
+    m_pendingUp = 0;
     m_loaded = true;
     reload();
     select(address);
@@ -76,8 +88,10 @@ void DisassemblyView::gotoAddress(std::uint64_t address, bool recordHistory)
 void DisassemblyView::followCip(std::uint64_t cip)
 {
     const int index = rowIndex(cip);
-    if (!m_loaded || index < 0 || index >= visibleRows() - 1)
+    if (!m_loaded || index < 0 || index >= visibleRows() - 1) {
         m_top = cip;
+        m_pendingUp = 0;
+    }
     m_loaded = true;
     reload();
     select(cip);
@@ -87,15 +101,74 @@ void DisassemblyView::reload()
 {
     if (!m_loaded)
         return;
+    if (m_pendingUp > 0) {
+        const int lines = m_pendingUp;
+        m_pendingUp = 0;
+        scrollUp(lines);
+        if (m_selectTopWhenScrolled && m_pendingUp == 0) {
+            m_selectTopWhenScrolled = false;
+            m_rows = session()->disassemble(m_top, visibleRows() + 1);
+            select(m_top);
+            return;
+        }
+    }
     m_rows = session()->disassemble(m_top, visibleRows() + 1);
     viewport()->update();
 }
 
-void DisassemblyView::select(std::uint64_t address)
+void DisassemblyView::reset()
+{
+    m_loaded = false;
+    m_pendingUp = 0;
+    m_rows = rust::Vec<DisasmRow>();
+    viewport()->update();
+}
+
+void DisassemblyView::select(std::uint64_t address, bool extend)
 {
     m_selection = address;
+    if (!extend)
+        m_anchor = address;
     viewport()->update();
     emit selectionChanged(address);
+}
+
+bool DisassemblyView::isSelected(std::uint64_t address) const
+{
+    return address >= qMin(m_anchor, m_selection) && address <= qMax(m_anchor, m_selection);
+}
+
+// 0: the selected lines as shown, 1: their addresses, 2: their bytes.
+void DisassemblyView::copySelection(int what)
+{
+    const std::uint64_t first = qMin(m_anchor, m_selection);
+    const std::uint64_t last = qMax(m_anchor, m_selection);
+    QStringList lines;
+    std::uint64_t address = first;
+    // At most 10000 lines: a selection is made by hand.
+    while (address <= last && lines.size() < 10000) {
+        const auto rows = session()->disassemble(address, 256);
+        if (rows.empty())
+            break;
+        for (const DisasmRow& row : rows) {
+            if (row.address > last || lines.size() >= 10000)
+                break;
+            const QString addressText = session()->formatAddress(row.address);
+            if (what == 1) {
+                lines << addressText;
+            } else if (what == 2) {
+                lines << qs(row.bytes);
+            } else {
+                QString line = QStringLiteral("%1 | %2 | %3").arg(addressText, qs(row.bytes).leftJustified(20),
+                    QStringLiteral("%1 %2").arg(qs(row.mnemonic), qs(row.operands)).trimmed().leftJustified(40));
+                if (!row.comment.empty())
+                    line += QStringLiteral(" | ") + qs(row.comment);
+                lines << line.trimmed();
+            }
+            address = row.address + std::max<std::uint32_t>(row.size, 1);
+        }
+    }
+    QApplication::clipboard()->setText(lines.join(QLatin1Char('\n')));
 }
 
 int DisassemblyView::rowIndex(std::uint64_t address) const
@@ -128,7 +201,8 @@ void DisassemblyView::contextMenuEvent(QContextMenuEvent* event)
     if (!m_loaded)
         return;
     const int row = event->pos().y() / rowHeight();
-    if (row >= 0 && std::size_t(row) < m_rows.size())
+    // A right-click inside a multi-row selection keeps it, for Copy.
+    if (row >= 0 && std::size_t(row) < m_rows.size() && !isSelected(m_rows[std::size_t(row)].address))
         select(m_rows[std::size_t(row)].address);
     const std::uint64_t address = m_selection;
 
@@ -158,6 +232,24 @@ void DisassemblyView::contextMenuEvent(QContextMenuEvent* event)
     add(&menu, tr("Find &references to selected address"), "X", [this, address] { emit referencesRequested(address); });
     add(&menu, tr("&Graph"), "G", [this, address] { emit graphRequested(address); });
     menu.addSeparator();
+    QMenu* copy = menu.addMenu(tr("&Copy"));
+    add(copy, tr("Selection"), "Ctrl+C", [this] { copySelection(0); });
+    add(copy, tr("Address"), nullptr, [this] { copySelection(1); });
+    add(copy, tr("Bytes"), nullptr, [this] { copySelection(2); });
+    QMenu* follow = menu.addMenu(tr("&Follow in Dump"));
+    add(follow, tr("Selected address"), nullptr, [this, address] { emit followInDumpRequested(address); });
+    const int selectedRow = rowIndex(address);
+    if (selectedRow >= 0 && m_rows[std::size_t(selectedRow)].has_target) {
+        const std::uint64_t target = m_rows[std::size_t(selectedRow)].target;
+        add(follow, tr("Destination %1").arg(session()->formatAddress(target)), nullptr,
+            [this, target] { emit followInDumpRequested(target); });
+    }
+    if (session()->debugState() == 1) {
+        add(&menu, tr("Set &New Origin Here"), "Ctrl+*", [this, address] {
+            session()->setRegister(QStringLiteral("cip"), session()->formatAddress(address));
+        });
+    }
+    menu.addSeparator();
     QMenu* go = menu.addMenu(tr("&Go to"));
     add(go, tr("Origin"), "*", [this] { gotoAddress(session()->currentAddress(), true); });
     add(go, tr("Expression"), "Ctrl+G", [this] { emit gotoExpressionRequested(); });
@@ -169,14 +261,30 @@ void DisassemblyView::scrollLines(int lines)
     if (!m_loaded || lines == 0)
         return;
     if (lines > 0) {
+        m_pendingUp = 0;
         const auto rows = session()->disassemble(m_top, lines + 1);
         if (rows.size() > std::size_t(lines))
             m_top = rows[std::size_t(lines)].address;
     } else {
-        for (int i = 0; i < -lines; ++i)
-            m_top = session()->previousInstruction(m_top);
+        // Wheel turns while the bytes above are read add up.
+        const int up = m_pendingUp - lines;
+        m_pendingUp = 0;
+        scrollUp(up);
     }
     reload();
+}
+
+void DisassemblyView::scrollUp(int lines)
+{
+    for (int i = 0; i < lines; ++i) {
+        const std::uint64_t previous = session()->previousInstruction(m_top);
+        if (previous == m_top) {
+            // The bytes above are being read (or this is address 0): finish when they arrive.
+            m_pendingUp = m_top == 0 ? 0 : lines - i;
+            return;
+        }
+        m_top = previous;
+    }
 }
 
 void DisassemblyView::followBranch()
@@ -194,15 +302,17 @@ void DisassemblyView::keyPressEvent(QKeyEvent* event)
     switch (event->key()) {
     case Qt::Key_Up:
         if (index > 0) {
-            select(m_rows[std::size_t(index - 1)].address);
+            select(m_rows[std::size_t(index - 1)].address, event->modifiers() & Qt::ShiftModifier);
         } else {
             scrollLines(-1);
+            // Selected once the row above is known, if it is still being read.
+            m_selectTopWhenScrolled = m_pendingUp > 0;
             select(m_top);
         }
         return;
     case Qt::Key_Down:
         if (index >= 0 && index + 1 < visibleRows()) {
-            select(m_rows[std::size_t(index + 1)].address);
+            select(m_rows[std::size_t(index + 1)].address, event->modifiers() & Qt::ShiftModifier);
         } else {
             scrollLines(1);
             if (!m_rows.empty())
@@ -254,7 +364,7 @@ void DisassemblyView::mousePressEvent(QMouseEvent* event)
     // Clicking the bullet column toggles a breakpoint, as in x64dbg.
     if (event->position().x() < sidebarWidth() && event->button() == Qt::LeftButton)
         session()->toggleBreakpoint(address);
-    select(address);
+    select(address, event->button() == Qt::LeftButton && (event->modifiers() & Qt::ShiftModifier));
 }
 
 void DisassemblyView::resizeEvent(QResizeEvent* event)
@@ -285,7 +395,7 @@ void DisassemblyView::paintEvent(QPaintEvent*)
     for (int i = 0; i < rows; ++i) {
         const DisasmRow& row = m_rows[std::size_t(i)];
         const int y = i * rh;
-        if (row.address == m_selection)
+        if (isSelected(row.address))
             p.fillRect(QRect(side, y, viewport()->width() - side, rh), theme::Selection);
 
         QRect addressRect(side, y, addressWidth, rh);

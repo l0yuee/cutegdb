@@ -17,6 +17,19 @@ BaseView::BaseView(DebugSession* session, QWidget* parent)
     bar->setRange(0, 100);
     bar->setPageStep(10);
     bar->setValue(50);
+    // The views are windows on a 64-bit address space, so the thumb stays in the middle: dragging
+    // it scrolls by how far it moved (a tenth of the track is a page) and it springs back.
+    connect(bar, &QAbstractSlider::sliderMoved, this, [this](int position) {
+        const int moved = position - m_sliderAt;
+        m_sliderAt = position;
+        if (moved != 0)
+            scrollLines(moved * visibleRows() / 10);
+    });
+    connect(bar, &QAbstractSlider::sliderPressed, this, [this, bar] { m_sliderAt = bar->sliderPosition(); });
+    connect(bar, &QAbstractSlider::sliderReleased, this, [this, bar] {
+        m_sliderAt = 50;
+        bar->setSliderPosition(50);
+    });
     connect(bar, &QAbstractSlider::actionTriggered, this, [this, bar](int action) {
         switch (action) {
         case QAbstractSlider::SliderSingleStepAdd:
@@ -31,6 +44,9 @@ BaseView::BaseView(DebugSession* session, QWidget* parent)
         case QAbstractSlider::SliderPageStepSub:
             scrollLines(-visibleRows());
             break;
+        case QAbstractSlider::SliderMove:
+            // Handled by sliderMoved; the thumb follows the mouse until it is released.
+            return;
         default:
             break;
         }
