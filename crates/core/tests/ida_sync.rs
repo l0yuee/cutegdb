@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use cutegdb_core::{RetSyncClient, RetSyncConfig};
+use cutegdb_core::{IdaRequest, RetSyncClient, RetSyncConfig};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::net::tcp::OwnedReadHalf;
@@ -26,7 +26,7 @@ async fn line(reader: &mut BufReader<OwnedReadHalf>) -> String {
     buf.trim_end().to_owned()
 }
 
-async fn next_command(inbound: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> String {
+async fn next_command(inbound: &mut tokio::sync::mpsc::Receiver<IdaRequest>) -> IdaRequest {
     tokio::time::timeout(Duration::from_secs(5), inbound.recv())
         .await
         .expect("timed out waiting for an inbound command")
@@ -71,11 +71,23 @@ async fn speaks_the_ret_sync_protocol_both_ways() {
         "[notice]{\"type\":\"bc\",\"msg\":\"oneshot\",\"base\":93824992231424,\"offset\":93824992236032}"
     );
 
-    // Reverse channel: commands from IDA are delivered for the debugger to run.
-    write_half.write_all(b"si\nb *0x555555555200\n").await.unwrap();
+    // Reverse channel: IDA's debugger commands are delivered as requests, anything else as
+    // ignored, an endless line included.
+    write_half.write_all(b"si\nb *0x555555555200\n\nshell id\n").await.unwrap();
+    write_half.write_all(&vec![b'A'; 100_000]).await.unwrap();
+    write_half.write_all(b"\nthb *0x555555555200\n").await.unwrap();
     write_half.flush().await.unwrap();
-    assert_eq!(next_command(&mut inbound).await, "si");
-    assert_eq!(next_command(&mut inbound).await, "b *0x555555555200");
+    assert_eq!(next_command(&mut inbound).await, IdaRequest::StepInto);
+    assert_eq!(
+        next_command(&mut inbound).await,
+        IdaRequest::Breakpoint { address: BP, hardware: false, temporary: false }
+    );
+    assert_eq!(next_command(&mut inbound).await, IdaRequest::Ignored("shell id".into()));
+    assert!(matches!(next_command(&mut inbound).await, IdaRequest::Ignored(text) if text.starts_with("AAAA")));
+    assert_eq!(
+        next_command(&mut inbound).await,
+        IdaRequest::Breakpoint { address: BP, hardware: true, temporary: true }
+    );
 
     // Disabling says goodbye.
     client.set_enabled(false);

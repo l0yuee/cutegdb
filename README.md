@@ -74,9 +74,10 @@ extra on the IDA side.
   instruction and highlights it. A synthesized step-over or run-to-return syncs
   once, at the final instruction, so IDA never flickers through the intermediate
   steps. Breakpoints you set in cutegdb are marked in IDA too.
-- **IDA → debugger** — ret-sync's hotkeys in IDA drive cutegdb back: step (F10),
-  trace (F11), continue (Alt-F5), and set/one-shot/hardware breakpoints at the
-  cursor (F2 / F3 / Ctrl-F2).
+- **IDA → debugger** — ret-sync's hotkeys in IDA drive cutegdb back: step over
+  (F10), step into (F11), continue (Alt-F5), start (Ctrl-Alt-F5), and breakpoints
+  at the cursor (F2 / F3 / Ctrl-F2 / Ctrl-F3). Only these commands are accepted
+  from IDA; nothing it sends is passed to GDB as a command.
 
 Addresses are rebased automatically on IDA's side, so ASLR/PIE and shared
 libraries just work. Enable it from **Plugins → Debugger integration → IDA Pro

@@ -27,7 +27,7 @@ pub use debugger::{DebugError, DebugEvent, DebugState, Debugger, Snapshot, StopR
 pub use disasm::{Disassembler, InsnKind, Instruction, Reference, ReferenceKind};
 pub use format::{display_operands, format_operands};
 pub use graph::{Block, EdgeKind, FunctionGraph, build_graph};
-pub use ida_sync::{RetSyncClient, RetSyncConfig};
+pub use ida_sync::{IdaRequest, RetSyncClient, RetSyncConfig};
 pub use insn_info::{InfoContext, describe_instruction, jump_taken};
 pub use inspect::{FileHandle, Frame, SignalInfo, ThreadInfo, parse_frames, parse_process_id, parse_signals, parse_threads};
 pub use memory::{MemoryCache, PAGE_SIZE};

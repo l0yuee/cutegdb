@@ -7,7 +7,7 @@ use crate::pty::InferiorTty;
 use crate::registers::{RegValue, Register, parse_value};
 use crate::assembler::assemble;
 use crate::breakpoints::{Breakpoint, BreakpointKind, WatchAccess, parse_breakpoint, parse_breakpoint_table};
-use crate::ida_sync::{RetSyncClient, RetSyncConfig};
+use crate::ida_sync::{IdaRequest, RetSyncClient, RetSyncConfig};
 use crate::database::{Database, ModuleAddress, Patch, database_path, export_patched_file};
 use crate::disasm::Reference;
 use crate::search::{Pattern, StringReference, find_strings};
@@ -220,18 +220,13 @@ impl Debugger {
             ida_sync,
         });
         tokio::spawn(event_loop(Arc::downgrade(&debugger), mi_events));
-        // Run commands IDA sends back (step, breakpoints, …) as gdb console
-        // commands, so they drive the debugger and refresh its views normally.
+        // Carry out what IDA asks for (steps, breakpoints, ...) like the same actions in the UI.
         tokio::spawn({
             let weak = Arc::downgrade(&debugger);
             async move {
-                while let Some(command) = ida_inbound.recv().await {
+                while let Some(request) = ida_inbound.recv().await {
                     let Some(debugger) = weak.upgrade() else { return };
-                    if command == "syncoff" {
-                        debugger.set_ida_sync(false);
-                    } else {
-                        let _ = debugger.execute_user_command(&command).await;
-                    }
+                    debugger.handle_ida_request(request).await;
                 }
             }
         });
@@ -642,11 +637,25 @@ impl Debugger {
 
     /// Software (`int3`) or hardware execution breakpoint; returns gdb's breakpoint number.
     pub async fn set_breakpoint(&self, address: u64, hardware: bool) -> Result<u32> {
-        let flag = if hardware { "-h " } else { "" };
-        let r = self.gdb.execute_quiet(&format!("-break-insert {flag}*0x{address:x}")).await?;
+        self.insert_breakpoint(address, hardware, false).await
+    }
+
+    /// A temporary breakpoint is deleted when it is hit, and before the next process starts.
+    async fn insert_breakpoint(&self, address: u64, hardware: bool, temporary: bool) -> Result<u32> {
+        let flags = format!("{}{}", if temporary { "-t " } else { "" }, if hardware { "-h " } else { "" });
+        let r = self.gdb.execute_quiet(&format!("-break-insert {flags}*0x{address:x}")).await?;
         let number = self.store_reported_breakpoint(&r.results)?;
+        if temporary {
+            self.inner.lock().unwrap().temporaries.push(number);
+        }
         let shown = self.arch().unwrap_or(Arch::X86_64).format_address(address);
-        self.log(format!("{} at {shown} set!", if hardware { "Hardware breakpoint" } else { "Breakpoint" }));
+        let kind = match (temporary, hardware) {
+            (false, false) => "Breakpoint",
+            (false, true) => "Hardware breakpoint",
+            (true, false) => "One-shot breakpoint",
+            (true, true) => "One-shot hardware breakpoint",
+        };
+        self.log(format!("{kind} at {shown} set!"));
         self.mark_breakpoint_in_ida(address);
         Ok(number)
     }
@@ -1379,6 +1388,37 @@ impl Debugger {
             } else {
                 self.log("IDA Pro sync: disconnected");
             }
+        }
+    }
+
+    /// Carries out a request that came from IDA over the sync connection.
+    async fn handle_ida_request(&self, request: IdaRequest) {
+        let result = match &request {
+            IdaRequest::StepInto => self.step_into().await,
+            IdaRequest::StepOver => self.step_over().await,
+            // Only a paused process continues; `run` would also start a new one.
+            IdaRequest::Continue => match self.require_paused() {
+                Ok(()) => self.run().await,
+                Err(e) => Err(e),
+            },
+            IdaRequest::Run => match self.state() {
+                DebugState::Loaded | DebugState::Terminated => self.start().await,
+                _ => Err(DebugError::Invalid("the program is already running".into())),
+            },
+            IdaRequest::Breakpoint { address, hardware, temporary } => {
+                self.insert_breakpoint(*address, *hardware, *temporary).await.map(drop)
+            }
+            IdaRequest::SyncOff => {
+                self.set_ida_sync(false);
+                Ok(())
+            }
+            IdaRequest::Ignored(_) => {
+                self.log(format!("IDA Pro sync: ignored {request}, which cutegdb does not carry out"));
+                Ok(())
+            }
+        };
+        if let Err(e) = result {
+            self.log(format!("IDA Pro sync: could not {request}: {e}"));
         }
     }
 

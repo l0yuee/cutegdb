@@ -162,14 +162,18 @@ IDA.
 
   | IDA hotkey | Action in cutegdb |
   |---|---|
-  | F10 | single-step |
-  | F11 | single-trace (step) |
+  | F10 | step over |
+  | F11 | step into |
   | Alt-F5 | continue |
+  | Ctrl-Alt-F5 | start the program (only when it is not running) |
   | F2 / F3 | breakpoint / one-shot breakpoint at the cursor |
-  | Ctrl-F2 | hardware breakpoint at the cursor |
+  | Ctrl-F2 / Ctrl-F3 | hardware / one-shot hardware breakpoint at the cursor |
 
-  These arrive as ordinary GDB commands and run through the normal command path,
-  so cutegdb's views refresh and the resulting location syncs straight back.
+  cutegdb carries these out like the same actions in its own window, so the
+  views refresh and the new location syncs straight back. It accepts nothing
+  else from IDA: lines other than these commands (`si`, `ni`, `continue`, `run`,
+  `b`/`hb`/`tb`/`thb *ADDRESS`, `syncoff`) are ignored and noted in the log, and
+  are never passed to GDB. ret-sync's *translate* (Alt-F2) is not supported.
 
 ### Rebasing and remote IDA
 
@@ -192,8 +196,11 @@ either:
 The endpoint is read when gdb starts, so set it before launching cutegdb. The
 current sync target and count are shown in **Plugins → Plugin status…**.
 
-> The reverse channel runs the GDB commands IDA sends, so only enable the plugin
-> with a dispatcher you trust (localhost, or a host you configured).
+> Whatever listens on the dispatcher's port receives the module paths and
+> addresses of every pause, and can step, continue and set breakpoints; it
+> cannot run other GDB or shell commands. Any local program can listen on
+> `127.0.0.1:9100` before IDA does, the debuggee included, so turn the plugin
+> off when you are not using IDA.
 
 ## 9. Examples
 

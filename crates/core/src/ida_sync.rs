@@ -4,7 +4,7 @@
 //! Unlike the anti-anti-debug / anti-anti-VM plugins (which run inside gdb's
 //! Python to fool the target), this is a *front-end* concern: whenever the
 //! debugger pauses, push the current address to IDA so its cursor follows along;
-//! whenever IDA sends a command back, run it in the debugger. The debugger drives
+//! whenever IDA sends one of its debugger commands back, carry it out. The debugger drives
 //! it from its single `Paused` choke point, so a synthesized step-over or
 //! run-to-return syncs once, at the final instruction, with no cursor flicker.
 //!
@@ -26,18 +26,131 @@
 //! `ea = offset - base + get_imagebase()`, so cutegdb never needs to know IDA's
 //! image base; this is correct for PIE, non-PIE and shared libraries. The
 //! current-line highlight is applied by the IDA side on each `loc`, so it comes
-//! for free. The reverse channel is plain, newline-delimited gdb command strings
-//! (`si`, `ni`, `continue`, `b *0x…`, …) that the debugger executes, plus the
-//! special `syncoff`.
+//! for free. The reverse channel is newline-delimited gdb command strings: ret-sync's
+//! gdb dialect sends `si`, `ni`, `continue`, `run`, `b *0x…`, `hb *0x…`, `tb *0x…`,
+//! `thb *0x…` and `translate …` (not supported); ret-sync's own gdb client also
+//! understands `syncoff`.
+//!
+//! Only those are understood ([`IdaRequest`]); the text never reaches gdb. Whoever
+//! listens on the dispatcher's port can send anything, and that can be any local
+//! program, the debuggee included: passed to gdb, `shell …` or `python …` would run
+//! with the user's rights.
 
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+
+/// What IDA asked the debugger to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IdaRequest {
+    StepInto,
+    StepOver,
+    Continue,
+    /// Start the program if it is not running. gdb's `run` would also restart a live process.
+    Run,
+    Breakpoint { address: u64, hardware: bool, temporary: bool },
+    /// Turn the sync off.
+    SyncOff,
+    /// A line that is none of the above, shortened to something printable for the log.
+    Ignored(String),
+}
+
+impl IdaRequest {
+    /// The request in a line of ret-sync's gdb dialect.
+    pub fn parse(line: &str) -> IdaRequest {
+        use IdaRequest::*;
+        let line = line.trim();
+        let (verb, rest) = line.split_once(char::is_whitespace).map_or((line, ""), |(verb, rest)| (verb, rest.trim()));
+        let breakpoint = |hardware, temporary| {
+            breakpoint_address(rest).map(|address| Breakpoint { address, hardware, temporary })
+        };
+        let request = match (verb, rest.is_empty()) {
+            ("si" | "stepi", true) => Some(StepInto),
+            ("ni" | "nexti", true) => Some(StepOver),
+            ("c" | "continue", true) => Some(Continue),
+            ("r" | "run", true) => Some(Run),
+            ("syncoff", true) => Some(SyncOff),
+            ("b" | "break", false) => breakpoint(false, false),
+            ("hb" | "hbreak", false) => breakpoint(true, false),
+            ("tb" | "tbreak", false) => breakpoint(false, true),
+            ("thb" | "thbreak", false) => breakpoint(true, true),
+            _ => None,
+        };
+        request.unwrap_or_else(|| Ignored(printable(line)))
+    }
+}
+
+impl std::fmt::Display for IdaRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            IdaRequest::StepInto => f.write_str("step into"),
+            IdaRequest::StepOver => f.write_str("step over"),
+            IdaRequest::Continue => f.write_str("continue"),
+            IdaRequest::Run => f.write_str("start the program"),
+            IdaRequest::Breakpoint { address, hardware, temporary } => write!(
+                f,
+                "set a {}{}breakpoint at 0x{address:x}",
+                if *temporary { "one-shot " } else { "" },
+                if *hardware { "hardware " } else { "" }
+            ),
+            IdaRequest::SyncOff => f.write_str("turn sync off"),
+            IdaRequest::Ignored(text) => write!(f, "\"{text}\""),
+        }
+    }
+}
+
+/// `*0x401000` or `*4198400`, the form ret-sync sends: a plain address, no gdb expression.
+fn breakpoint_address(text: &str) -> Option<u64> {
+    let number = text.strip_prefix('*')?.trim();
+    let (digits, radix) = match number.strip_prefix("0x").or_else(|| number.strip_prefix("0X")) {
+        Some(hex) => (hex, 16),
+        None => (number, 10),
+    };
+    // `from_str_radix` would also accept a sign.
+    let valid = !digits.is_empty() && digits.chars().all(|c| c.is_digit(radix));
+    valid.then(|| u64::from_str_radix(digits, radix).ok()).flatten()
+}
+
+/// `text` without control characters and cut short, safe to put in the log.
+fn printable(text: &str) -> String {
+    const SHOWN: usize = 60;
+    let mut shown: String = text.chars().take(SHOWN).map(|c| if c.is_control() { '?' } else { c }).collect();
+    if text.chars().count() > SHOWN {
+        shown.push('…');
+    }
+    shown
+}
+
+/// The longest line accepted from the dispatcher. ret-sync's commands are a few dozen bytes;
+/// the limit keeps a peer from filling memory with one endless line.
+const MAX_LINE: usize = 1024;
+
+/// Reads one line of at most `MAX_LINE` bytes, skipping the rest of a longer one. Returns the
+/// text and whether the line was too long, or `None` at the end of the stream.
+async fn read_bounded_line(reader: &mut (impl AsyncBufRead + Unpin), buf: &mut Vec<u8>) -> std::io::Result<Option<(String, bool)>> {
+    let limit = MAX_LINE as u64 + 1;
+    buf.clear();
+    if (&mut *reader).take(limit).read_until(b'\n', buf).await? == 0 {
+        return Ok(None);
+    }
+    let complete = buf.last() == Some(&b'\n') || buf.len() < limit as usize;
+    let text = String::from_utf8_lossy(buf).into_owned();
+    if !complete {
+        let mut rest = Vec::new();
+        loop {
+            rest.clear();
+            if (&mut *reader).take(limit).read_until(b'\n', &mut rest).await? == 0 || rest.last() == Some(&b'\n') {
+                break;
+            }
+        }
+    }
+    Ok(Some((text, !complete)))
+}
 
 /// Where the ret-sync dispatcher lives. Read once, at gdb startup.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,11 +257,12 @@ pub struct RetSyncClient {
 
 impl RetSyncClient {
     /// Spawns the connection worker and returns the client together with the
-    /// stream of inbound gdb command strings (IDA → debugger) for the caller to
-    /// execute. Must be called inside a Tokio runtime.
-    pub fn new(config: RetSyncConfig) -> (Arc<Self>, mpsc::UnboundedReceiver<String>) {
+    /// stream of requests from IDA for the caller to carry out. Must be called
+    /// inside a Tokio runtime.
+    pub fn new(config: RetSyncConfig) -> (Arc<Self>, mpsc::Receiver<IdaRequest>) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+        // Bounded: a peer that sends faster than the debugger can follow is slowed down.
+        let (inbound_tx, inbound_rx) = mpsc::channel(32);
         let count = Arc::new(AtomicU64::new(0));
         tokio::spawn(worker(config.clone(), cmd_rx, inbound_tx, count.clone()));
         let client = Arc::new(Self { cmd_tx, enabled: AtomicBool::new(false), count, config });
@@ -208,7 +322,7 @@ enum ServeEnd {
 async fn worker(
     config: RetSyncConfig,
     mut cmd_rx: mpsc::UnboundedReceiver<Cmd>,
-    inbound_tx: mpsc::UnboundedSender<String>,
+    inbound_tx: mpsc::Sender<IdaRequest>,
     count: Arc<AtomicU64>,
 ) {
     let mut enabled = false;
@@ -279,7 +393,7 @@ async fn idle_wait(
 async fn serve(
     stream: TcpStream,
     cmd_rx: &mut mpsc::UnboundedReceiver<Cmd>,
-    inbound_tx: &mpsc::UnboundedSender<String>,
+    inbound_tx: &mpsc::Sender<IdaRequest>,
     count: &Arc<AtomicU64>,
     enabled: &mut bool,
     pending: &mut Option<(String, u64, u64)>,
@@ -298,22 +412,19 @@ async fn serve(
         return ServeEnd::Disconnected;
     }
 
-    // Reader task: forwards inbound command lines and signals when the peer goes away.
+    // Reader task: forwards requests from IDA and signals when the peer goes away.
     let (dead_tx, mut dead_rx) = mpsc::channel::<()>(1);
     let inbound = inbound_tx.clone();
     let reader = tokio::spawn(async move {
         let mut lines = BufReader::new(read_half);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match lines.read_line(&mut line).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let command = line.trim();
-                    if !command.is_empty() && inbound.send(command.to_owned()).is_err() {
-                        break;
-                    }
-                }
+        let mut buf = Vec::new();
+        while let Ok(Some((line, too_long))) = read_bounded_line(&mut lines, &mut buf).await {
+            let request = if too_long { IdaRequest::Ignored(printable(&line)) } else { IdaRequest::parse(&line) };
+            if request == IdaRequest::Ignored(String::new()) {
+                continue; // an empty line
+            }
+            if inbound.send(request).await.is_err() {
+                break;
             }
         }
         let _ = dead_tx.send(()).await;
@@ -433,6 +544,62 @@ mod tests {
             "[notice]{\"type\":\"bc\",\"msg\":\"oneshot\",\"base\":4194304,\"offset\":4198912}\n"
         );
         assert_eq!(msg_dbg_quit(), "[notice]{\"type\":\"dbg_quit\",\"msg\":\"dbg disconnected\"}\n");
+    }
+
+    #[test]
+    fn only_ret_sync_debugger_commands_are_understood() {
+        use IdaRequest::*;
+        let parse = IdaRequest::parse;
+        assert_eq!(parse("si"), StepInto);
+        assert_eq!(parse(" stepi \r"), StepInto);
+        assert_eq!((parse("ni"), parse("nexti")), (StepOver, StepOver));
+        assert_eq!((parse("continue"), parse("c")), (Continue, Continue));
+        assert_eq!(parse("run"), Run);
+        assert_eq!(parse("syncoff"), SyncOff);
+        let bp = |address, hardware, temporary| Breakpoint { address, hardware, temporary };
+        assert_eq!(parse("b *0x555555555200"), bp(0x5555_5555_5200, false, false));
+        assert_eq!(parse("break *4198400"), bp(0x40_1000, false, false));
+        assert_eq!(parse("hb *0x401000"), bp(0x40_1000, true, false));
+        assert_eq!(parse("tb *0X401000"), bp(0x40_1000, false, true));
+        assert_eq!(parse("thb  * 0x401000"), bp(0x40_1000, true, true));
+
+        // Everything else is refused, however gdb would read it.
+        for line in [
+            "shell touch /tmp/x",
+            "python import os; os.system('id')",
+            "-gdb-exit",
+            "-interpreter-exec console \"shell id\"",
+            "pipe info registers | sh",
+            "source /tmp/evil.gdb",
+            "b main",
+            "b *$pc",
+            "b *0x401000 if $rax == 0",
+            "b *+5",
+            "b *0x",
+            "si 1000",
+            "run --evil-argument",
+            "translate 0x400000 0x401000 hello",
+            "continue 5",
+            "kill",
+        ] {
+            assert!(matches!(parse(line), Ignored(_)), "{line}");
+        }
+        assert_eq!(parse("\u{1b}[2Jshell\tid"), Ignored("?[2Jshell?id".into()));
+        assert_eq!(parse(&"x".repeat(100)), Ignored(format!("{}…", "x".repeat(60))));
+    }
+
+    #[tokio::test]
+    async fn long_lines_are_cut_and_skipped() {
+        let input = format!("{}\nsi\nlast", "y".repeat(5000));
+        let mut reader = BufReader::new(input.as_bytes());
+        let mut buf = Vec::new();
+        let (first, too_long) = read_bounded_line(&mut reader, &mut buf).await.unwrap().unwrap();
+        assert!(too_long);
+        assert_eq!(first.len(), MAX_LINE + 1);
+        assert_eq!(read_bounded_line(&mut reader, &mut buf).await.unwrap(), Some(("si\n".into(), false)));
+        assert_eq!(read_bounded_line(&mut reader, &mut buf).await.unwrap(), Some(("last".into(), false)));
+        assert_eq!(read_bounded_line(&mut reader, &mut buf).await.unwrap(), None);
+        assert!(buf.capacity() < 2 * MAX_LINE, "an endless line is never held whole");
     }
 
     #[test]

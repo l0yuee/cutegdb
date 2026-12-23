@@ -66,8 +66,9 @@ IDA 插件**——IDA 一侧无需安装任何额外东西。
 - **调试器 → IDA** —— cutegdb 每次暂停（单步、步入/步过、执行到返回、命中断点、跳转、跟踪
   结束……）时，IDA 都会跳转到同一条指令并高亮。步过或执行到返回只在最终指令处同步一次，因此
   IDA 不会在中间步骤间闪烁。在 cutegdb 中设置的断点也会在 IDA 中标记。
-- **IDA → 调试器** —— ret-sync 在 IDA 中的快捷键可反向驱动 cutegdb：单步（F10）、跟踪
-  （F11）、继续（Alt-F5），以及在光标处设置普通/一次性/硬件断点（F2 / F3 / Ctrl-F2）。
+- **IDA → 调试器** —— ret-sync 在 IDA 中的快捷键可反向驱动 cutegdb：步过（F10）、步入
+  （F11）、继续（Alt-F5）、启动（Ctrl-Alt-F5），以及在光标处设置断点（F2 / F3 / Ctrl-F2 /
+  Ctrl-F3）。cutegdb 只接受这些命令，IDA 发来的任何内容都不会作为命令交给 GDB。
 
 地址由 IDA 一侧自动重定位，因此 ASLR/PIE 与共享库都能直接工作。在 **Plugins（插件）→
 Debugger integration（调试器集成）→ IDA Pro sync** 中启用，选择会跨会话记忆。若 IDA 在
