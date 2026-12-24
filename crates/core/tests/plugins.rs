@@ -41,7 +41,8 @@ async fn framework_installs_and_reports_activity() {
 }
 
 /// Runs `exe` to its end with `plugins` active and returns its output.
-async fn output_with(exe: &std::path::Path, plugins: &[&str]) -> Vec<String> {
+/// The program's output, and the log (with the plugins' own messages) for a failure message.
+async fn output_with(exe: &std::path::Path, plugins: &[&str]) -> (Vec<String>, Vec<String>) {
     let mut session = Session::open(exe, &[]).await;
     session.next_pause().await;
     session.dbg.run().await.unwrap();
@@ -55,7 +56,7 @@ async fn output_with(exe: &std::path::Path, plugins: &[&str]) -> Vec<String> {
     while session.output.len() < 2 {
         session.next_event().await;
     }
-    session.output
+    (session.output, session.logs)
 }
 
 #[tokio::test]
@@ -69,11 +70,13 @@ async fn instruction_operands_are_not_mistaken_for_instructions() {
     std::fs::create_dir_all(&dir).unwrap();
     let exe = dir.join("opcodes");
     std::fs::copy(&built, &exe).unwrap();
-    assert_eq!(output_with(&exe, &["cpuid_spoof", "timing_normalizer"]).await, ["a20f 310f", "hypervisor leaf: 0"]);
+    let (output, logs) = output_with(&exe, &["cpuid_spoof", "timing_normalizer"]).await;
+    assert_eq!(output, ["a20f 310f", "hypervisor leaf: 0"], "log: {logs:#?}");
 
     // The same without symbols, where instruction boundaries have to be found by decoding.
     assert!(std::process::Command::new("strip").arg(&exe).status().unwrap().success());
-    assert_eq!(output_with(&exe, &["cpuid_spoof", "timing_normalizer"]).await, ["a20f 310f", "hypervisor leaf: 0"]);
+    let (output, logs) = output_with(&exe, &["cpuid_spoof", "timing_normalizer"]).await;
+    assert_eq!(output, ["a20f 310f", "hypervisor leaf: 0"], "log: {logs:#?}");
 }
 
 #[tokio::test]
@@ -83,6 +86,7 @@ async fn reused_descriptors_are_read_unmodified() {
         return;
     };
     for plugins in [&[][..], &["swbp_cloak"]] {
-        assert_eq!(output_with(&exe, plugins).await, ["same descriptor: 1", "ELF magic: 1"], "{plugins:?}");
+        let (output, logs) = output_with(&exe, plugins).await;
+        assert_eq!(output, ["same descriptor: 1", "ELF magic: 1"], "{plugins:?}, log: {logs:#?}");
     }
 }

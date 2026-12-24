@@ -875,6 +875,11 @@ class CpuidSpoof(Plugin):
     Breakpoints every cpuid site in the target and, after each executes, clears the
     hypervisor-present bit (leaf 1), blanks the hypervisor vendor leaves
     (0x40000000..) and scrubs the brand string (0x80000002..).
+
+    The breakpoint on a cpuid turns itself off until the one after it is hit, so gdb resumes
+    without single-stepping the cpuid: some hypervisors (Hyper-V among them) deliver the
+    single-step trap after an emulated cpuid one instruction late, which would skip the
+    breakpoint after it and leave the result unchanged.
     """
 
     id = "cpuid_spoof"
@@ -887,8 +892,12 @@ class CpuidSpoof(Plugin):
         sites = _instruction_sites(_frame_architecture(), ((b"\x0f\xa2", "cpuid"),))
         for addr, length in sites:
             # Capture the requested leaf before cpuid runs; patch results just after.
-            self.track(_AddrBP(addr, self, self._pre))
-            self.track(_AddrBP(addr + length, self, self._post))
+            before = _AddrBP(addr, self, None)
+            before.handler = lambda before=before: self._pre(before)
+            after = _AddrBP(addr + length, self, None)
+            after.handler = lambda before=before: self._post(before)
+            self.track(before)
+            self.track(after)
         emit(self.id, "watching %d cpuid site(s)" % len(sites))
 
     def _ptid(self):
@@ -897,10 +906,12 @@ class CpuidSpoof(Plugin):
         except Exception:
             return 0
 
-    def _pre(self):
+    def _pre(self, before):
         self.leaf[self._ptid()] = (reg32("eax"), reg32("ecx"))
+        before.enabled = False
 
-    def _post(self):
+    def _post(self, before):
+        before.enabled = True
         leaf, _sub = self.leaf.pop(self._ptid(), (None, None))
         if leaf is None:
             return

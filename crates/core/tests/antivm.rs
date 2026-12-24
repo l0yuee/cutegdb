@@ -9,7 +9,8 @@ use common::{Session, example};
 use cutegdb_core::{DebugEvent, DebugState};
 use std::time::Duration;
 
-/// Runs an `examples/anti-vm/<relpath>` program with the given plugins and returns its output.
+/// Runs an `examples/anti-vm/<relpath>` program with the given plugins and returns its output,
+/// followed by the log lines (the plugins' own messages among them) for failure messages.
 async fn run_example(name: &str, relpath: &str, plugins: &[&str]) -> Vec<String> {
     let exe = example(name, relpath, "gcc", &[]).expect("gcc builds the example");
     let mut session = Session::open(&exe, &[]).await;
@@ -37,14 +38,16 @@ async fn run_example(name: &str, relpath: &str, plugins: &[&str]) -> Vec<String>
             _ => break,
         }
     }
-    session.output.clone()
+    let mut lines = session.output.clone();
+    lines.extend(session.logs.iter().map(|l| format!("log: {l}")));
+    lines
 }
 
 /// The check names (before the ':') that reported DETECTED, excluding the RESULT summary.
 fn flagged(output: &[String]) -> Vec<String> {
     output
         .iter()
-        .filter(|l| l.ends_with("DETECTED") && !l.starts_with("RESULT:"))
+        .filter(|l| l.ends_with("DETECTED") && !l.starts_with("RESULT:") && !l.starts_with("log: "))
         .map(|l| l.split(':').next().unwrap().to_owned())
         .collect()
 }
@@ -87,6 +90,9 @@ async fn plugins_defeat_every_vm_check() {
             );
         }
         assert!(out.iter().any(|l| l == "RESULT: CLEAN"), "{source}: {out:?}");
-        assert!(!out.iter().any(|l| l.ends_with("DETECTED")), "{source}: a check still fired: {out:?}");
+        assert!(
+            !out.iter().any(|l| l.ends_with("DETECTED") && !l.starts_with("log: ")),
+            "{source}: a check still fired: {out:?}"
+        );
     }
 }
