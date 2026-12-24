@@ -24,7 +24,8 @@ pub use assembler::{AsmError, assemble, resolve_address};
 pub use breakpoints::{Breakpoint, BreakpointKind, WatchAccess, parse_breakpoint, parse_breakpoint_table};
 pub use database::{
     Annotation, DATABASE_VERSION, Database, ExportReport, ModuleAddress, OpenProblem, Patch, SavedBreakpoint,
-    database_path, database_path_of, export_patched_file, file_offset, legacy_database_path,
+    database_path, database_path_in, database_path_of, default_database_dir, export_patched_file, file_offset,
+    legacy_database_path,
 };
 pub use debugger::{
     DebugError, DebugEvent, DebugState, Debugger, Snapshot, StopReason, TraceEntry, TraceOptions, resolve_name,

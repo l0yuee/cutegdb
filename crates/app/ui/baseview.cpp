@@ -1,11 +1,13 @@
 #include "baseview.h"
 #include "theme.h"
+#include "cutegdb/src/session.cxxqt.h"
 
 #include <QAction>
 #include <QHeaderView>
 #include <QResizeEvent>
 #include <QScrollBar>
 #include <QSettings>
+#include <QSignalBlocker>
 #include <QStandardItemModel>
 #include <QWheelEvent>
 
@@ -155,4 +157,29 @@ void BaseView::addViewAction(const QKeySequence& key, std::function<void()> hand
     action->setShortcutContext(Qt::WidgetWithChildrenShortcut);
     connect(action, &QAction::triggered, this, std::move(handler));
     addAction(action);
+}
+
+std::pair<std::uint64_t, std::uint64_t> BaseView::regionAround(std::uint64_t address) const
+{
+    for (const MapRow& row : m_session->memoryMapRows()) {
+        if (address >= row.start && address - row.start < row.size)
+            return {row.start, row.start + row.size};
+    }
+    return {0, 0};
+}
+
+void BaseView::setColumnTitle(int column, const QString& title)
+{
+    if (m_header)
+        m_header->model()->setHeaderData(column, Qt::Horizontal, title);
+}
+
+void BaseView::setColumnChars(int column, int chars)
+{
+    if (!m_header)
+        return;
+    // A width the view needs for what it shows, not one the user chose: not saved.
+    const QSignalBlocker quiet(m_header);
+    m_header->resizeSection(column, chars * charWidth());
+    viewport()->update();
 }

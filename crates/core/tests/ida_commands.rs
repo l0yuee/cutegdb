@@ -7,8 +7,7 @@
 mod common;
 
 use common::Session;
-use cutegdb_core::{Debugger, StopReason};
-use cutegdb_mi::GdbOptions;
+use cutegdb_core::StopReason;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -23,7 +22,7 @@ async fn ida_runs_debugger_commands_but_no_gdb_commands() {
     let exe = common::fixture("ida_hello64", "hello.c", "gcc", &[]).unwrap();
     let marker = exe.with_file_name("ida_marker");
     let _ = std::fs::remove_file(&marker);
-    let (dbg, rx) = Debugger::spawn(GdbOptions::default()).await.unwrap();
+    let (dbg, rx) = common::debugger().await;
     let mut s = Session { dbg, rx, logs: Vec::new(), output: Vec::new() };
     s.dbg.load(&exe, &[]).await.unwrap();
     s.dbg.start().await.unwrap();

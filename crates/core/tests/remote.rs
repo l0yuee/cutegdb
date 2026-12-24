@@ -3,8 +3,7 @@
 mod common;
 
 use common::Session;
-use cutegdb_core::{Arch, DebugState, Debugger, StopReason};
-use cutegdb_mi::GdbOptions;
+use cutegdb_core::{Arch, DebugState, StopReason};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
@@ -27,7 +26,7 @@ fn free_port() -> u16 {
 }
 
 async fn session() -> Session {
-    let (dbg, rx) = Debugger::spawn(GdbOptions::default()).await.unwrap();
+    let (dbg, rx) = common::debugger().await;
     Session { dbg, rx, logs: Vec::new(), output: Vec::new() }
 }
 

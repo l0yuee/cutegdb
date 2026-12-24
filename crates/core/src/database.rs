@@ -316,10 +316,20 @@ pub fn database_path(executable: &Path) -> PathBuf {
 
 /// `database_path` for an executable whose contents were already read.
 pub fn database_path_of(executable: &Path, data: Option<&[u8]>) -> PathBuf {
+    database_path_in(&default_database_dir(), executable, data)
+}
+
+/// `$XDG_DATA_HOME/cutegdb/db`, or `~/.local/share/cutegdb/db`.
+pub fn default_database_dir() -> PathBuf {
     let data_home = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
         .unwrap_or_else(std::env::temp_dir);
+    data_home.join("cutegdb/db")
+}
+
+/// The database file of an executable in `dir`.
+pub fn database_path_in(dir: &Path, executable: &Path, data: Option<&[u8]>) -> PathBuf {
     let name = file_name(executable);
     // FNV-1a of the path: unlike the standard library's hasher it is the same in every build.
     let id = build_id(data).unwrap_or_else(|| {
@@ -330,18 +340,18 @@ pub fn database_path_of(executable: &Path, data: Option<&[u8]>) -> PathBuf {
             .fold(0xcbf2_9ce4_8422_2325_u64, |hash, &b| (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
         format!("path{hash:016x}")
     });
-    data_home.join("cutegdb/db").join(format!("{name}-{id}.json"))
+    dir.join(format!("{name}-{id}.json"))
 }
 
 /// Where earlier versions kept the database of an executable without a build id: named with the
 /// standard library's hasher, whose results may change from one Rust version to the next.
-pub fn legacy_database_path(executable: &Path, data: Option<&[u8]>) -> Option<PathBuf> {
+pub fn legacy_database_path(dir: &Path, executable: &Path, data: Option<&[u8]>) -> Option<PathBuf> {
     if build_id(data).is_some() {
         return None;
     }
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     executable.hash(&mut hasher);
-    let current = database_path_of(executable, data);
+    let current = database_path_in(dir, executable, data);
     Some(current.with_file_name(format!("{}-path{:016x}.json", file_name(executable), hasher.finish())))
 }
 
@@ -536,9 +546,14 @@ mod tests {
         assert!(missing.file_name().unwrap().to_string_lossy().starts_with("prog-path"));
         // The same name in every build: an FNV-1a hash of the path.
         assert_eq!(missing.file_name().unwrap(), "prog-path6457e9e5a416d9ae.json");
-        let legacy = legacy_database_path(Path::new("/nonexistent/prog"), None).unwrap();
+        let dir = default_database_dir();
+        let legacy = legacy_database_path(&dir, Path::new("/nonexistent/prog"), None).unwrap();
         assert!(legacy.file_name().unwrap().to_string_lossy().starts_with("prog-path"));
         assert_eq!(legacy.parent(), missing.parent());
-        assert!(legacy_database_path(&exe, std::fs::read(&exe).ok().as_deref()).is_none(), "named by build id");
+        assert!(legacy_database_path(&dir, &exe, std::fs::read(&exe).ok().as_deref()).is_none(), "named by build id");
+        assert_eq!(
+            database_path_in(Path::new("/elsewhere"), Path::new("/nonexistent/prog"), None),
+            Path::new("/elsewhere/prog-path6457e9e5a416d9ae.json")
+        );
     }
 }

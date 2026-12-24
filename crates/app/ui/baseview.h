@@ -1,7 +1,9 @@
 #pragma once
 
 #include <QAbstractScrollArea>
+#include <cstdint>
 #include <functional>
+#include <utility>
 
 class DebugSession;
 class QHeaderView;
@@ -31,8 +33,12 @@ protected:
     void setColumns(const QString& key, const QStringList& titles, const QList<int>& widths);
     // A column's left edge and width in the viewport.
     int columnX(int column) const;
+    void setColumnTitle(int column, const QString& title);
+    void setColumnChars(int column, int chars);
     int columnWidth(int column) const;
     void addViewAction(const QKeySequence& key, std::function<void()> handler);
+    // The memory mapping that contains `address`, as [start, end); {0, 0} outside every mapping.
+    std::pair<std::uint64_t, std::uint64_t> regionAround(std::uint64_t address) const;
 
 private:
     DebugSession* m_session;

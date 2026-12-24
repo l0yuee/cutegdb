@@ -200,8 +200,14 @@ pub fn find_strings(data: &[u8], base: u64, min_len: usize) -> Vec<FoundString> 
 
     for parity in 0..2 {
         let mut start = None;
-        let units =
-            data.get(parity..).unwrap_or_default().chunks_exact(2).map(|p| (p[0], p[1])).chain(std::iter::once((0, 1)));
+        let units = data
+            .get(parity..)
+            .unwrap_or_default()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[low, high]| (low, high))
+            .chain(std::iter::once((0, 1)));
         for (i, (low, high)) in units.enumerate() {
             let is_char = high == 0 && printable(low);
             match (is_char, start) {
@@ -209,7 +215,8 @@ pub fn find_strings(data: &[u8], base: u64, min_len: usize) -> Vec<FoundString> 
                 (false, Some(s)) => {
                     if i - s >= min_len {
                         let offset = parity + s * 2;
-                        let text: String = data[offset..parity + i * 2].chunks_exact(2).map(|p| p[0] as char).collect();
+                        let text: String =
+                            data[offset..parity + i * 2].as_chunks::<2>().0.iter().map(|p| p[0] as char).collect();
                         found.push(FoundString { address: base + offset as u64, text, wide: true });
                     }
                     start = None;

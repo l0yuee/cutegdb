@@ -268,7 +268,7 @@ pub fn string_at(bytes: &[Option<u8>]) -> Option<String> {
     let known: Vec<u8> = bytes.iter().map_while(|b| *b).collect();
     let printable = |c: char| !c.is_control() || matches!(c, '\n' | '\r' | '\t');
     if known.len() >= 4 && known[1] == 0 && known[3] == 0 && known[0] != 0 && known[2] != 0 {
-        let units: Vec<u16> = known.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+        let units: Vec<u16> = known.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
         let end = units.iter().position(|&u| u == 0);
         let complete = end.is_some();
         if complete || known.len() >= MAX_STRING_BYTES {

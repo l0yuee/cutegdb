@@ -1,6 +1,6 @@
 //! Assembling, patching, patch export and persistent annotations against a real debuggee.
 //!
-//! Kept as the only test in this binary because it points XDG_DATA_HOME at a private directory.
+//! Its sessions share one database folder of their own, next to the test program.
 
 mod common;
 
@@ -11,12 +11,16 @@ use std::process::Command;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn assemble_patch_export_and_persistent_annotations() {
-    let data_home = std::env::temp_dir().join(format!("cutegdb-annotations-{}", std::process::id()));
-    // SAFETY: this binary contains a single test, so no other thread reads the environment.
-    unsafe { std::env::set_var("XDG_DATA_HOME", &data_home) };
-
     let exe = common::fixture("anno_hello64", "hello.c", "gcc", &[]).unwrap();
-    let mut s = Session::open(&exe, &[]).await;
+    // Every session of this test keeps its databases here, as the app keeps them in
+    // ~/.local/share/cutegdb/db.
+    let db_dir = exe.with_file_name("annotations-db");
+    let _ = std::fs::remove_dir_all(&db_dir);
+    let (dbg, rx) = Debugger::spawn(GdbOptions::default()).await.unwrap();
+    dbg.set_database_dir(db_dir.clone());
+    let mut s = Session { dbg, rx, logs: Vec::new(), output: Vec::new() };
+    s.dbg.load(&exe, &[]).await.unwrap();
+    s.dbg.start().await.unwrap();
     s.next_pause().await;
     s.dbg.run().await.unwrap();
     s.next_pause().await;
@@ -88,6 +92,7 @@ async fn assemble_patch_export_and_persistent_annotations() {
 
     // A new session finds the annotations, before and after the process maps the executable.
     let (dbg, _events) = Debugger::spawn(GdbOptions::default()).await.unwrap();
+    dbg.set_database_dir(db_dir.clone());
     dbg.load(&exe, &[]).await.unwrap();
     let static_add = dbg.symbols().find("anno_hello64.add").unwrap();
     assert_eq!(dbg.comment_at(static_add).as_deref(), Some("adds two numbers"));
@@ -104,7 +109,7 @@ async fn assemble_patch_export_and_persistent_annotations() {
     dbg.flush_saves();
     dbg.stop().await.ok();
     drop(dbg);
-    let files: Vec<_> = std::fs::read_dir(data_home.join("cutegdb/db")).unwrap().collect();
+    let files: Vec<_> = std::fs::read_dir(&db_dir).unwrap().collect();
     assert_eq!(files.len(), 1);
 
     // A file damaged by a hand edit is set aside, not overwritten by the next annotation.
@@ -113,6 +118,7 @@ async fn assemble_patch_export_and_persistent_annotations() {
     damaged.insert(damaged.rfind('}').unwrap(), ',');
     std::fs::write(&database, &damaged).unwrap();
     let (dbg, rx) = Debugger::spawn(GdbOptions::default()).await.unwrap();
+    dbg.set_database_dir(db_dir.clone());
     let mut s = Session { dbg, rx, logs: Vec::new(), output: Vec::new() };
     s.dbg.load(&exe, &[]).await.unwrap();
     s.wait_log("could not be read").await;
@@ -121,13 +127,12 @@ async fn assemble_patch_export_and_persistent_annotations() {
     assert_eq!(s.dbg.comment_at(static_add), None);
     s.dbg.set_comment(static_add, "new comment").unwrap();
     s.dbg.flush_saves();
-    let mut files: Vec<_> =
-        std::fs::read_dir(data_home.join("cutegdb/db")).unwrap().map(|f| f.unwrap().path()).collect();
+    let mut files: Vec<_> = std::fs::read_dir(&db_dir).unwrap().map(|f| f.unwrap().path()).collect();
     files.sort();
     assert_eq!(files.len(), 2, "{files:?}");
     assert_eq!(files[0], database);
     assert!(std::fs::read_to_string(&files[0]).unwrap().contains("new comment"));
     assert!(files[1].to_string_lossy().contains(".json.corrupt-"));
     assert_eq!(std::fs::read_to_string(&files[1]).unwrap(), damaged, "the old annotations are kept");
-    std::fs::remove_dir_all(&data_home).unwrap();
+    std::fs::remove_dir_all(&db_dir).unwrap();
 }

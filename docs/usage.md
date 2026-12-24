@@ -60,7 +60,8 @@ Double-click a register to change it (the value is an x64dbg expression), or a
 flag to flip it; its right-click menu also increments, zeroes, copies and follows
 the value. In the stack, double-click a value to change it. In the disassembly,
 Shift+click or Shift+arrows select several rows. In a dump, drag over bytes to
-select them; Ctrl+E edits them. Ctrl+C copies the selection in any of these
+select them; Ctrl+E edits them. The dump's right-click **Display** menu shows the
+bytes as hex bytes, words, dwords or qwords, or as floats or doubles. Ctrl+C copies the selection in any of these
 panes, and the right-click menus follow a value into the disassembly, a dump or
 the stack. When the process ends, the panes are cleared.
 
@@ -107,6 +108,7 @@ cutegdb uses x64dbg's default keybindings. The most common:
 | Ctrl+P | Patch manager: one row per patch; restore the selected ones or all, after a confirmation; reapply patches from an earlier run; export a patched copy of the executable |
 | Ctrl+Shift+F7 / Ctrl+Shift+F8 | Trace into / over (x64dbg: Ctrl+Alt+F7 / F8) |
 | Ctrl+C | Copy the selection |
+| Home / End | Start / end of the memory region (disassembly and dump) |
 | Alt+B / Alt+K / Alt+M | Breakpoints / Call stack / Memory map |
 | Alt+Q / Alt+N / Alt+L | Source / Notes / Log |
 | Ctrl+F5 | Keep the window on top |

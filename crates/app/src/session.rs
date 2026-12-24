@@ -1712,8 +1712,7 @@ impl qobject::DebugSession {
         let symbols = self.symbol_table();
         self.rust()
             .views
-            .lock()
-            .unwrap()
+            .locked()
             .frames
             .iter()
             .map(|frame| FrameRow {
@@ -1732,8 +1731,7 @@ impl qobject::DebugSession {
         let symbols = self.symbol_table();
         self.rust()
             .views
-            .lock()
-            .unwrap()
+            .locked()
             .threads
             .iter()
             .map(|thread| ThreadRow {
@@ -1755,8 +1753,7 @@ impl qobject::DebugSession {
     fn memory_map_rows(&self) -> Vec<MapRow> {
         self.rust()
             .views
-            .lock()
-            .unwrap()
+            .locked()
             .map
             .iter()
             .map(|m| MapRow {
@@ -1771,8 +1768,7 @@ impl qobject::DebugSession {
     fn signal_rows(&self) -> Vec<SignalRow> {
         self.rust()
             .views
-            .lock()
-            .unwrap()
+            .locked()
             .signals
             .iter()
             .map(|s| SignalRow {
@@ -2161,8 +2157,7 @@ impl qobject::DebugSession {
                 return;
             }
             let line = script
-                .lock()
-                .unwrap()
+                .locked()
                 .as_ref()
                 .filter(|s| s.next_line() < s.line_count())
                 .map_or(-1, |s| s.next_line() as i32);
@@ -2238,8 +2233,7 @@ impl qobject::DebugSession {
     fn plugin_stat_rows(&self) -> Vec<PluginStatRow> {
         self.rust()
             .plugin_stats
-            .lock()
-            .unwrap()
+            .locked()
             .iter()
             .map(|(id, count)| PluginStatRow {
                 id: id.clone(),

@@ -66,6 +66,8 @@ private:
     // Rows still to scroll up once the memory above m_top has been read.
     int m_pendingUp = 0;
     bool m_selectTopWhenScrolled = false;
+    // Rows to scroll up once the top row is selected (End: the last instruction at the bottom).
+    int m_scrollUpAfterSelect = 0;
     std::uint64_t m_selection = 0;
     std::uint64_t m_anchor = 0;
     bool m_loaded = false;

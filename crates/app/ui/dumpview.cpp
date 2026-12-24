@@ -7,7 +7,18 @@
 #include <QKeyEvent>
 #include <QMenu>
 #include <QMouseEvent>
+#include <QActionGroup>
 #include <QPainter>
+#include <cstring>
+
+const DumpView::Mode DumpView::Modes[6] = {
+    {QT_TR_NOOP("Hex &byte"), QT_TR_NOOP("Hex"), 1, 3, false},
+    {QT_TR_NOOP("Hex &word"), QT_TR_NOOP("Hex (word)"), 2, 5, false},
+    {QT_TR_NOOP("Hex &dword"), QT_TR_NOOP("Hex (dword)"), 4, 9, false},
+    {QT_TR_NOOP("Hex &qword"), QT_TR_NOOP("Hex (qword)"), 8, 17, false},
+    {QT_TR_NOOP("&Float (32-bit)"), QT_TR_NOOP("Float"), 4, 16, true},
+    {QT_TR_NOOP("D&ouble (64-bit)"), QT_TR_NOOP("Double"), 8, 25, true},
+};
 
 DumpView::DumpView(DebugSession* session, QWidget* parent)
     : BaseView(session, parent)
@@ -20,7 +31,7 @@ DumpView::DumpView(DebugSession* session, QWidget* parent)
     });
 }
 
-std::optional<std::uint64_t> DumpView::byteAt(const QPoint& point) const
+std::optional<std::uint64_t> DumpView::byteAt(const QPoint& point, bool* inValues) const
 {
     if (!m_loaded)
         return std::nullopt;
@@ -28,11 +39,17 @@ std::optional<std::uint64_t> DumpView::byteAt(const QPoint& point) const
     const int hexX = columnX(1);
     const int asciiX = columnX(2);
     const int row = point.y() / rowHeight();
+    const int valuesWidth = BytesPerRow / mode().unit * mode().chars * cw;
     int column = -1;
-    if (point.x() >= hexX && point.x() < qMin(hexX + BytesPerRow * 3 * cw, asciiX))
-        column = (point.x() - hexX) / (3 * cw);
-    else if (point.x() >= asciiX && point.x() < asciiX + BytesPerRow * cw)
+    if (inValues)
+        *inValues = false;
+    if (point.x() >= hexX && point.x() < qMin(hexX + valuesWidth, asciiX)) {
+        column = (point.x() - hexX) / (mode().chars * cw) * mode().unit;
+        if (inValues)
+            *inValues = true;
+    } else if (point.x() >= asciiX && point.x() < asciiX + BytesPerRow * cw) {
         column = (point.x() - asciiX) / cw;
+    }
     if (column < 0 || row < 0 || row >= visibleRows())
         return std::nullopt;
     return m_top + std::uint64_t(row * BytesPerRow + column);
@@ -40,16 +57,20 @@ std::optional<std::uint64_t> DumpView::byteAt(const QPoint& point) const
 
 void DumpView::mousePressEvent(QMouseEvent* event)
 {
-    const auto address = byteAt(event->position().toPoint());
+    bool inValues = false;
+    const auto address = byteAt(event->position().toPoint(), &inValues);
     if (!address)
         return;
     // A right-click inside the selection keeps it, for the menu.
     if (event->button() == Qt::RightButton && m_selected && *address >= selectionStart()
         && *address < selectionStart() + std::uint64_t(selectionSize()))
         return;
-    m_cursor = *address;
-    if (!(event->modifiers() & Qt::ShiftModifier) || !m_selected)
+    const std::uint64_t unit = inValues ? std::uint64_t(mode().unit) : 1;
+    if (!(event->modifiers() & Qt::ShiftModifier) || !m_selected) {
+        m_anchorValue = *address;
         m_anchor = *address;
+    }
+    m_cursor = *address + unit - 1;
     m_selected = true;
     viewport()->update();
 }
@@ -58,10 +79,57 @@ void DumpView::mouseMoveEvent(QMouseEvent* event)
 {
     if (!(event->buttons() & Qt::LeftButton) || !m_selected)
         return;
-    if (const auto address = byteAt(event->position().toPoint())) {
-        m_cursor = *address;
+    bool inValues = false;
+    if (const auto address = byteAt(event->position().toPoint(), &inValues)) {
+        // A whole value is selected at a time; going backwards keeps the first one whole.
+        const std::uint64_t unit = inValues ? std::uint64_t(mode().unit) : 1;
+        if (*address >= m_anchorValue) {
+            m_anchor = m_anchorValue;
+            m_cursor = *address + unit - 1;
+        } else {
+            m_anchor = valueStart(m_anchorValue) + unit - 1;
+            m_cursor = *address;
+        }
         viewport()->update();
     }
+}
+
+std::uint64_t DumpView::valueStart(std::uint64_t address) const
+{
+    const std::uint64_t unit = std::uint64_t(mode().unit);
+    return address - (address - m_top) % unit;
+}
+
+void DumpView::setMode(int mode)
+{
+    m_mode = qBound(0, mode, 5);
+    setColumnTitle(1, tr(Modes[m_mode].title));
+    setColumnChars(1, BytesPerRow / Modes[m_mode].unit * Modes[m_mode].chars + 1);
+    viewport()->update();
+}
+
+// The value whose first byte is m_bytes[index], or question marks if a byte is unreadable.
+QString DumpView::formatValue(std::size_t index) const
+{
+    const int unit = mode().unit;
+    std::uint64_t bits = 0;
+    for (int i = unit - 1; i >= 0; --i) {
+        const std::int16_t byte = m_bytes[index + std::size_t(i)];
+        if (byte < 0)
+            return QString(mode().isFloat ? 3 : unit * 2, QLatin1Char('?'));
+        bits = (bits << 8) | std::uint64_t(byte);
+    }
+    if (!mode().isFloat)
+        return QStringLiteral("%1").arg(bits, unit * 2, 16, QLatin1Char('0')).toUpper();
+    if (unit == 4) {
+        float value;
+        const auto word = std::uint32_t(bits);
+        std::memcpy(&value, &word, sizeof value);
+        return QString::number(double(value), 'g', 9);
+    }
+    double value;
+    std::memcpy(&value, &bits, sizeof value);
+    return QString::number(value, 'g', 17);
 }
 
 // 0: hex bytes, 1: text, 2: the address.
@@ -128,6 +196,14 @@ void DumpView::contextMenuEvent(QContextMenuEvent* event)
         }
         menu.addSeparator();
     }
+    QMenu* display = menu.addMenu(tr("&Display"));
+    auto* modes = new QActionGroup(display);
+    for (int i = 0; i < 6; ++i) {
+        QAction* action = display->addAction(tr(Modes[i].name), this, [this, i] { setMode(i); });
+        action->setCheckable(true);
+        action->setChecked(i == m_mode);
+        modes->addAction(action);
+    }
     menu.addAction(tr("&Go to Expression"), QKeySequence(QStringLiteral("Ctrl+G")), this,
         [this] { emit gotoExpressionRequested(); });
     menu.exec(event->globalPos());
@@ -179,6 +255,15 @@ void DumpView::keyPressEvent(QKeyEvent* event)
     case Qt::Key_PageDown:
         scrollLines(visibleRows());
         break;
+    case Qt::Key_Home:
+    case Qt::Key_End: {
+        const auto [start, end] = regionAround(m_top);
+        if (start == end)
+            break;
+        const std::uint64_t page = std::uint64_t(visibleRows() * BytesPerRow);
+        gotoAddress(event->key() == Qt::Key_Home || end - start <= page ? start : end - page);
+        break;
+    }
     default:
         BaseView::keyPressEvent(event);
     }
@@ -207,33 +292,43 @@ void DumpView::paintEvent(QPaintEvent*)
     const rust::Vec<bool> patched = session()->patchedBytes(m_top, rows * BytesPerRow);
     const QRect hexArea(hexX, 0, columnWidth(1), viewport()->height());
 
+    const int unit = mode().unit;
+    const int valueChars = mode().chars;
+    const auto selected = [this](std::uint64_t address) {
+        return m_selected && address >= selectionStart() && address < selectionStart() + std::uint64_t(selectionSize());
+    };
     for (int r = 0; r < rows; ++r) {
         const int y = r * rh;
         p.setPen(theme::AddressText);
         p.drawText(QRect(cw / 2, y, addressWidth - cw / 2, rh), Qt::AlignVCenter | Qt::AlignLeft,
             session()->formatAddress(m_top + std::uint64_t(r * BytesPerRow)));
         QString ascii;
-        p.setClipRect(hexArea);
         for (int c = 0; c < BytesPerRow; ++c) {
             const std::int16_t byte = m_bytes[std::size_t(r * BytesPerRow + c)];
-            const QRect cell(hexX + c * 3 * cw, y, 3 * cw, rh);
-            const std::uint64_t address = m_top + std::uint64_t(r * BytesPerRow + c);
-            if (m_selected && address >= selectionStart() && address < selectionStart() + std::uint64_t(selectionSize())) {
-                p.fillRect(QRect(cell.x(), y, 2 * cw + (c + 1 < BytesPerRow ? cw : 0), rh), theme::Selection);
-                p.setClipping(false);
+            if (selected(m_top + std::uint64_t(r * BytesPerRow + c)))
                 p.fillRect(QRect(asciiX + c * cw, y, cw, rh), theme::Selection);
-                p.setClipRect(hexArea);
+            ascii += byte < 0 ? QLatin1Char('?') : (byte >= 0x20 && byte < 0x7f) ? QChar(byte) : QLatin1Char('.');
+        }
+        p.setClipRect(hexArea);
+        for (int c = 0; c < BytesPerRow; c += unit) {
+            const std::size_t index = std::size_t(r * BytesPerRow + c);
+            const std::uint64_t address = m_top + index;
+            const QRect cell(hexX + c / unit * valueChars * cw, y, valueChars * cw, rh);
+            bool anySelected = false;
+            bool anyPatched = false;
+            bool unreadable = false;
+            for (int i = 0; i < unit; ++i) {
+                anySelected = anySelected || selected(address + std::uint64_t(i));
+                anyPatched = anyPatched || (index + std::size_t(i) < patched.size() && patched[index + std::size_t(i)]);
+                unreadable = unreadable || m_bytes[index + std::size_t(i)] < 0;
             }
-            if (byte < 0) {
-                p.setPen(theme::Unreadable);
-                p.drawText(cell, Qt::AlignVCenter | Qt::AlignLeft, QStringLiteral("??"));
-                ascii += QLatin1Char('?');
-            } else {
-                const std::size_t index = std::size_t(r * BytesPerRow + c);
-                p.setPen(index < patched.size() && patched[index] ? theme::PatchedText : theme::Text);
-                p.drawText(cell, Qt::AlignVCenter | Qt::AlignLeft, QStringLiteral("%1").arg(byte, 2, 16, QLatin1Char('0')).toUpper());
-                ascii += (byte >= 0x20 && byte < 0x7f) ? QChar(byte) : QLatin1Char('.');
+            if (anySelected) {
+                const bool last = c + unit >= BytesPerRow;
+                p.fillRect(QRect(cell.x(), y, (valueChars - (last ? 1 : 0)) * cw, rh), theme::Selection);
             }
+            p.setPen(unreadable ? theme::Unreadable : anyPatched ? theme::PatchedText : theme::Text);
+            const QRect text(cell.x(), y, (valueChars - 1) * cw, rh);
+            p.drawText(text, Qt::AlignVCenter | (mode().isFloat ? Qt::AlignRight : Qt::AlignLeft), formatValue(index));
         }
         p.setClipping(false);
         p.setPen(theme::Text);

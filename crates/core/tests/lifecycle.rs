@@ -4,10 +4,9 @@ mod common;
 
 use common::Session;
 use cutegdb_core::{
-    Arch, Database, DebugEvent, DebugState, Debugger, Disassembler, Instruction, StopReason, SymbolTable, TraceOptions,
+    Arch, Database, DebugEvent, DebugState, Disassembler, Instruction, StopReason, SymbolTable, TraceOptions,
     WatchAccess, assemble, display_operands, resolve_address, resolve_name,
 };
-use cutegdb_mi::GdbOptions;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -111,7 +110,7 @@ async fn closing_keeps_attached_processes_and_kills_started_ones() {
     for mode in ["paused", "running", "tracing"] {
         let mut child = KillOnDrop(Command::new(&exe).arg("loop").stdout(Stdio::null()).spawn().unwrap());
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let (dbg, rx) = Debugger::spawn(GdbOptions::default()).await.unwrap();
+        let (dbg, rx) = common::debugger().await;
         let mut s = Session { dbg, rx, logs: Vec::new(), output: Vec::new() };
         s.dbg.attach(child.0.id()).await.unwrap();
         s.next_pause().await;

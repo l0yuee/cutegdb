@@ -25,7 +25,8 @@ jobs:
             ca-certificates curl git build-essential pkg-config lld \
             qt6-base-dev qt6-base-dev-tools qmake6 \
             gdb gdb-multiarch gdbserver python3 \
-            gcc-i686-linux-gnu gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu qemu-user
+            gcc-i686-linux-gnu libc6-dev-i386-cross libc6-i386 \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross binutils-aarch64-linux-gnu qemu-user
       - uses: actions/checkout@v4
       - name: Install Rust
         run: |

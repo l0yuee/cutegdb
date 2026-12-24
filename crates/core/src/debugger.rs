@@ -4,8 +4,8 @@ use crate::arch::Arch;
 use crate::assembler::assemble;
 use crate::breakpoints::{Breakpoint, BreakpointKind, WatchAccess, parse_breakpoint, parse_breakpoint_table};
 use crate::database::{
-    Database, ExportReport, ModuleAddress, OpenProblem, Patch, SavedBreakpoint, Saver, database_path_of,
-    export_patched_file, legacy_database_path,
+    Database, ExportReport, ModuleAddress, OpenProblem, Patch, SavedBreakpoint, Saver, database_path_in,
+    default_database_dir, export_patched_file, legacy_database_path,
 };
 use crate::disasm::Reference;
 use crate::disasm::{Disassembler, InsnKind, Instruction};
@@ -162,6 +162,8 @@ struct Inner {
     // Shared with the views, which read it for every row they draw; a change copies it.
     database: Arc<Database>,
     database_path: Option<PathBuf>,
+    /// Where databases are kept; `default_database_dir()` unless set with `set_database_dir`.
+    database_dir: Option<PathBuf>,
     /// Patches the user made in an earlier process or session that this process doesn't have;
     /// `database.patches` are the ones it has.
     saved_patches: Vec<Patch>,
@@ -492,11 +494,12 @@ impl Debugger {
         // Reading and parsing the file is no work for the async workers, and one read is enough.
         let (database_file, database, database_problem, symbols, arch) = {
             let file = path.clone();
+            let dir = self.inner.locked().database_dir.clone().unwrap_or_else(default_database_dir);
             tokio::task::spawn_blocking(move || {
                 let data = std::fs::read(&file).ok();
-                let database_file = database_path_of(&file, data.as_deref());
+                let database_file = database_path_in(&dir, &file, data.as_deref());
                 if !database_file.exists()
-                    && let Some(legacy) = legacy_database_path(&file, data.as_deref())
+                    && let Some(legacy) = legacy_database_path(&dir, &file, data.as_deref())
                     && legacy.exists()
                 {
                     let _ = std::fs::rename(&legacy, &database_file);
@@ -1709,8 +1712,7 @@ impl Debugger {
         };
         let key = (path.clone(), base);
         let stop = *self.stops.borrow();
-        let cached =
-            self.inner.lock().unwrap().reference_cache.get(&key).map(|c| (c.references.clone(), c.code_hash, c.stop));
+        let cached = self.inner.locked().reference_cache.get(&key).map(|c| (c.references.clone(), c.code_hash, c.stop));
         if let Some((references, _, seen)) = &cached
             && *seen == stop
         {
@@ -1755,8 +1757,7 @@ impl Debugger {
             }
         };
         self.inner
-            .lock()
-            .unwrap()
+            .locked()
             .reference_cache
             .insert(key, CachedReferences { references: references.clone(), code_hash, stop });
         Ok(references)
@@ -1862,6 +1863,12 @@ impl Debugger {
             .await
             .map_err(|e| DebugError::Invalid(e.to_string()))?
             .map_err(|e| DebugError::Invalid(e.to_string()))
+    }
+
+    /// Keeps the databases of programs opened from now on in `dir` instead of
+    /// `$XDG_DATA_HOME/cutegdb/db`.
+    pub fn set_database_dir(&self, dir: PathBuf) {
+        self.inner.locked().database_dir = Some(dir);
     }
 
     /// Patched bytes from an earlier process or session that this process doesn't have.
@@ -2159,7 +2166,7 @@ impl Debugger {
         if self.inner.locked().plugins_ready {
             return Ok(());
         }
-        self.gdb.execute_quiet(&crate::plugins::bootstrap_command()).await?;
+        self.gdb.execute_quiet(crate::plugins::bootstrap_command()).await?;
         self.inner.locked().plugins_ready = true;
         Ok(())
     }

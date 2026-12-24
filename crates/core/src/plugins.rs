@@ -119,14 +119,17 @@ const PYTHON_MODULE: &str = include_str!("plugins.py");
 /// A single gdb command that defines the `cutegdb` Python namespace.
 ///
 /// The module is base64-encoded so the whole (multi-line) source fits on the one
-/// line an MI command occupies.
-pub(crate) fn bootstrap_command() -> String {
-    format!(
-        "python import base64, types; _m = types.ModuleType('cutegdb'); \
-         exec(compile(base64.b64decode('{}').decode('utf-8'), 'cutegdb-plugins.py', 'exec'), _m.__dict__); \
-         import sys as _s; _s.modules['cutegdb'] = _m; globals()['cutegdb'] = _m",
-        base64_encode(PYTHON_MODULE.as_bytes())
-    )
+/// line an MI command occupies. It is encoded once, not for every gdb started.
+pub(crate) fn bootstrap_command() -> &'static str {
+    static COMMAND: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    COMMAND.get_or_init(|| {
+        format!(
+            "python import base64, types; _m = types.ModuleType('cutegdb'); \
+             exec(compile(base64.b64decode('{}').decode('utf-8'), 'cutegdb-plugins.py', 'exec'), _m.__dict__); \
+             import sys as _s; _s.modules['cutegdb'] = _m; globals()['cutegdb'] = _m",
+            base64_encode(PYTHON_MODULE.as_bytes())
+        )
+    })
 }
 
 /// Installs exactly `ids` and logs the resulting active set.
@@ -212,6 +215,23 @@ mod tests {
         let cmd = bootstrap_command();
         let b64 = cmd.split_once("b64decode('").unwrap().1.split_once('\'').unwrap().0;
         assert_eq!(decode_for_test(b64), PYTHON_MODULE.as_bytes());
+    }
+
+    /// The catalogue and plugins.py agree on the ids: an id only one side knows is a menu entry
+    /// that does nothing, or a countermeasure nobody can turn on.
+    #[test]
+    fn catalog_ids_match_the_python_plugins() {
+        let mut python: Vec<&str> = PYTHON_MODULE
+            .lines()
+            .filter_map(|line| line.strip_prefix("    id = \"")?.strip_suffix('"'))
+            .filter(|id| *id != "?" && !id.starts_with('_'))
+            .collect();
+        let mut rust: Vec<&str> =
+            catalog().iter().filter(|p| p.category != PluginCategory::Integration).map(|p| p.id).collect();
+        python.sort_unstable();
+        rust.sort_unstable();
+        assert!(!python.is_empty());
+        assert_eq!(python, rust);
     }
 
     #[test]

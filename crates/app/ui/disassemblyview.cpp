@@ -83,6 +83,8 @@ void DisassemblyView::gotoAddress(std::uint64_t address, bool recordHistory)
     }
     m_top = address;
     m_pendingUp = 0;
+    m_selectTopWhenScrolled = false;
+    m_scrollUpAfterSelect = 0;
     m_loaded = true;
     reload();
     select(address);
@@ -90,6 +92,9 @@ void DisassemblyView::gotoAddress(std::uint64_t address, bool recordHistory)
 
 void DisassemblyView::followCip(std::uint64_t cip)
 {
+    // A new pause wins over a selection still waiting for memory.
+    m_selectTopWhenScrolled = false;
+    m_scrollUpAfterSelect = 0;
     const int index = rowIndex(cip);
     if (!m_loaded || index < 0 || index >= visibleRows() - 1) {
         m_top = cip;
@@ -108,11 +113,15 @@ void DisassemblyView::reload()
         const int lines = m_pendingUp;
         m_pendingUp = 0;
         scrollUp(lines);
-        if (m_selectTopWhenScrolled && m_pendingUp == 0) {
-            m_selectTopWhenScrolled = false;
-            m_rows = session()->disassemble(m_top, visibleRows() + 1);
-            select(m_top);
-            return;
+    }
+    if (m_selectTopWhenScrolled && m_pendingUp == 0) {
+        m_selectTopWhenScrolled = false;
+        select(m_top);
+        if (m_scrollUpAfterSelect > 0) {
+            // Finishes when the bytes above have been read, like any scroll up.
+            const int lines = m_scrollUpAfterSelect;
+            m_scrollUpAfterSelect = 0;
+            scrollUp(lines);
         }
     }
     m_rows = session()->disassemble(m_top, visibleRows() + 1);
@@ -328,6 +337,23 @@ void DisassemblyView::keyPressEvent(QKeyEvent* event)
     case Qt::Key_PageDown:
         scrollLines(visibleRows());
         return;
+    case Qt::Key_Home:
+    case Qt::Key_End: {
+        // The start or the end of the memory region, as in x64dbg.
+        const auto [start, end] = regionAround(m_selection);
+        if (start == end)
+            return;
+        if (event->key() == Qt::Key_Home) {
+            gotoAddress(start, true);
+            return;
+        }
+        gotoAddress(end, true);
+        // The last instruction, read backwards from the end, selected at the bottom of the view.
+        m_selectTopWhenScrolled = true;
+        m_scrollUpAfterSelect = visibleRows() - 1;
+        scrollLines(-1);
+        return;
+    }
     default:
         break;
     }
