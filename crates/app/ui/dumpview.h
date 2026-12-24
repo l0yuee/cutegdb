@@ -38,8 +38,9 @@ private:
 
     // The byte under a point, in the hex or the text column; `inValues` says which.
     std::optional<std::uint64_t> byteAt(const QPoint& point, bool* inValues = nullptr) const;
-    std::uint64_t selectionStart() const { return qMin(m_anchor, m_cursor); }
-    int selectionSize() const { return int(qMax(m_anchor, m_cursor) - selectionStart() + 1); }
+    void selectCell(std::uint64_t address, bool inValues, bool extend);
+    std::uint64_t selectionStart() const { return m_first; }
+    int selectionSize() const { return int(m_last - m_first + 1); }
     void copySelection(int what);
     std::optional<std::uint64_t> pointerAtSelection() const;
 
@@ -57,14 +58,13 @@ private:
     int m_mode = 0;
     const Mode& mode() const { return Modes[m_mode]; }
     void setMode(int mode);
-    // The first byte of the value that contains `address`.
-    std::uint64_t valueStart(std::uint64_t address) const;
     QString formatValue(std::size_t index) const;
 
-    std::uint64_t m_anchor = 0;
-    std::uint64_t m_cursor = 0;
-    // Where the selection started, which a selection made backwards keeps whole.
-    std::uint64_t m_anchorValue = 0;
+    // Both ends of the initial cell stay fixed when extending in either direction.
+    std::uint64_t m_anchorFirst = 0;
+    std::uint64_t m_anchorLast = 0;
+    std::uint64_t m_first = 0;
+    std::uint64_t m_last = 0;
     bool m_selected = false;
 
     std::uint64_t m_top = 0;

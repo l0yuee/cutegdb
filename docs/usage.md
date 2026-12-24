@@ -14,15 +14,19 @@ bar, scripting, and the anti-anti-debug / anti-anti-VM plugins.
 - **File → Attach** (Alt+A) attaches to a running process.
 - **File → Connect to remote target** debugs over `gdbserver` or a QEMU gdb stub.
 
-Arguments after the program on the command line are passed to it:
-`cutegdb ./prog one "two words"`. cutegdb remembers them for each program, and
-**File → Change Command Line** changes them for the next start (Ctrl+F2 restarts).
+In `cutegdb -style Fusion -- ./prog one "two words"`, Qt receives the style
+option and the program receives `one` and `two words`. Use `--` before a program
+name that starts with a dash. cutegdb remembers arguments by resolved path, so
+a symlink and its target share them. When only an older link's settings exist,
+cutegdb asks before applying them to its current target.
+**File → Change Command Line** changes the arguments for the next start (Ctrl+F2 restarts).
 
-The program's input and output are in the **Log** tab. Its output is shown in
-blue, cutegdb's own messages in black. To type input, press Alt+L and type in the
-**Program input** line at the bottom; Enter sends the line. Ctrl+D in that line,
-or **Send EOF**, ends the input, as in a terminal. In the log, Ctrl+F finds text,
-and the right-click menu saves or clears it.
+The **Log** tab shows program output in blue and cutegdb's messages in black.
+For programs launched locally by cutegdb, press Alt+L and type in **Program input**
+at the bottom. Enter sends a line. Ctrl+D or **Send EOF** ends input as in a terminal.
+If the 128 KiB input queue fills up, the line stays in the box so you can retry it
+when the program reads input. Attached and remote targets use their own terminals.
+In the log, Ctrl+F finds text and the right-click menu saves or clears it.
 
 cutegdb uses `gdb-multiarch` if it is installed, otherwise `gdb`. Set
 `CUTEGDB_GDB` to use another GDB. If none is found, cutegdb says how to install
@@ -59,8 +63,10 @@ keeps its light colours on a dark desktop.
 Double-click a register to change it (the value is an x64dbg expression), or a
 flag to flip it; its right-click menu also increments, zeroes, copies and follows
 the value. In the stack, double-click a value to change it. In the disassembly,
-Shift+click or Shift+arrows select several rows. In a dump, drag over bytes to
-select them; Ctrl+E edits them. The dump's right-click **Display** menu shows the
+Shift+click or Shift+arrows select several rows. In a dump, drag or Shift+click
+to select whole values in either direction, or individual bytes in the text
+column. Ctrl+E edits the selection. Jumping to an address clears the selection.
+The dump's right-click **Display** menu shows the
 bytes as hex bytes, words, dwords or qwords, or as floats or doubles. Ctrl+C copies the selection in any of these
 panes, and the right-click menus follow a value into the disassembly, a dump or
 the stack. When the process ends, the panes are cleared.
@@ -69,17 +75,34 @@ The **Source** tab shows the current line when the program has line information
 (built with `-g`); F11 and F10 step one source line and stay on that tab. The
 **Notes** tab keeps free text for each program.
 
-Comments, labels, bookmarks, breakpoints and patches are saved per executable in
-`~/.local/share/cutegdb/db/` (`$XDG_DATA_HOME/cutegdb/db/`), in a file named
-after the program and its build id. Breakpoints come back when the program is
-opened again, as soon as their module is loaded, with their conditions and
-enabled state. Patches are not written into a new process by themselves: the
-log says how many are waiting, and **Reapply** in the patch manager (Ctrl+P)
-writes them where the process still has the original bytes. If one of these
-files can't be read, for example after a hand edit, cutegdb renames it to
-`….json.corrupt-<time>` and starts a new one, so its contents are not lost; the
-log says where it went. A file written by a newer cutegdb is left alone and
-nothing is saved over it.
+Comments, labels, bookmarks, code breakpoints and patches are saved per executable
+in `~/.local/share/cutegdb/db/` (`$XDG_DATA_HOME/cutegdb/db/`), in a file named
+after the program and its build id. cutegdb reads formats 0 through 3 and writes
+format 3 on the next save. Back up the database before upgrading if you may
+roll back. Earlier versions cannot update format 3 files. Imported comments,
+labels and bookmarks with a truncated module name are migrated when there is
+one matching module. If that name or location is ambiguous, the old entry is
+kept and the log explains why.
+
+Saved breakpoints are restored with their conditions and enabled state when
+their modules load. Front-end conditions are translated again using the current
+addresses of symbols and labels. Raw GDB conditions are kept as written.
+If a symbol is missing or GDB rejects a breakpoint, its settings stay pending
+and the log gives the reason.
+Restoring a breakpoint or reapplying a patch requires a unique module match
+and a mapped offset. New entries must match the saved path and file contents.
+Older entries with only a short module name require that name to be unique.
+
+A new process starts unpatched. The log shows how many patched bytes are
+waiting. **Reapply** in the patch manager (Ctrl+P) checks all changed bytes
+in an edit before writing. If any byte is unreadable or matches neither its
+original nor patched value, the whole edit stays pending. Overlapping edits
+are checked together. For older databases, each run of adjacent patched
+bytes in the same module is checked together.
+Export checks the executable and original bytes before writing the copy. A
+mismatch leaves the output untouched. If cutegdb can set a damaged database
+aside as `….json.corrupt-<time>`, it logs the backup path and starts a new one.
+If cutegdb detects a newer database format, it leaves the file untouched.
 
 ## 3. Keyboard shortcuts
 
@@ -96,7 +119,7 @@ cutegdb uses x64dbg's default keybindings. The most common:
 | Ctrl+F9 | Execute till return |
 | Ctrl+* | Set new origin: continue from the selected instruction |
 | F2 | Toggle breakpoint |
-| Shift+F2 | Edit the breakpoint's condition and log text (sets one if the line has none) |
+| Shift+F2 | Edit the condition and log text together. A new breakpoint is created only after both fields pass validation. |
 | F4 | Run to selection |
 | Ctrl+G | Go to expression (shows the address while you type; a mistake keeps the dialog open) |
 | G | Function graph of the selection |
@@ -117,10 +140,11 @@ cutegdb uses x64dbg's default keybindings. The most common:
 The full table is in `crates/app/ui/shortcuts.cpp`; every key in it does
 something. Run and step actions are greyed out when they can't be used.
 
-Breakpoints in a shared library stay set when you restart. Until the library
-is loaded they are held back, and they are armed as soon as it loads, before
-its constructors run. This also works for a library the program opens later with
-`dlopen`. A breakpoint at an address that isn't mapped is refused. If one can't
+Breakpoints in a shared library survive a restart or reopening the program.
+GDB load catchpoints let cutegdb restore them before constructors run, including
+in a library opened later with `dlopen`. If GDB cannot catch library loads,
+cutegdb logs a warning and retries at the next pause. A breakpoint at an
+address that isn't mapped is refused. If one can't
 be written when the program resumes, it is held back the same way, and the log
 says so. One-shot breakpoints (`tb`, F3 in IDA) are listed in the
 Breakpoints tab until they are hit. `break function` typed in the command bar for
@@ -147,6 +171,7 @@ chooses **Default** or **Python**.
   | `sti`, `sto`, `rtr`, `rtu`, `skip` | step into, step over, run to return, run to user code, skip the instruction |
   | `bp`, `bc`, `bpe`, `bpd` `address` | set, delete, enable, disable a breakpoint |
   | `bph address[, r\|w\|x[, size]]` | hardware breakpoint or watchpoint |
+  | `bphe [address]`, `bphd [address]` | enable or disable hardware execution breakpoints and watchpoints at an address, or all of them |
   | `bpm address[, restore][, a\|r\|w\|x]` | memory breakpoint |
   | `bpcnd address, condition` / `bplog address, "text"` | condition / log text of a breakpoint |
   | `cmt`, `lbl`, `bookmark` `address[, text]` | comment, label, bookmark (`cmtc`, `lblc`, `bookmarkc` remove them) |
@@ -188,9 +213,10 @@ breakpoint (all but `i`), and setting it again replaces the old text.
 
 Memory breakpoints (`bpm address[, restore][, a|r|w|x]`) watch the
 pointer-sized value at the address through a debug register, since GDB has no
-page-wide guard; `r` watches reads only, `a` any access. Without restore `1`
-the breakpoint is removed when it is hit, as in x64dbg. `bc`, `bpe` and `bpd`
-apply to log breakpoints too, and `bphe`/`bphd` are accepted.
+page-wide guard. `r` watches reads only, `a` any access, and `x` stops on
+execution. All types, including `x`, are removed on the first hit when
+`restore` is omitted or set to `0`. Use `1` to keep them. `bc`, `bpe` and
+`bpd` apply to log breakpoints too.
 
 The bar remembers what you typed: **Up** and **Down** walk the history, which is
 kept between runs, and the completer offers it with the command names. A command
@@ -206,8 +232,9 @@ unsigned, as in x64dbg, where `jg`/`jl` are other names of `ja`/`jb`;
 `ifeq`/`ifneq`/`ifbeq`/`ifaeq` and the other `if…` forms are accepted. `var`,
 `msgyn` and the other unsupported statements are reported when the script is
 loaded. Controls follow x64dbg: **Ctrl+O** open, **Ctrl+S** save, **Ctrl+L**
-load the edited text, **Ctrl+R** reload (it asks first if you changed the
-text), **Ctrl+U** unload to edit, **Space** run, **Tab** step, **Esc** abort. The
+load the edited text, **Ctrl+R** reload, **Ctrl+U** unload to edit, **Space** run,
+**Tab** step, **Esc** abort. If you have unsaved changes, opening another script,
+reloading or closing the window lets you save, discard or cancel. The
 running line is highlighted. When a line fails, the status line shows why and
 the line stays current, so **Space** retries it; running a finished script
 starts it again.

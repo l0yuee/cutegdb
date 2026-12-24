@@ -26,11 +26,16 @@ fn patches_land_at_the_right_file_offsets() {
     // .bss has no file data.
     assert_eq!(file_offset(&data, rva_of("counter")), None);
 
-    let at = |rva| ModuleAddress { module: "db_hello64".into(), rva };
+    let at = |rva| ModuleAddress { module: "db_hello64".into(), rva, ..ModuleAddress::default() };
     let patches = [
-        Patch { location: at(add), original: 0x55, patched: 0xc3 },
-        Patch { location: at(main + 1), original: data[main_offset + 1], patched: 0x90 },
-        Patch { location: ModuleAddress { module: "libc".into(), rva: 0 }, original: 0, patched: 1 },
+        Patch { location: at(add), original: 0x55, patched: 0xc3, edit: None },
+        Patch { location: at(main + 1), original: data[main_offset + 1], patched: 0x90, edit: None },
+        Patch {
+            location: ModuleAddress { module: "libc".into(), ..ModuleAddress::default() },
+            original: 0,
+            patched: 1,
+            edit: None,
+        },
     ];
     let output = exe.with_file_name("db_hello64.patched");
     let report = export_patched_file(&exe, "db_hello64", &patches, &output).unwrap();
@@ -41,9 +46,17 @@ fn patches_land_at_the_right_file_offsets() {
     let changed = data.iter().zip(&patched).filter(|(a, b)| a != b).count();
     assert_eq!(changed, 2);
 
+    // Legacy records have no image hash. A mismatch in any original byte must fail before
+    // replacing an existing output, even if earlier entries could have been applied.
+    let mut stale = patches.clone();
+    stale[1].original ^= 1;
+    let error = export_patched_file(&exe, "db_hello64", &stale, &output).unwrap_err();
+    assert!(error.to_string().contains("original byte differs"), "{error}");
+    assert_eq!(std::fs::read(&output).unwrap(), patched);
+
     // A byte in .bss is reported rather than failing the export; with nothing else, there is
     // nothing to write.
-    let bss = Patch { location: at(rva_of("counter")), original: 0, patched: 1 };
+    let bss = Patch { location: at(rva_of("counter")), original: 0, patched: 1, edit: None };
     let report = export_patched_file(&exe, "db_hello64", &[patches[0].clone(), bss.clone()], &output).unwrap();
     assert_eq!(report.written, 1);
     assert!(report.skipped[0].contains("not stored in the file"), "{report:?}");

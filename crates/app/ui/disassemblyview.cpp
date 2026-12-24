@@ -82,9 +82,7 @@ void DisassemblyView::gotoAddress(std::uint64_t address, bool recordHistory)
         m_forward.clear();
     }
     m_top = address;
-    m_pendingUp = 0;
-    m_selectTopWhenScrolled = false;
-    m_scrollUpAfterSelect = 0;
+    cancelPendingScroll();
     m_loaded = true;
     reload();
     select(address);
@@ -93,13 +91,10 @@ void DisassemblyView::gotoAddress(std::uint64_t address, bool recordHistory)
 void DisassemblyView::followCip(std::uint64_t cip)
 {
     // A new pause wins over a selection still waiting for memory.
-    m_selectTopWhenScrolled = false;
-    m_scrollUpAfterSelect = 0;
+    cancelPendingScroll();
     const int index = rowIndex(cip);
-    if (!m_loaded || index < 0 || index >= visibleRows() - 1) {
+    if (!m_loaded || index < 0 || index >= visibleRows() - 1)
         m_top = cip;
-        m_pendingUp = 0;
-    }
     m_loaded = true;
     reload();
     select(cip);
@@ -114,15 +109,11 @@ void DisassemblyView::reload()
         m_pendingUp = 0;
         scrollUp(lines);
     }
-    if (m_selectTopWhenScrolled && m_pendingUp == 0) {
-        m_selectTopWhenScrolled = false;
-        select(m_top);
-        if (m_scrollUpAfterSelect > 0) {
-            // Finishes when the bytes above have been read, like any scroll up.
-            const int lines = m_scrollUpAfterSelect;
-            m_scrollUpAfterSelect = 0;
+    if (m_selectTop != TopSelection::None && m_pendingUp == 0) {
+        const int lines = m_scrollUpAfterSelect;
+        select(m_top, m_selectTop == TopSelection::Extend);
+        if (lines > 0)
             scrollUp(lines);
-        }
     }
     m_rows = session()->disassemble(m_top, visibleRows() + 1);
     viewport()->update();
@@ -131,13 +122,21 @@ void DisassemblyView::reload()
 void DisassemblyView::reset()
 {
     m_loaded = false;
-    m_pendingUp = 0;
+    cancelPendingScroll();
     m_rows = rust::Vec<DisasmRow>();
     viewport()->update();
 }
 
+void DisassemblyView::cancelPendingScroll()
+{
+    m_pendingUp = 0;
+    m_selectTop = TopSelection::None;
+    m_scrollUpAfterSelect = 0;
+}
+
 void DisassemblyView::select(std::uint64_t address, bool extend)
 {
+    cancelPendingScroll();
     m_selection = address;
     if (!extend)
         m_anchor = address;
@@ -157,14 +156,17 @@ void DisassemblyView::copySelection(int what)
     const std::uint64_t last = qMax(m_anchor, m_selection);
     QStringList lines;
     std::uint64_t address = first;
+    bool complete = false;
     // At most 10000 lines: a selection is made by hand.
-    while (address <= last && lines.size() < 10000) {
+    while (!complete && lines.size() < 10000) {
         const auto rows = session()->disassemble(address, 256);
         if (rows.empty())
             break;
         for (const DisasmRow& row : rows) {
-            if (row.address > last || lines.size() >= 10000)
+            if (row.address > last || lines.size() >= 10000) {
+                complete = true;
                 break;
+            }
             const QString addressText = session()->formatAddress(row.address);
             if (what == 1) {
                 lines << addressText;
@@ -177,7 +179,14 @@ void DisassemblyView::copySelection(int what)
                     line += QStringLiteral(" | ") + qs(row.comment);
                 lines << line.trimmed();
             }
-            address = row.address + std::max<std::uint32_t>(row.size, 1);
+            const auto size = std::max<std::uint32_t>(row.size, 1);
+            // The final instruction can end at the address-space boundary.
+            // Do not continue copying from zero if the next address wraps.
+            if (size > last - row.address) {
+                complete = true;
+                break;
+            }
+            address = row.address + size;
         }
     }
     QApplication::clipboard()->setText(lines.join(QLatin1Char('\n')));
@@ -212,11 +221,19 @@ void DisassemblyView::contextMenuEvent(QContextMenuEvent* event)
 {
     if (!m_loaded)
         return;
-    const int row = event->pos().y() / rowHeight();
-    // A right-click inside a multi-row selection keeps it, for Copy.
-    if (row >= 0 && std::size_t(row) < m_rows.size() && !isSelected(m_rows[std::size_t(row)].address))
-        select(m_rows[std::size_t(row)].address);
-    const std::uint64_t address = m_selection;
+    // Copy uses the whole range. A single-instruction action uses the clicked
+    // row even if the selection ends elsewhere. Keyboard menus use the cursor.
+    std::uint64_t address = m_selection;
+    if (event->reason() == QContextMenuEvent::Mouse && event->pos().y() >= 0) {
+        const auto row = std::size_t(event->pos().y() / rowHeight());
+        if (row < m_rows.size()) {
+            address = m_rows[row].address;
+            if (!isSelected(address))
+                select(address);
+        }
+    }
+    const int selectedRow = rowIndex(address);
+    const int size = selectedRow < 0 ? 1 : int(m_rows[std::size_t(selectedRow)].size);
 
     QMenu menu(this);
     const auto add = [](QMenu* target, const QString& text, const char* key, std::function<void()> handler) {
@@ -230,10 +247,10 @@ void DisassemblyView::contextMenuEvent(QContextMenuEvent* event)
     add(breakpoint, tr("Set Hardware on Execution"), nullptr, [this, address] { session()->setHardwareBreakpoint(address); });
     add(breakpoint, tr("Edit"), "Shift+F2", [this, address] { emit editBreakpointRequested(address); });
     menu.addSeparator();
-    add(&menu, tr("&Assemble"), "Space", [this, address] {
-        emit assembleRequested(address, selectedInstructionText(), selectedInstructionSize());
+    add(&menu, tr("&Assemble"), "Space", [this, address, size] {
+        emit assembleRequested(address, session()->instructionText(address), size);
     });
-    add(&menu, tr("&Edit binary"), "Ctrl+E", [this, address] { emit binaryEditRequested(address, selectedInstructionSize()); });
+    add(&menu, tr("&Edit binary"), "Ctrl+E", [this, address, size] { emit binaryEditRequested(address, size); });
     add(&menu, tr("&Label"), ":", [this, address] { emit labelRequested(address); });
     add(&menu, tr("&Comment"), ";", [this, address] { emit commentRequested(address); });
     add(&menu, tr("Book&mark"), "Ctrl+D", [this, address] { session()->toggleBookmark(address); });
@@ -250,7 +267,6 @@ void DisassemblyView::contextMenuEvent(QContextMenuEvent* event)
     add(copy, tr("Bytes"), nullptr, [this] { copySelection(2); });
     QMenu* follow = menu.addMenu(tr("&Follow in Dump"));
     add(follow, tr("Selected address"), nullptr, [this, address] { emit followInDumpRequested(address); });
-    const int selectedRow = rowIndex(address);
     if (selectedRow >= 0 && m_rows[std::size_t(selectedRow)].has_target) {
         const std::uint64_t target = m_rows[std::size_t(selectedRow)].target;
         add(follow, tr("Destination %1").arg(session()->formatAddress(target)), nullptr,
@@ -272,6 +288,8 @@ void DisassemblyView::scrollLines(int lines)
 {
     if (!m_loaded || lines == 0)
         return;
+    if (m_selectTop != TopSelection::None)
+        cancelPendingScroll();
     if (lines > 0) {
         m_pendingUp = 0;
         const auto rows = session()->disassemble(m_top, lines + 1);
@@ -279,9 +297,7 @@ void DisassemblyView::scrollLines(int lines)
             m_top = rows[std::size_t(lines)].address;
     } else {
         // Wheel turns while the bytes above are read add up.
-        const int up = m_pendingUp - lines;
-        m_pendingUp = 0;
-        scrollUp(up);
+        m_pendingUp -= lines;
     }
     reload();
 }
@@ -311,24 +327,25 @@ void DisassemblyView::keyPressEvent(QKeyEvent* event)
     if (!m_loaded)
         return BaseView::keyPressEvent(event);
     const int index = rowIndex(m_selection);
+    const bool extend = event->modifiers().testFlag(Qt::ShiftModifier);
     switch (event->key()) {
     case Qt::Key_Up:
         if (index > 0) {
-            select(m_rows[std::size_t(index - 1)].address, event->modifiers() & Qt::ShiftModifier);
+            select(m_rows[std::size_t(index - 1)].address, extend);
         } else {
-            scrollLines(-1);
-            // Selected once the row above is known, if it is still being read.
-            m_selectTopWhenScrolled = m_pendingUp > 0;
-            select(m_top);
+            m_selectTop = extend ? TopSelection::Extend : TopSelection::Replace;
+            m_scrollUpAfterSelect = 0;
+            ++m_pendingUp;
+            reload();
         }
         return;
     case Qt::Key_Down:
-        if (index >= 0 && index + 1 < visibleRows()) {
-            select(m_rows[std::size_t(index + 1)].address, event->modifiers() & Qt::ShiftModifier);
+        if (index >= 0 && index + 1 < visibleRows() && std::size_t(index + 1) < m_rows.size()) {
+            select(m_rows[std::size_t(index + 1)].address, extend);
         } else {
             scrollLines(1);
             if (!m_rows.empty())
-                select(m_rows[std::size_t(qMin<int>(visibleRows(), int(m_rows.size())) - 1)].address);
+                select(m_rows[std::size_t(qMin<int>(visibleRows(), int(m_rows.size())) - 1)].address, extend);
         }
         return;
     case Qt::Key_PageUp:
@@ -349,9 +366,10 @@ void DisassemblyView::keyPressEvent(QKeyEvent* event)
         }
         gotoAddress(end, true);
         // The last instruction, read backwards from the end, selected at the bottom of the view.
-        m_selectTopWhenScrolled = true;
+        m_selectTop = TopSelection::Replace;
         m_scrollUpAfterSelect = visibleRows() - 1;
-        scrollLines(-1);
+        m_pendingUp = 1;
+        reload();
         return;
     }
     default:
@@ -390,6 +408,10 @@ void DisassemblyView::mousePressEvent(QMouseEvent* event)
     if (row < 0 || std::size_t(row) >= m_rows.size())
         return;
     const std::uint64_t address = m_rows[std::size_t(row)].address;
+    if (event->button() == Qt::RightButton && isSelected(address)) {
+        cancelPendingScroll();
+        return;
+    }
     // Clicking the bullet column toggles a breakpoint, as in x64dbg.
     if (event->position().x() < sidebarWidth() && event->button() == Qt::LeftButton)
         session()->toggleBreakpoint(address);

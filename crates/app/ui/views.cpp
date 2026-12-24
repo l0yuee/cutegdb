@@ -19,6 +19,7 @@
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QSplitter>
 #include <QTextBlock>
 #include <QTimer>
@@ -349,6 +350,12 @@ ReferencesView::ReferencesView(DebugSession* session, QWidget* parent)
         m_title->setText(title);
         refresh();
     });
+    connect(session, &DebugSession::stateChanged, this, [this](int state) {
+        if (state == 0) {
+            m_title->setText(tr("No search results"));
+            m_table->setRows({}, {});
+        }
+    });
 }
 
 void ReferencesView::refresh()
@@ -380,7 +387,8 @@ TraceView::TraceView(DebugSession* session, QWidget* parent)
     , m_session(session)
 {
     m_title = new QLabel(tr("No trace recorded"));
-    auto* exportButton = new QPushButton(tr("&Export..."));
+    // Alt+E belongs to the application-wide Symbols action, even on this tab.
+    auto* exportButton = new QPushButton(tr("Export..."));
     auto* header = new QHBoxLayout;
     header->addWidget(m_title, 1);
     header->addWidget(exportButton);
@@ -682,38 +690,19 @@ ScriptView::ScriptView(DebugSession* session, QWidget* parent)
     add("Ctrl+O", tr("Open"), [this] {
         const QString path = QFileDialog::getOpenFileName(this, tr("Open script"), QString(),
             tr("Scripts (*.txt *.x64dbg);;All files (*)"), nullptr, QFileDialog::DontUseNativeDialog);
-        if (path.isEmpty())
-            return;
-        QFile file(path);
-        if (!file.open(QIODevice::ReadOnly)) {
-            m_status->setText(tr("Cannot open %1").arg(path));
-            return;
-        }
-        m_editor->setPlainText(QString::fromUtf8(file.readAll()));
-        m_path = path;
-        loadText(m_editor->toPlainText());
+        if (!path.isEmpty())
+            loadScript(path);
     });
-    add("Ctrl+L", tr("Load"), [this] { loadText(m_editor->toPlainText()); });
+    add("Ctrl+L", tr("Load"), [this] { loadScript(); });
     add("Ctrl+S", tr("Save"), [this] { save(); });
     add("Ctrl+R", tr("Reload"), [this] {
         if (m_path.isEmpty()) {
             m_status->setText(tr("Nothing to reload: the script was not opened from a file"));
             return;
         }
-        if (m_editor->document()->isModified()
-            && QMessageBox::question(this, tr("Reload script"),
-                   tr("Reloading %1 discards your changes to it. Reload anyway?").arg(m_path))
-                != QMessageBox::Yes)
-            return;
-        QFile file(m_path);
-        if (!file.open(QIODevice::ReadOnly)) {
-            m_status->setText(tr("Cannot open %1").arg(m_path));
-            return;
-        }
-        m_editor->setPlainText(QString::fromUtf8(file.readAll()));
-        loadText(m_editor->toPlainText());
+        loadScript(m_path);
     });
-    add("Ctrl+U", tr("Unload"), [this] { setLoaded(false); });
+    add("Ctrl+U", tr("Unload"), [this] { unloadScript(); });
     add("Space", tr("Run"), [this] {
         if (m_loaded)
             m_session->runScript(false);
@@ -727,6 +716,17 @@ ScriptView::ScriptView(DebugSession* session, QWidget* parent)
     connect(session, &DebugSession::scriptFailed, this, &ScriptView::showError);
 }
 
+bool ScriptView::confirmSave()
+{
+    if (!m_editor->document()->isModified())
+        return true;
+    const QString name = m_path.isEmpty() ? tr("the untitled script") : m_path;
+    const auto answer = QMessageBox::question(window(), tr("Unsaved script"),
+        tr("Save changes to %1?").arg(name), QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel,
+        QMessageBox::Save);
+    return answer == QMessageBox::Discard || (answer == QMessageBox::Save && save());
+}
+
 bool ScriptView::save()
 {
     QString path = m_path;
@@ -736,8 +736,9 @@ bool ScriptView::save()
         if (path.isEmpty())
             return false;
     }
-    QFile file(path);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate) || file.write(m_editor->toPlainText().toUtf8()) < 0) {
+    QSaveFile file(path);
+    const QByteArray data = m_editor->toPlainText().toUtf8();
+    if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size() || !file.commit()) {
         m_status->setText(tr("Cannot save %1: %2").arg(path, file.errorString()));
         return false;
     }
@@ -753,9 +754,36 @@ void ScriptView::showError(int line, const QString& message)
     m_status->setText(tr("Error on line %1: %2. Space retries this line.").arg(line + 1).arg(message));
 }
 
-bool ScriptView::loadText(const QString& text)
+bool ScriptView::unloadScript()
 {
-    const QString error = m_session->loadScript(text);
+    if (!m_session->unloadScript()) {
+        m_status->setText(tr("A script is running. Press Esc to abort it before editing or loading another."));
+        return false;
+    }
+    setLoaded(false);
+    return true;
+}
+
+void ScriptView::loadScript(const QString& path)
+{
+    // Ctrl+L only parses the current text. Opening or reloading a file replaces it.
+    if (!path.isEmpty() && !confirmSave())
+        return;
+    // Keep the running script and its text together. Otherwise even a failed read must
+    // leave the editor editable, without a previous script waiting behind Space or Tab.
+    if (!unloadScript())
+        return;
+    if (!path.isEmpty()) {
+        QFile file(path);
+        const QByteArray data = file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+        if (!file.isOpen() || file.error() != QFileDevice::NoError) {
+            m_status->setText(tr("Cannot open %1: %2").arg(path, file.errorString()));
+            return;
+        }
+        m_path = path;
+        m_editor->setPlainText(QString::fromUtf8(data));
+    }
+    const QString error = m_session->loadScript(m_editor->toPlainText());
     if (!error.isEmpty()) {
         m_status->setText(tr("Script error: %1").arg(error));
         // "line 3: ..." — put the cursor there.
@@ -766,11 +794,10 @@ bool ScriptView::loadText(const QString& text)
             m_editor->setTextCursor(QTextCursor(block));
             m_editor->setFocus();
         }
-        return false;
+        return;
     }
     setLoaded(true);
     traceUi(QStringLiteral("Script loaded"));
-    return true;
 }
 
 void ScriptView::setLoaded(bool loaded)

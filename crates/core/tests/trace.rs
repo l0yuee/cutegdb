@@ -3,7 +3,42 @@
 mod common;
 
 use common::Session;
-use cutegdb_core::TraceOptions;
+use cutegdb_core::{TraceOptions, display_operands};
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_label_overrides_the_call_target_in_disassembly_trace_and_export() {
+    let exe = common::fixture("trace_label", "hello.c", "gcc", &[]).unwrap();
+    let mut s = Session::open(&exe, &[]).await;
+    s.next_pause().await;
+    s.dbg.run().await.unwrap();
+    s.next_pause().await;
+    let symbols = s.dbg.symbols();
+    let main = symbols.find("trace_label.main").unwrap();
+    let add = symbols.find("trace_label.add").unwrap();
+    s.dbg.run_to(main).await.unwrap();
+    let at_main = s.next_pause().await;
+    assert_eq!(at_main.pc, main);
+    let call = s.step_to_call(at_main).await;
+    assert_eq!(call.target, Some(add));
+    let target = || s.dbg.database().target_label(&symbols, add);
+    assert_eq!(target().as_deref(), Some("trace_label.add"));
+    s.dbg.set_label(add, "sum_here").unwrap();
+    let operands = display_operands(&call, target().as_deref(), s.dbg.arch().unwrap());
+    assert_eq!(operands, "sum_here");
+
+    let options = TraceOptions { step_over: true, max_steps: 1, stop_condition: None };
+    assert_eq!(s.dbg.trace(options).await.unwrap(), 1);
+    let expected = format!("{} {operands}", call.mnemonic);
+    assert_eq!(s.dbg.trace_entries()[0].text, expected);
+    s.dbg.set_label(add, "").unwrap();
+    assert_eq!(target().as_deref(), Some("trace_label.add"));
+    // The export reflects what was recorded, even after the label was removed.
+    let path = exe.with_extension("trace.txt");
+    assert_eq!(s.dbg.export_trace(&path).await.unwrap(), 1);
+    let text = std::fs::read_to_string(path).unwrap();
+    assert!(text.contains(&format!(" | {expected} | ")), "{text}");
+    s.dbg.stop().await.unwrap();
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn conditional_trace_records_instructions() {

@@ -3,7 +3,41 @@
 mod common;
 
 use common::Session;
-use cutegdb_core::{Pattern, ReferenceKind};
+use cutegdb_core::{DebugEvent, DebugState, Pattern, ReferenceKind};
+
+#[tokio::test]
+async fn pause_cancels_an_all_memory_search_without_resuming() {
+    let exe = common::fixture("cancel_search", "hello.c", "gcc", &[]).unwrap();
+    let mut session = Session::open(&exe, &[]).await;
+    session.next_pause().await;
+    let debugger = session.dbg.clone();
+    let pattern = Pattern::parse("55").unwrap();
+    // Poll both on the same task. The start event arrives before the first
+    // mapping query completes, without relying on a large target or a sleep.
+    let cancel = async {
+        while !matches!(session.next_event().await, DebugEvent::MemorySearch(true)) {}
+        assert_eq!(session.dbg.state(), DebugState::Paused);
+        session.dbg.pause().await.unwrap();
+        while !matches!(session.next_event().await, DebugEvent::MemorySearch(false)) {}
+    };
+    let (result, ()) = tokio::join!(debugger.search_memory(&pattern, None, 100), cancel);
+    assert!(result.unwrap().is_empty());
+    assert!(session.logs.iter().any(|text| text.contains("Memory search stopped")));
+    assert_eq!(debugger.state(), DebugState::Paused);
+
+    // Normal and cancelled searches must both balance the busy notification.
+    let hits = debugger.search_memory(&Pattern::parse("??").unwrap(), None, 1).await.unwrap();
+    assert_eq!(hits.len(), 1);
+    for expected in [true, false] {
+        loop {
+            if let DebugEvent::MemorySearch(started) = session.next_event().await {
+                assert_eq!(started, expected);
+                break;
+            }
+        }
+    }
+    debugger.stop().await.unwrap();
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pattern_search_string_references_and_xrefs() {

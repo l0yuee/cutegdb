@@ -5,15 +5,17 @@ use crate::assembler::assemble;
 use crate::breakpoints::{Breakpoint, BreakpointKind, WatchAccess, parse_breakpoint, parse_breakpoint_table};
 use crate::database::{
     Database, ExportReport, ModuleAddress, OpenProblem, Patch, SavedBreakpoint, Saver, database_path_in,
-    default_database_dir, export_patched_file, legacy_database_path,
+    default_database_dir, export_patched_image, legacy_database_path,
 };
 use crate::disasm::Reference;
 use crate::disasm::{Disassembler, InsnKind, Instruction};
+use crate::expr::{SessionResolver, translate_expression};
 use crate::format::display_operands;
 use crate::ida_sync::{IdaRequest, RetSyncClient, RetSyncConfig};
 use crate::inspect::{
     FileHandle, Frame, SignalInfo, ThreadInfo, parse_frames, parse_process_id, parse_signals, parse_threads,
 };
+use crate::log::translate_log_text;
 use crate::memory::{MemoryCache, PAGE_SIZE};
 use crate::pty::{InferiorTty, TtyMessage};
 use crate::registers::{RegValue, Register, parse_value};
@@ -93,7 +95,22 @@ pub struct TraceEntry {
     pub bytes: Vec<u8>,
     pub text: String,
     /// Registers whose value changed by executing the instruction.
-    pub changes: Vec<(String, u64)>,
+    pub changes: Vec<(String, RegValue)>,
+}
+
+impl TraceEntry {
+    /// One representation for both the Trace view and the exported text.
+    pub fn changes_text(&self) -> String {
+        self.changes
+            .iter()
+            .map(|(name, value)| match value {
+                RegValue::Int(v) => format!("{name}={v:X}"),
+                RegValue::Wide(v) => format!("{name}={v:032X}"),
+                RegValue::Text(v) => format!("{name}={}", v.replace(['\r', '\n'], " ")),
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -110,6 +127,12 @@ impl Snapshot {
     pub fn register(&self, name: &str) -> Option<&RegValue> {
         self.registers.iter().find(|r| r.name == name).map(|r| &r.value)
     }
+
+    fn matches_registers(&self, thread_id: Option<u32>, registers: &[Register]) -> bool {
+        self.thread_id == thread_id
+            && self.registers.len() == registers.len()
+            && self.registers.iter().zip(registers).all(|(a, b)| a.name == b.name && a.value == b.value)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -119,6 +142,8 @@ pub enum DebugEvent {
     Output(String),
     State(DebugState),
     Paused(Arc<Snapshot>),
+    /// One cancellable memory search started (true) or finished (false).
+    MemorySearch(bool),
     SymbolsChanged,
     BreakpointsChanged,
     /// Comments, labels, bookmarks or patches changed.
@@ -138,6 +163,25 @@ struct CachedReferences {
     stop: u64,
 }
 
+/// A raw gdb command (including a user-defined alias) can change the inferior. Only a
+/// thread group created by our own `starti` gives us permission to kill it automatically.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Origin {
+    #[default]
+    Unknown,
+    Launched(u32),
+    Attached,
+    Remote,
+}
+
+#[derive(Clone)]
+struct DeferredBreakpoint {
+    location: Option<ModuleAddress>,
+    /// User preference. GDB must keep both enabled and disabled entries disabled until
+    /// the original module has been verified and the condition has been translated.
+    enabled: bool,
+}
+
 #[derive(Default)]
 struct Inner {
     state: DebugState,
@@ -146,6 +190,8 @@ struct Inner {
     memory: MemoryCache,
     symbols: Arc<SymbolTable>,
     symbols_dirty: bool,
+    /// An unloaded library can be replaced and remapped at the same address before the next stop.
+    symbols_unloaded: bool,
     register_names: Vec<String>,
     last_values: HashMap<String, RegValue>,
     /// The F12 count when the running step loop was asked for.
@@ -181,21 +227,27 @@ struct Inner {
     expect_system_breakpoint: bool,
     expect_attach: bool,
     expect_connect: bool,
-    /// Debugging through gdbserver or a gdb stub rather than a local child process.
-    remote: bool,
-    /// Debugging a process that was already running when cutegdb attached to it.
-    attached: bool,
+    origin: Origin,
     entry_breakpoint: Option<u32>,
     /// gdb's ids of the live inferiors. There is more than one after a fork when gdb was told to keep
     /// both processes.
     thread_groups: BTreeSet<String>,
+    /// Invalidates a pending group-exit timeout as soon as a stop arrives or the
+    /// process changes, even if gdb reuses a group ID or a PID.
+    exit_epoch: u64,
     /// Temporary breakpoints set here (entry, run-to-address). gdb deletes them when they are hit;
     /// the others must not survive into the next process.
     temporaries: Vec<u32>,
-    /// Enabled breakpoints that gdb holds disabled because their module is not mapped yet, with
-    /// the path of the module their address was in. After a restart another library can be at
-    /// that address before theirs is loaded.
-    deferred: BTreeMap<u32, Option<String>>,
+    /// On restart a different library may occupy an old breakpoint address.
+    deferred: BTreeMap<u32, DeferredBreakpoint>,
+    /// A private GDB load catchpoint allows restoration before library constructors.
+    loader_catchpoint: Option<u32>,
+    /// Changes at this address are staged until the entire Shift+F2 edit succeeds.
+    editing_breakpoint: Option<u64>,
+    user_catchpoint_hit: bool,
+    /// Only an explicit continue can transparently resume past our loader event.
+    /// A step, finish or trace must never turn into an unrestricted continue.
+    continuing: bool,
     /// What the user typed for a condition, with the gdb expression it was translated to.
     condition_texts: HashMap<u32, (String, String)>,
     /// What the user typed for a log breakpoint, which gdb holds only as a printf.
@@ -205,7 +257,8 @@ struct Inner {
     pause_requested: bool,
     /// gdb's message when a resume that was already reported as running failed afterwards.
     resume_error: Option<String>,
-    /// Counts resumes, so that a resume that failed reverts only the state it set itself.
+    /// Changes when a resume starts or a stop is committed. A late command result
+    /// cannot overwrite the state of a more recent stop.
     resume_generation: u64,
     /// Breakpoints gdb reported it could not write while resuming.
     uninsertable: BTreeSet<u32>,
@@ -234,10 +287,12 @@ pub struct Debugger {
     /// Counts F12 presses. A step loop ends when it changes from the count when the loop was asked
     /// for, so a press that lands before the loop has started is not lost.
     pauses: AtomicU64,
+    /// Keep an interrupt after the resume it interrupts, even when F12 races the write to gdb.
+    resume_order: tokio::sync::Mutex<()>,
     /// Held by step loops (trace, execute till return, ...) and while a process is being ended.
     step_loop: tokio::sync::Mutex<()>,
-    /// Held by load, start, restart, stop, attach, connect and detach, so that one finishes
-    /// before the next begins (two quick Ctrl+F2 presses, Stop during a restart).
+    /// Serializes lifecycle changes, user commands and edits. A command can replace the
+    /// inferior or select another thread, and its snapshot must follow before the next edit.
     lifecycle: tokio::sync::Mutex<()>,
     tty: InferiorTty,
     /// ret-sync client that mirrors pauses to IDA Pro (the "IDA Pro sync" plugin).
@@ -246,8 +301,147 @@ pub struct Debugger {
 }
 
 impl Inner {
+    fn internal_breakpoint(&self, bp: &Breakpoint) -> bool {
+        self.loader_catchpoint == Some(bp.number)
+            || bp.temporary
+                && (self.entry_breakpoint == Some(bp.number)
+                    || self.internal.contains(&bp.number)
+                    || bp.address.is_none())
+    }
+
+    /// GDB's address may still belong to the previous process. The breakpoint list
+    /// and the disassembly must display the same verified address and enabled state.
+    fn displayed_breakpoint(&self, bp: &Breakpoint) -> (Option<u64>, bool) {
+        let Some(held) = self.deferred.get(&bp.number) else { return (bp.address, bp.enabled) };
+        let address = match &held.location {
+            Some(location) => location.resolve_for_write(&self.symbols),
+            None => bp.address,
+        };
+        (address, held.enabled)
+    }
+
+    fn breakpoint_state_at(&self, address: u64) -> Option<(bool, bool)> {
+        let fixed = self.deferred.is_empty();
+        self.breakpoints.values().find_map(|bp| {
+            if (fixed && bp.address != Some(address)) || !bp.is_code() || self.internal_breakpoint(bp) {
+                return None;
+            }
+            let (shown, enabled) = self.displayed_breakpoint(bp);
+            (shown == Some(address)).then_some((enabled, bp.kind == BreakpointKind::Hardware))
+        })
+    }
+
+    fn next_edit_id(&self) -> u64 {
+        let used: BTreeSet<_> =
+            self.database.patches.iter().chain(&self.saved_patches).filter_map(|p| p.edit).collect();
+        (1..).find(|id| !used.contains(id)).expect("more edit ids than bytes in memory")
+    }
+
+    /// Later changes to part of an edit still depend on the rest. Join intersected
+    /// edits, but keep a separate write to an adjacent instruction independent.
+    fn edit_for_range(&mut self, address: u64, length: usize) -> u64 {
+        if self.symbols_dirty {
+            return self.next_edit_id();
+        }
+        let overlaps = |p: &Patch| {
+            p.location
+                .resolve_for_write(&self.symbols)
+                .and_then(|a| a.checked_sub(address))
+                .is_some_and(|offset| offset < length as u64)
+        };
+        let patches = self.database.patches.iter().chain(&self.saved_patches);
+        let mut edits = BTreeSet::new();
+        let mut touches_legacy = false;
+        for patch in patches.clone().filter(|p| overlaps(p)) {
+            if let Some(id) = patch.edit {
+                edits.insert(id);
+            } else {
+                touches_legacy = true;
+            }
+        }
+        // Identify the full legacy run before discarding the superseded byte.
+        let mut legacy = BTreeSet::new();
+        if touches_legacy {
+            let old = patches.filter(|p| p.edit.is_none()).cloned().collect();
+            for group in Patch::by_edit(old) {
+                if group.iter().any(overlaps) {
+                    legacy.extend(group.into_iter().map(|p| p.location));
+                }
+            }
+        }
+        let id = edits.first().copied().unwrap_or_else(|| self.next_edit_id());
+        if edits.len() > 1 || !legacy.is_empty() {
+            let applied = &mut Arc::make_mut(&mut self.database).patches;
+            for patch in applied.iter_mut().chain(&mut self.saved_patches) {
+                if match patch.edit {
+                    Some(edit) => edits.contains(&edit),
+                    None => legacy.contains(&patch.location),
+                } {
+                    patch.edit = Some(id);
+                }
+            }
+        }
+        id
+    }
+
+    fn forget_breakpoint(&mut self, number: u32) -> bool {
+        if self.entry_breakpoint == Some(number) {
+            self.entry_breakpoint = None;
+        }
+        if self.loader_catchpoint == Some(number) {
+            self.loader_catchpoint = None;
+        }
+        self.uninsertable.remove(&number);
+        self.deferred.remove(&number);
+        self.condition_texts.remove(&number);
+        self.log_texts.remove(&number);
+        self.one_shot.remove(&number);
+        self.internal.remove(&number);
+        self.temporaries.retain(|&id| id != number);
+        self.breakpoints.remove(&number).is_some()
+    }
+
+    fn record_condition(&mut self, number: u32, condition: &str, text: &str) {
+        if let Some(bp) = self.breakpoints.get_mut(&number) {
+            bp.condition = (!condition.is_empty()).then(|| condition.to_owned());
+        }
+        if text.is_empty() {
+            self.condition_texts.remove(&number);
+        } else {
+            self.condition_texts.insert(number, (condition.to_owned(), text.to_owned()));
+        }
+    }
+
+    fn discard_superseded_patches(&mut self) {
+        let symbols = (!self.symbols_dirty).then_some(self.symbols.as_ref());
+        self.database.discard_superseded_patches(&mut self.saved_patches, symbols);
+    }
+
+    fn has_target(&self) -> bool {
+        matches!(self.state, DebugState::Running | DebugState::Paused)
+            || self.pid.is_some()
+            || self.origin != Origin::Unknown
+    }
+
+    /// An unknown target might be remote. Its pid cannot be used to inspect local /proc.
+    fn may_be_remote(&self) -> bool {
+        matches!(self.origin, Origin::Remote | Origin::Unknown)
+    }
+
+    fn remember_registers(&mut self, thread: Option<u32>, registers: &[Register]) {
+        // Inside step loops, keep comparing against the values from before the loop.
+        if !self.quiet {
+            self.last_values = registers.iter().map(|r| (r.name.clone(), r.value.clone())).collect();
+            self.last_values_thread = thread;
+        }
+    }
+
     /// Forgets everything about a process that is gone.
     fn clear_process(&mut self) {
+        self.exit_epoch += 1;
+        self.resume_generation += 1;
+        self.uninsertable.clear();
+        self.thread_groups.clear();
         self.memory.clear();
         // The next process's registers are not changes from this one's.
         self.last_values.clear();
@@ -256,8 +450,11 @@ impl Inner {
         self.temporaries.extend(self.entry_breakpoint.take());
         self.expect_system_breakpoint = false;
         self.pause_requested = false;
-        self.remote = false;
-        self.attached = false;
+        self.expect_attach = false;
+        self.expect_connect = false;
+        self.continuing = false;
+        self.user_catchpoint_hit = false;
+        self.origin = Origin::Unknown;
         self.pid = None;
     }
 }
@@ -289,6 +486,7 @@ impl Debugger {
             events: events.clone(),
             stops: watch::Sender::new(0),
             pauses: AtomicU64::new(0),
+            resume_order: tokio::sync::Mutex::new(()),
             step_loop: tokio::sync::Mutex::new(()),
             lifecycle: tokio::sync::Mutex::new(()),
             tty,
@@ -337,6 +535,12 @@ impl Debugger {
                 };
                 let (complete, drained) = match message {
                     None => return,
+                    Some(TtyMessage::InputError(error)) => {
+                        let _ = events.send(DebugEvent::Log(format!(
+                            "Failed to send input to the program; remaining input discarded: {error}"
+                        )));
+                        continue;
+                    }
                     // The partial-line delay ran out.
                     Some(TtyMessage::Text(chunk)) if chunk.is_empty() => (lines.flush().into_iter().collect(), None),
                     Some(TtyMessage::Text(chunk)) => (lines.push(&chunk), None),
@@ -391,15 +595,10 @@ impl Debugger {
     /// entry breakpoint, run to selection) are excluded.
     pub fn breakpoint_list(&self) -> Vec<Breakpoint> {
         let inner = self.inner.locked();
-        let internal = |b: &Breakpoint| {
-            b.temporary
-                && (inner.entry_breakpoint == Some(b.number)
-                    || inner.internal.contains(&b.number)
-                    || b.address.is_none())
-        };
-        let mut list: Vec<Breakpoint> = inner.breakpoints.values().filter(|b| !internal(b)).cloned().collect();
+        let mut list: Vec<Breakpoint> =
+            inner.breakpoints.values().filter(|b| !inner.internal_breakpoint(b)).cloned().collect();
         for bp in &mut list {
-            bp.enabled |= inner.deferred.contains_key(&bp.number);
+            (bp.address, bp.enabled) = inner.displayed_breakpoint(bp);
             bp.condition_text = inner
                 .condition_texts
                 .get(&bp.number)
@@ -420,23 +619,10 @@ impl Debugger {
             .collect()
     }
 
-    /// The user code breakpoint at `address`.
-    /// The state of the code breakpoint at `address`, if one is shown there: whether it is
-    /// enabled and whether it is a hardware breakpoint. Cheap enough for every row the
-    /// disassembly draws, unlike `breakpoint_at`.
+    /// Enabled and hardware flags for the first visible code breakpoint at `address`.
+    /// The disassembly calls this for every row without cloning the breakpoint list.
     pub fn breakpoint_state_at(&self, address: u64) -> Option<(bool, bool)> {
-        let inner = self.inner.locked();
-        inner
-            .breakpoints
-            .values()
-            .filter(|b| b.is_code() && b.address == Some(address))
-            .find(|b| {
-                !(b.temporary
-                    && (inner.entry_breakpoint == Some(b.number)
-                        || inner.internal.contains(&b.number)
-                        || b.address.is_none()))
-            })
-            .map(|b| (b.enabled || inner.deferred.contains_key(&b.number), b.kind == BreakpointKind::Hardware))
+        self.inner.locked().breakpoint_state_at(address)
     }
 
     pub fn breakpoint_at(&self, address: u64) -> Option<Breakpoint> {
@@ -463,10 +649,20 @@ impl Debugger {
     /// Whether the process was attached to or connected to, rather than started here.
     pub fn is_attached(&self) -> bool {
         let inner = self.inner.locked();
-        inner.attached || inner.remote
+        inner.has_target() && !matches!(inner.origin, Origin::Launched(_))
     }
 
     pub fn write_input(&self, data: &[u8]) -> std::io::Result<()> {
+        let inner = self.inner.locked();
+        if inner.closing || !matches!(inner.state, DebugState::Running | DebugState::Paused) {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "the program is not running"));
+        }
+        if !matches!(inner.origin, Origin::Launched(pid) if inner.pid == Some(pid)) || inner.thread_groups.len() != 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "input is available only for a local program started by cutegdb",
+            ));
+        }
         self.tty.write_input(data)
     }
 
@@ -479,9 +675,7 @@ impl Debugger {
     async fn load_file(&self, path: &Path, args: &[String]) -> Result<()> {
         let path = std::fs::canonicalize(path)
             .map_err(|e| DebugError::Invalid(format!("{}: {}", path.display(), io_message(&e))))?;
-        if matches!(self.state(), DebugState::Running | DebugState::Paused) {
-            self.kill().await?;
-        }
+        self.release_process(false).await?;
         // A remote target for another architecture (QEMU AArch64) leaves gdb holding its target
         // description, and gdb then refuses files of any other architecture.
         let _ = self.gdb.console_quiet("unset tdesc filename").await;
@@ -497,14 +691,20 @@ impl Debugger {
             let dir = self.inner.locked().database_dir.clone().unwrap_or_else(default_database_dir);
             tokio::task::spawn_blocking(move || {
                 let data = std::fs::read(&file).ok();
-                let database_file = database_path_in(&dir, &file, data.as_deref());
-                if !database_file.exists()
+                let mut database_file = database_path_in(&dir, &file, data.as_deref());
+                let (database, problem) = if !database_file.exists()
                     && let Some(legacy) = legacy_database_path(&dir, &file, data.as_deref())
                     && legacy.exists()
                 {
-                    let _ = std::fs::rename(&legacy, &database_file);
-                }
-                let (database, problem) = Database::open(&database_file);
+                    // Check compatibility before migrating the old path, too.
+                    let opened = Database::open(&legacy);
+                    if opened.1.is_some() || std::fs::rename(&legacy, &database_file).is_err() {
+                        database_file = legacy;
+                    }
+                    opened
+                } else {
+                    Database::open(&database_file)
+                };
                 let symbols = match &data {
                     Some(data) => SymbolTable::from_executable_image(&file, data),
                     None => SymbolTable::default(),
@@ -534,14 +734,15 @@ impl Debugger {
             inner.breakpoints.clear();
             inner.temporaries.clear();
             inner.deferred.clear();
+            inner.loader_catchpoint = None;
             inner.condition_texts.clear();
             inner.log_texts.clear();
             inner.one_shot.clear();
             inner.internal.clear();
-            inner.remote = false;
-            inner.attached = false;
+            inner.origin = Origin::Unknown;
             inner.symbols = Arc::new(symbols);
         }
+        self.migrate_annotations();
         self.emit(DebugEvent::SymbolsChanged);
         self.emit(DebugEvent::BreakpointsChanged);
         self.emit(DebugEvent::AnnotationsChanged);
@@ -571,7 +772,7 @@ impl Debugger {
     }
 
     async fn start_process(&self) -> Result<()> {
-        if matches!(self.state(), DebugState::Running | DebugState::Paused) {
+        if self.inner.locked().has_target() {
             return Err(DebugError::Invalid("the program is already running".into()));
         }
         let Some(path) = self.executable() else { return Err(DebugError::Invalid("no executable loaded".into())) };
@@ -581,11 +782,9 @@ impl Debugger {
             inner.expect_system_breakpoint = true;
             // A new process starts from the unmodified file. Its patches are kept, to be written
             // again with Reapply.
+            inner.discard_superseded_patches();
             let applied = std::mem::take(&mut Arc::make_mut(&mut inner.database).patches);
-            for patch in applied {
-                inner.saved_patches.retain(|p| p.location != patch.location);
-                inner.saved_patches.push(patch);
-            }
+            inner.saved_patches.extend(applied);
             inner.saved_patches.sort_by(|a, b| a.location.cmp(&b.location));
             inner.reference_cache.clear();
         }
@@ -610,7 +809,7 @@ impl Debugger {
     /// Attaches to a running local process (x64dbg: File → Attach); the first pause is the attach stop.
     pub async fn attach(&self, pid: u32) -> Result<()> {
         let _lifecycle = self.lifecycle.lock().await;
-        if matches!(self.state(), DebugState::Running | DebugState::Paused) {
+        if self.inner.locked().has_target() {
             return Err(DebugError::Invalid("already debugging a process".into()));
         }
         let executable = std::fs::read_link(format!("/proc/{pid}/exe")).map_err(|e| {
@@ -620,12 +819,17 @@ impl Debugger {
             })
         })?;
         self.load_file(&executable, &[]).await?;
-        self.inner.locked().expect_attach = true;
+        {
+            let mut inner = self.inner.locked();
+            inner.origin = Origin::Attached;
+            inner.expect_attach = true;
+        }
         if let Err(e) = self.gdb.execute_quiet(&format!("-target-attach {pid}")).await {
-            self.inner.locked().expect_attach = false;
+            let mut inner = self.inner.locked();
+            inner.expect_attach = false;
+            inner.origin = Origin::Unknown;
             return Err(e.into());
         }
-        self.inner.locked().attached = true;
         self.log(format!("Attached to process {pid}"));
         Ok(())
     }
@@ -646,14 +850,8 @@ impl Debugger {
     /// attached or connected to it is left running, without the breakpoints gdb has written into
     /// its code; one started here is killed.
     pub async fn shutdown(&self) -> Result<()> {
-        if !matches!(self.state(), DebugState::Running | DebugState::Paused) {
-            return Ok(());
-        }
-        let keep = {
-            let inner = self.inner.locked();
-            inner.attached || inner.remote
-        };
-        self.end_process(if keep { "detach" } else { "kill" }).await
+        let _lifecycle = self.lifecycle.lock().await;
+        self.release_process(false).await
     }
 
     /// Connects to gdbserver or a gdb stub (QEMU) at `address` ("host:port"). `executable` provides
@@ -663,7 +861,7 @@ impl Debugger {
             return Err(DebugError::Invalid(format!("invalid remote address: {address}")));
         }
         let _lifecycle = self.lifecycle.lock().await;
-        if matches!(self.state(), DebugState::Running | DebugState::Paused) {
+        if self.inner.locked().has_target() {
             return Err(DebugError::Invalid("already debugging a process".into()));
         }
         if let Some(path) = executable {
@@ -674,12 +872,17 @@ impl Debugger {
         let _ = self.gdb.console_quiet("set tcp auto-retry off").await;
         let _ = self.gdb.console_quiet("set tcp connect-timeout 5").await;
         self.log(format!("Connecting to {address}…"));
-        self.inner.locked().expect_connect = true;
+        {
+            let mut inner = self.inner.locked();
+            inner.origin = Origin::Remote;
+            inner.expect_connect = true;
+        }
         if let Err(e) = self.gdb.execute_quiet(&format!("-target-select remote {address}")).await {
-            self.inner.locked().expect_connect = false;
+            let mut inner = self.inner.locked();
+            inner.expect_connect = false;
+            inner.origin = Origin::Unknown;
             return Err(e.into());
         }
-        self.inner.locked().remote = true;
         self.log(format!("Connected to {address}"));
         Ok(())
     }
@@ -699,19 +902,24 @@ impl Debugger {
 
     /// Resumes; a key repeat that arrives while the previous step still runs is dropped quietly.
     async fn resume_or_ignore(&self, command: &str) -> Result<()> {
-        match self.resume(command).await {
+        match self.resume(command).await.map(|_| ()) {
             Err(_) if self.state() == DebugState::Running => Ok(()),
             result => result,
         }
     }
 
-    /// F12. Also cancels a running step loop.
+    /// F12. Also cancels a running step loop or a memory search while paused.
     pub async fn pause(&self) -> Result<()> {
         self.pauses.fetch_add(1, Ordering::SeqCst);
-        if self.state() == DebugState::Running {
-            self.inner.locked().pause_requested = true;
-            self.gdb.execute_quiet("-exec-interrupt").await?;
+        let _order = self.resume_order.lock().await;
+        {
+            let mut inner = self.inner.locked();
+            if inner.state != DebugState::Running {
+                return Ok(());
+            }
+            inner.pause_requested = true;
         }
+        self.gdb.execute_quiet("-exec-interrupt").await?;
         Ok(())
     }
 
@@ -782,15 +990,21 @@ impl Debugger {
             inner.temporaries.extend(number);
             inner.internal.extend(number);
         }
-        let result = self.resume("-exec-continue").await;
+        let result = self.resume("-exec-continue").await.map(|_| ());
         // Not left armed for a later run when this one did not start.
         if result.is_err()
             && let Some(number) = number
         {
-            let _ = self.gdb.execute_quiet(&format!("-break-delete {number}")).await;
-            self.inner.locked().temporaries.retain(|n| *n != number);
+            self.discard_temporary(number).await;
         }
         result
+    }
+
+    /// GDB may already have removed this one, and need not send a deletion
+    /// notification in response to our own MI command.
+    async fn discard_temporary(&self, number: u32) {
+        let _ = self.gdb.execute_quiet(&format!("-break-delete {number}")).await;
+        self.inner.locked().forget_breakpoint(number);
     }
 
     /// Ctrl+F9: step over until the next instruction to execute is a return.
@@ -835,9 +1049,14 @@ impl Debugger {
         }
         let result = async {
             let mut steps = 0;
-            while steps < options.max_steps {
+            while steps < options.max_steps && !self.cancelled() {
                 let Some(before) = self.snapshot() else { break };
                 let instruction = self.instruction_at(before.pc).await;
+                // Resolve in the same process state as the instruction itself.
+                let label = instruction.as_ref().and_then(|i| i.target).and_then(|target| {
+                    let inner = self.inner.locked();
+                    inner.database.target_label(&inner.symbols, target)
+                });
                 let Some(after) = self.step_and_wait(command).await? else { break };
                 steps += 1;
                 // The instruction pointer changes at every step.
@@ -849,8 +1068,6 @@ impl Debugger {
                     text: instruction.as_ref().map_or_else(
                         || "???".to_owned(),
                         |insn| {
-                            let symbols = self.symbols();
-                            let label = insn.target.and_then(|target| symbols.label(target));
                             let operands = display_operands(insn, label.as_deref(), before.arch);
                             if operands.is_empty() {
                                 insn.mnemonic.clone()
@@ -923,14 +1140,13 @@ impl Debugger {
         let mut text = String::new();
         for entry in &entries {
             let bytes: Vec<String> = entry.bytes.iter().map(|b| format!("{b:02X}")).collect();
-            let changes: Vec<String> = entry.changes.iter().map(|(name, value)| format!("{name}={value:X}")).collect();
             let _ = writeln!(
                 text,
                 "{} | {} | {} | {}",
                 arch.format_address(entry.address),
                 bytes.join(" "),
                 entry.text,
-                changes.join(" ")
+                entry.changes_text()
             );
         }
         let file = path.to_owned();
@@ -964,7 +1180,7 @@ impl Debugger {
                     }
                     other => other?,
                 };
-                if stopped.is_none() {
+                if !stopped.is_some_and(|snap| snap.reason == StopReason::Step) {
                     return Ok(());
                 }
             }
@@ -977,14 +1193,16 @@ impl Debugger {
 
     /// Ctrl+F2.
     pub async fn restart(&self) -> Result<()> {
-        if self.executable().is_none() {
+        let requested = self.executable();
+        let _lifecycle = self.lifecycle.lock().await;
+        let current = self.executable();
+        if current.is_none() {
             return Err(DebugError::Invalid("no executable loaded".into()));
         }
-        if self.inner.locked().remote {
-            return Err(DebugError::Invalid("restarting is not supported for remote targets".into()));
+        if requested != current {
+            return Err(DebugError::Invalid("the loaded executable has changed".into()));
         }
-        let _lifecycle = self.lifecycle.lock().await;
-        self.kill().await?;
+        self.release_process(true).await?;
         self.start_process().await
     }
 
@@ -1032,6 +1250,12 @@ impl Debugger {
         self.insert_breakpoint(address, hardware, false).await
     }
 
+    /// `bpm address[, restore], x`. Let gdb delete a one-shot breakpoint on hit. It must
+    /// already be temporary at insertion so a database save can never make it permanent.
+    pub async fn set_execution_watchpoint(&self, address: u64, restore: bool) -> Result<u32> {
+        self.insert_breakpoint(address, true, !restore).await
+    }
+
     /// A temporary breakpoint is deleted when it is hit, and before the next process starts.
     async fn insert_breakpoint(&self, address: u64, hardware: bool, temporary: bool) -> Result<u32> {
         // As in x64dbg, an address the process has not mapped is refused: gdb would accept it and
@@ -1046,7 +1270,7 @@ impl Debugger {
         }
         let flags = format!("{}{}", if temporary { "-t " } else { "" }, if hardware { "-h " } else { "" });
         let r = self.gdb.execute_quiet(&format!("-break-insert {flags}*0x{address:x}")).await?;
-        let number = self.store_reported_breakpoint(&r.results)?;
+        let number = self.store_reported_breakpoint(&r.results, (!temporary).then_some((address, hardware)))?;
         if temporary {
             self.inner.locked().temporaries.push(number);
         }
@@ -1093,35 +1317,159 @@ impl Debugger {
         shown: Option<&str>,
     ) -> Result<u32> {
         let replaced = self.log_breakpoints_at(address);
+        let bp = self.request_log_breakpoint(address, format, args).await?;
+        let number = bp.number;
+        if let Err(error) = self.remove_old_logs(&replaced).await {
+            self.gdb.execute_quiet(&format!("-break-delete {number}")).await?;
+            return Err(error);
+        }
+        {
+            let mut inner = self.inner.locked();
+            for old in replaced {
+                inner.forget_breakpoint(old.number);
+            }
+            if let Some(text) = shown {
+                inner.log_texts.insert(number, text.to_owned());
+            }
+            inner.breakpoints.insert(number, bp);
+        }
+        self.emit(DebugEvent::BreakpointsChanged);
+        let at = self.arch().unwrap_or(Arch::X86_64).format_address(address);
+        self.log(format!("Log breakpoint at {at} set!"));
+        Ok(number)
+    }
+
+    async fn request_log_breakpoint(&self, address: u64, format: &str, args: &[String]) -> Result<Breakpoint> {
         let mut command = format!("-dprintf-insert *0x{address:x} {}", quote(format));
         for arg in args {
             command.push(' ');
             command.push_str(&quote(arg));
         }
         let r = self.gdb.execute_quiet(&command).await?;
-        let number = self.store_reported_breakpoint(&r.results)?;
-        if let Some(text) = shown {
-            self.inner.locked().log_texts.insert(number, text.to_owned());
+        r.results
+            .get("bkpt")
+            .and_then(parse_breakpoint)
+            .ok_or_else(|| DebugError::Invalid("gdb did not report the log breakpoint".into()))
+    }
+
+    async fn remove_old_logs(&self, old: &[Breakpoint]) -> Result<()> {
+        if !old.is_empty() {
+            let numbers = old.iter().map(|bp| bp.number.to_string()).collect::<Vec<_>>().join(" ");
+            self.gdb.execute_quiet(&format!("-break-delete {numbers}")).await?;
         }
-        for old in replaced {
-            self.delete_breakpoint(old.number).await?;
+        Ok(())
+    }
+
+    /// Shift+F2 edits a code breakpoint and its optional dprintf as one operation.
+    pub async fn edit_breakpoint(&self, address: u64, condition_text: &str, log_text: &str) -> Result<()> {
+        let _lifecycle = self.lifecycle.lock().await;
+        let _action = self.single_action()?;
+        self.require_paused()?;
+        let existing = self.breakpoint_at(address);
+        let mut logs = self.log_breakpoints_at(address);
+        let text = condition_text.trim();
+        let shown = existing.as_ref().and_then(|bp| bp.condition_text.as_deref().or(bp.condition.as_deref()));
+        let change_condition = shown.unwrap_or_default() != text;
+        // An unchanged raw gdb condition is already in gdb syntax. Validate every changed
+        // field before making even the first request to alter the breakpoint table.
+        let condition =
+            if change_condition && !text.is_empty() { self.translate_condition(text)? } else { String::new() };
+        let replacement = if logs.first().and_then(|bp| bp.log_text.as_deref()) == Some(log_text) {
+            logs.clear();
+            None
+        } else if log_text.trim().is_empty() {
+            None
+        } else {
+            Some(
+                translate_log_text(log_text, &SessionResolver::new(self))
+                    .map_err(|e| DebugError::Invalid(format!("Log text: {e}")))?,
+            )
+        };
+        if existing.is_none()
+            && self.gdb.execute_quiet(&format!("-data-read-memory-bytes 0x{address:x} 1")).await.is_err()
+        {
+            return Err(DebugError::Invalid(format!("address {address:#x} is not mapped")));
         }
-        let at = self.arch().unwrap_or(Arch::X86_64).format_address(address);
-        self.log(format!("Log breakpoint at {at} set!"));
-        Ok(number)
+        let mut new_code = None;
+        let mut new_log = None;
+        let mut modified = None;
+        self.inner.locked().editing_breakpoint = Some(address);
+        let result: Result<()> = async {
+            // Keep the old log until both replacement requests have succeeded.
+            if let Some((format, args)) = replacement {
+                new_log = Some(self.request_log_breakpoint(address, &format!("{format}\n"), &args).await?);
+            }
+            if let Some(old) = &existing {
+                if change_condition {
+                    modified = Some(old);
+                    self.request_condition(old.number, &condition).await?;
+                }
+            } else {
+                let settings = SavedBreakpoint {
+                    location: ModuleAddress::default(),
+                    enabled: true,
+                    hardware: false,
+                    condition: condition.clone(),
+                    condition_text: text.to_owned(),
+                };
+                new_code = Some(self.request_breakpoint(&settings, address).await?);
+            }
+            self.remove_old_logs(&logs).await
+        }
+        .await;
+        if let Err(error) = result {
+            let mut failures = Vec::new();
+            if let Some(old) = modified
+                && let Err(e) = self.request_condition(old.number, old.condition.as_deref().unwrap_or_default()).await
+            {
+                failures.push(e.to_string());
+            }
+            for bp in new_code.iter().chain(&new_log) {
+                if let Err(e) = self.gdb.execute_quiet(&format!("-break-delete {}", bp.number)).await {
+                    failures.push(e.to_string());
+                }
+            }
+            self.inner.locked().editing_breakpoint = None;
+            if failures.is_empty() {
+                return Err(error);
+            }
+            let _ = self.reload_breakpoints().await;
+            return Err(DebugError::Invalid(format!("{error}. Breakpoint rollback failed: {}", failures.join(", "))));
+        }
+        {
+            let mut inner = self.inner.locked();
+            for old in logs {
+                inner.forget_breakpoint(old.number);
+            }
+            if let Some(bp) = new_code {
+                let symbols = inner.symbols.clone();
+                inner.pending_breakpoints.retain(|p| p.location.resolve_for_write(&symbols) != Some(address));
+                let number = bp.number;
+                inner.breakpoints.insert(number, bp);
+                inner.record_condition(number, &condition, text);
+            } else if let Some(old) = modified {
+                inner.record_condition(old.number, &condition, text);
+            }
+            if let Some(bp) = new_log {
+                inner.log_texts.insert(bp.number, log_text.to_owned());
+                inner.breakpoints.insert(bp.number, bp);
+            }
+            inner.editing_breakpoint = None;
+        }
+        if existing.is_none() {
+            self.mark_breakpoint_in_ida(address);
+        }
+        self.emit(DebugEvent::BreakpointsChanged);
+        Ok(())
     }
 
     pub async fn delete_breakpoint(&self, number: u32) -> Result<()> {
         self.gdb.execute_quiet(&format!("-break-delete {number}")).await?;
         let was_deferred = {
             let mut inner = self.inner.locked();
-            inner.breakpoints.remove(&number);
-            let was_deferred = inner.deferred.remove(&number).is_some();
-            inner.condition_texts.remove(&number);
-            inner.log_texts.remove(&number);
-            inner.one_shot.remove(&number);
-            inner.internal.remove(&number);
-            was_deferred
+            let held = inner.deferred.contains_key(&number);
+            inner.forget_breakpoint(number);
+            held
         };
         if was_deferred {
             self.sync_deferred().await;
@@ -1131,21 +1479,23 @@ impl Debugger {
     }
 
     pub async fn set_breakpoint_enabled(&self, number: u32, enabled: bool) -> Result<()> {
-        // A deferred breakpoint is enabled for the user, and gdb could not insert it yet.
-        if enabled && self.inner.locked().deferred.contains_key(&number) {
+        // Disabling a held breakpoint must not discard the identity of its absent module.
+        let deferred = {
+            let mut inner = self.inner.locked();
+            inner.deferred.get_mut(&number).is_some_and(|held| {
+                held.enabled = enabled;
+                true
+            })
+        };
+        if deferred {
+            self.sync_deferred().await;
+            self.emit(DebugEvent::BreakpointsChanged);
             return Ok(());
         }
         let command = if enabled { "-break-enable" } else { "-break-disable" };
         self.gdb.execute_quiet(&format!("{command} {number}")).await?;
-        let was_deferred = {
-            let mut inner = self.inner.locked();
-            if let Some(bp) = inner.breakpoints.get_mut(&number) {
-                bp.enabled = enabled;
-            }
-            inner.deferred.remove(&number).is_some()
-        };
-        if was_deferred {
-            self.sync_deferred().await;
+        if let Some(bp) = self.inner.locked().breakpoints.get_mut(&number) {
+            bp.enabled = enabled;
         }
         self.emit(DebugEvent::BreakpointsChanged);
         Ok(())
@@ -1155,29 +1505,28 @@ impl Debugger {
     /// and holds back breakpoints at fixed addresses. gdb refuses to resume while it cannot insert
     /// one, and a shared library is not mapped yet at the system breakpoint.
     async fn prepare_breakpoints_for_start(&self) {
-        let (temporaries, fixed): (Vec<u32>, Vec<u32>) = {
+        let (temporaries, fixed): (Vec<u32>, Vec<(u32, bool)>) = {
             let mut inner = self.inner.locked();
             let fixed = inner
                 .breakpoints
                 .values()
-                .filter(|b| b.enabled && matches!(b.kind, BreakpointKind::Software | BreakpointKind::Log))
+                .filter(|b| !b.temporary && !inner.deferred.contains_key(&b.number))
+                .filter(|b| b.is_code() || b.enabled && b.kind == BreakpointKind::Log)
                 .filter(|b| b.location.starts_with("*0x"))
-                .map(|b| b.number)
+                .map(|b| (b.number, b.enabled))
                 .collect();
             (std::mem::take(&mut inner.temporaries), fixed)
         };
         for number in temporaries {
-            // Already gone if it was hit.
-            let _ = self.gdb.execute_quiet(&format!("-break-delete {number}")).await;
-            self.inner.locked().breakpoints.remove(&number);
+            self.discard_temporary(number).await;
         }
         let symbols = self.symbols();
-        for number in fixed {
-            if self.gdb.execute_quiet(&format!("-break-disable {number}")).await.is_ok() {
+        for (number, enabled) in fixed {
+            if !enabled || self.gdb.execute_quiet(&format!("-break-disable {number}")).await.is_ok() {
                 let mut inner = self.inner.locked();
                 let module =
-                    inner.breakpoints.get(&number).and_then(|b| symbols.module_at(b.address?)).map(|m| m.path.clone());
-                inner.deferred.insert(number, module);
+                    inner.breakpoints.get(&number).and_then(|b| ModuleAddress::from_address(&symbols, b.address?));
+                inner.deferred.insert(number, DeferredBreakpoint { location: module, enabled });
                 if let Some(bp) = inner.breakpoints.get_mut(&number) {
                     bp.enabled = false;
                 }
@@ -1193,9 +1542,23 @@ impl Debugger {
             let entries: Vec<String> = inner
                 .deferred
                 .iter()
-                .filter_map(|(n, module)| {
-                    let address = inner.breakpoints.get(n)?.address?;
-                    let module = module.as_deref().map_or_else(|| "None".to_owned(), python_string);
+                .filter_map(|(n, held)| {
+                    let bp = inner.breakpoints.get(n)?;
+                    if !held.enabled || inner.condition_texts.contains_key(n) || bp.is_code() && held.location.is_some()
+                    {
+                        return None;
+                    }
+                    let address = bp.address?;
+                    let module = match &held.location {
+                        Some(location) => {
+                            let path = python_string(location.path.as_deref()?);
+                            let base = address.checked_sub(location.rva)?;
+                            let hash = location.image_hash?;
+                            format!("({path}, 0x{base:x}, 0x{hash:x})")
+                        }
+                        // An explicitly absolute address with no associated module.
+                        None => "None".to_owned(),
+                    };
                     Some(format!("{n}: (0x{address:x}, {module})"))
                 })
                 .collect();
@@ -1248,7 +1611,11 @@ impl Debugger {
             }
             let address = {
                 let mut inner = self.inner.locked();
-                inner.deferred.insert(number, None);
+                let location = inner
+                    .breakpoints
+                    .get(&number)
+                    .and_then(|bp| ModuleAddress::from_address(&inner.symbols, bp.address?));
+                inner.deferred.entry(number).or_insert(DeferredBreakpoint { location, enabled: true });
                 let bp = inner.breakpoints.get_mut(&number);
                 bp.and_then(|bp| {
                     bp.enabled = false;
@@ -1269,53 +1636,100 @@ impl Debugger {
 
     /// Enables the breakpoints held back at the start whose code is mapped now.
     async fn enable_mapped_breakpoints(&self, at_entry: bool) {
-        let deferred: Vec<(u32, u64, Option<String>)> = {
+        let deferred = {
             let inner = self.inner.locked();
-            inner
-                .deferred
-                .iter()
-                .filter_map(|(n, module)| Some((*n, inner.breakpoints.get(n)?.address?, module.clone())))
-                .collect()
+            inner.deferred.clone()
         };
         let symbols = self.symbols();
         let mut armed = false;
-        for (number, address, module) in deferred {
-            // In the module it was set in, not whatever is mapped at that address now.
-            let in_place = module.is_none_or(|path| symbols.module_at(address).is_some_and(|m| m.path == path));
-            let mapped =
-                in_place && self.gdb.execute_quiet(&format!("-data-read-memory-bytes 0x{address:x} 1")).await.is_ok();
-            if mapped && self.gdb.execute_quiet(&format!("-break-enable {number}")).await.is_ok() {
-                let mut inner = self.inner.locked();
-                inner.deferred.remove(&number);
-                if let Some(bp) = inner.breakpoints.get_mut(&number) {
-                    bp.enabled = true;
+        for (number, held) in deferred {
+            let (bp, text) = {
+                let inner = self.inner.locked();
+                let Some(bp) = inner.breakpoints.get(&number) else { continue };
+                let text = inner
+                    .condition_texts
+                    .get(&number)
+                    .filter(|(condition, _)| bp.condition.as_ref() == Some(condition))
+                    .map(|(_, text)| text.clone());
+                (bp.clone(), text)
+            };
+            let address = match &held.location {
+                Some(location) => location.resolve_for_write(&symbols),
+                None => bp.address,
+            };
+            let Some(address) = address else {
+                if at_entry && held.enabled {
+                    self.log(format!("Breakpoint {number} is inactive until its module is loaded"));
                 }
-                armed = true;
-            } else if at_entry {
-                self.log(format!(
-                    "Breakpoint at {} is inactive until its module is loaded",
-                    self.format_address(address)
-                ));
+                continue;
+            };
+            if bp.address != Some(address) {
+                if bp.is_code()
+                    && let Some(location) = held.location
+                {
+                    let saved = SavedBreakpoint {
+                        location,
+                        enabled: held.enabled,
+                        hardware: bp.kind == BreakpointKind::Hardware,
+                        condition: bp.condition.unwrap_or_default(),
+                        condition_text: text.unwrap_or_default(),
+                    };
+                    match self.restore_breakpoint(&saved, address, Some(number)).await {
+                        Ok(()) => armed = true,
+                        Err(e) => self.log(format!("Breakpoint {number} could not be relocated: {e}")),
+                    }
+                }
+                continue;
             }
+            if self.gdb.execute_quiet(&format!("-data-read-memory-bytes 0x{address:x} 1")).await.is_err() {
+                continue;
+            }
+            if let Some(text) = text {
+                let translated = match self.translate_condition(&text) {
+                    Ok(condition) => condition,
+                    Err(e) => {
+                        self.log(format!("Breakpoint {number} is still inactive: {e}"));
+                        continue;
+                    }
+                };
+                if bp.condition.as_ref() != Some(&translated)
+                    && let Err(e) = self.set_translated_condition(number, &translated, &text).await
+                {
+                    self.log(format!("Breakpoint {number} is still inactive: {e}"));
+                    continue;
+                }
+            }
+            if held.enabled
+                && let Err(e) = self.gdb.execute_quiet(&format!("-break-enable {number}")).await
+            {
+                self.log(format!("Breakpoint {number} is still inactive: {e}"));
+                continue;
+            }
+            let mut inner = self.inner.locked();
+            inner.deferred.remove(&number);
+            if let Some(bp) = inner.breakpoints.get_mut(&number) {
+                bp.enabled = held.enabled;
+            }
+            armed = true;
         }
         if armed {
             self.sync_deferred().await;
+            self.emit(DebugEvent::BreakpointsChanged);
         }
     }
 
     /// gdb expression that must be true for the breakpoint to stop; an empty one removes the condition.
     pub async fn set_breakpoint_condition(&self, number: u32, condition: &str) -> Result<()> {
-        let condition = condition.trim();
+        self.set_translated_condition(number, condition, "").await
+    }
+
+    async fn request_condition(&self, number: u32, condition: &str) -> Result<()> {
         let command = if condition.is_empty() {
             format!("-break-condition {number}")
         } else {
             format!("-break-condition {number} {}", quote(condition))
         };
         self.gdb.execute_quiet(&command).await?;
-        if let Some(bp) = self.inner.locked().breakpoints.get_mut(&number) {
-            bp.condition = (!condition.is_empty()).then(|| condition.to_owned());
-        }
-        self.emit(DebugEvent::BreakpointsChanged);
         Ok(())
     }
 
@@ -1327,8 +1741,8 @@ impl Debugger {
     /// Like `set_breakpoint_condition`, remembering `text`, the x64dbg expression that `condition`
     /// was translated from, as what to show and edit.
     pub async fn set_translated_condition(&self, number: u32, condition: &str, text: &str) -> Result<()> {
-        self.set_breakpoint_condition(number, condition).await?;
-        self.inner.locked().condition_texts.insert(number, (condition.trim().to_owned(), text.trim().to_owned()));
+        self.request_condition(number, condition.trim()).await?;
+        self.inner.locked().record_condition(number, condition.trim(), text.trim());
         self.emit(DebugEvent::BreakpointsChanged);
         Ok(())
     }
@@ -1342,13 +1756,29 @@ impl Debugger {
         Ok(())
     }
 
-    fn store_reported_breakpoint(&self, results: &Tuple) -> Result<u32> {
+    fn store_reported_breakpoint(&self, results: &Tuple, permanent: Option<(u64, bool)>) -> Result<u32> {
         let bp = results
             .get("bkpt")
             .and_then(parse_breakpoint)
             .ok_or_else(|| DebugError::Invalid("gdb did not report the breakpoint".into()))?;
         let number = bp.number;
-        self.inner.locked().breakpoints.insert(number, bp);
+        {
+            let mut inner = self.inner.locked();
+            // After a failed restore, F2 can replace the invalid configuration. Only an explicit,
+            // confirmed permanent insertion may do so, never an MI notice, log or temporary.
+            if let Some((address, hardware)) = permanent
+                && !inner.symbols_dirty
+                && bp.address == Some(address)
+                && bp.is_code()
+                && !bp.temporary
+                && bp.enabled
+                && (bp.kind == BreakpointKind::Hardware) == hardware
+            {
+                let symbols = inner.symbols.clone();
+                inner.pending_breakpoints.retain(|p| p.location.resolve_for_write(&symbols) != Some(address));
+            }
+            inner.breakpoints.insert(number, bp);
+        }
         self.emit(DebugEvent::BreakpointsChanged);
         Ok(number)
     }
@@ -1379,41 +1809,55 @@ impl Debugger {
 
     /// Re-reads registers and memory after the user modified the paused debuggee.
     pub async fn refresh(&self) -> Result<()> {
-        self.refresh_snapshot(None).await
+        let _lifecycle = self.lifecycle.lock().await;
+        let _action = self.single_action()?;
+        let shown = self.paused_snapshot()?;
+        let thread_id = self.selected_thread().await?;
+        self.refresh_snapshot(&shown, thread_id, false).await
+    }
+
+    fn paused_snapshot(&self) -> Result<Arc<Snapshot>> {
+        self.require_paused()?;
+        self.snapshot().ok_or_else(|| DebugError::Invalid("no paused snapshot".into()))
+    }
+
+    async fn selected_thread(&self) -> Result<Option<u32>> {
+        let r = self.gdb.execute_quiet("-thread-info").await?;
+        Ok(r.results.get_str("current-thread-id").and_then(|id| id.parse().ok()))
     }
 
     /// Shows what a gdb command typed by the user changed behind our back (`set $rax = 1`, `thread 2`).
     async fn refresh_if_changed(&self, stops: u64) -> Result<()> {
-        let unchanged_since = |d: &Self| d.state() == DebugState::Paused && *d.stops.borrow() == stops;
-        if !unchanged_since(self) {
+        if self.state() != DebugState::Paused || *self.stops.borrow() != stops {
             return Ok(());
         }
         let Some(shown) = self.snapshot() else { return Ok(()) };
-        let current = self.read_registers(shown.thread_id).await?;
-        let same = |a: &[Register], b: &[Register]| {
-            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.name == b.name && a.value == b.value)
-        };
-        if same(&shown.registers, &current) || !unchanged_since(self) {
-            return Ok(());
-        }
-        let r = self.gdb.execute_quiet("-thread-info").await?;
-        self.refresh_snapshot(r.results.get_str("current-thread-id").and_then(|id| id.parse().ok())).await
+        // Reading with --thread <old> cannot tell us that the command switched threads.
+        let thread_id = self.selected_thread().await?;
+        self.refresh_snapshot(&shown, thread_id, true).await
     }
 
-    async fn refresh_snapshot(&self, thread_id: Option<u32>) -> Result<()> {
-        self.require_paused()?;
-        self.inner.locked().memory.clear();
-        let thread_id = thread_id.or_else(|| self.snapshot().and_then(|s| s.thread_id));
-        let registers = self.fetch_registers(thread_id).await?;
+    async fn refresh_snapshot(&self, old: &Arc<Snapshot>, thread_id: Option<u32>, only_changes: bool) -> Result<()> {
+        let thread_id = thread_id.or(old.thread_id);
+        let registers = self.read_registers(thread_id).await?;
+        if only_changes && old.matches_registers(thread_id, &registers) {
+            return Ok(());
+        }
+        let same_thread = old.thread_id == thread_id;
         let snapshot = {
             let mut inner = self.inner.locked();
-            let Some(old) = inner.snapshot.clone() else { return Ok(()) };
+            // A stop during the reads already published a newer snapshot.
+            if inner.state != DebugState::Paused || !inner.snapshot.as_ref().is_some_and(|s| Arc::ptr_eq(s, old)) {
+                return Ok(());
+            }
+            inner.memory.clear();
+            inner.remember_registers(thread_id, &registers);
             let register = |name: &str| registers.iter().find(|r| r.name == name).and_then(|r| r.value.as_u64());
             let snapshot = Arc::new(Snapshot {
                 arch: old.arch,
-                pc: register(old.arch.pc_register()).unwrap_or(old.pc),
-                sp: register(old.arch.sp_register()).unwrap_or(old.sp),
-                thread_id: thread_id.or(old.thread_id),
+                pc: register(old.arch.pc_register()).unwrap_or(if same_thread { old.pc } else { 0 }),
+                sp: register(old.arch.sp_register()).unwrap_or(if same_thread { old.sp } else { 0 }),
+                thread_id,
                 reason: old.reason.clone(),
                 registers,
             });
@@ -1438,9 +1882,11 @@ impl Debugger {
 
     /// Makes `id` the current thread; registers and the snapshot follow it.
     pub async fn select_thread(&self, id: u32) -> Result<()> {
-        self.require_paused()?;
+        let _lifecycle = self.lifecycle.lock().await;
+        let _action = self.single_action()?;
+        let shown = self.paused_snapshot()?;
         self.gdb.execute_quiet(&format!("-thread-select {id}")).await?;
-        self.refresh_snapshot(Some(id)).await
+        self.refresh_snapshot(&shown, Some(id), false).await
     }
 
     pub async fn memory_map(&self) -> Result<Vec<Mapping>> {
@@ -1473,7 +1919,7 @@ impl Debugger {
 
     /// Open file descriptors of the (local) debuggee.
     pub async fn open_files(&self) -> Result<Vec<FileHandle>> {
-        if self.inner.locked().remote {
+        if self.inner.locked().may_be_remote() {
             return Err(DebugError::Invalid("open files are only listed for processes on this machine".into()));
         }
         let pid = self.process_id().await?.ok_or_else(|| DebugError::Invalid("no running process".into()))?;
@@ -1490,6 +1936,8 @@ impl Debugger {
 
     /// Writes bytes into the paused debuggee; changes inside modules are recorded as patches.
     pub async fn write_memory(&self, address: u64, bytes: &[u8]) -> Result<()> {
+        let _lifecycle = self.lifecycle.lock().await;
+        let _action = self.single_action()?;
         self.require_paused()?;
         if bytes.is_empty() {
             return Ok(());
@@ -1498,13 +1946,11 @@ impl Debugger {
         let original = original.ok_or_else(|| {
             DebugError::Invalid(format!("memory at {} is not readable", self.format_address(address)))
         })?;
-        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        self.gdb.execute_quiet(&format!("-data-write-memory-bytes 0x{address:x} {hex}")).await?;
+        self.write_target_bytes(address, bytes).await?;
         let patched = {
             let mut inner = self.inner.locked();
-            inner.memory.write(address, bytes);
-            inner.reference_cache.clear();
             let symbols = inner.symbols.clone();
+            let edit = (bytes != original).then(|| inner.edit_for_range(address, bytes.len()));
             let mut patched = false;
             for (i, (&new, &old)) in bytes.iter().zip(&original).enumerate() {
                 if let Some(location) = ModuleAddress::from_address(&symbols, address + i as u64) {
@@ -1512,7 +1958,12 @@ impl Debugger {
                     if new == old {
                         continue;
                     }
-                    Arc::make_mut(&mut inner.database).record_patch(location, old, new);
+                    Arc::make_mut(&mut inner.database).record_edit(Patch {
+                        location,
+                        original: old,
+                        patched: new,
+                        edit,
+                    });
                     patched = true;
                 }
             }
@@ -1524,6 +1975,16 @@ impl Debugger {
         }
         self.emit(DebugEvent::MemoryWritten);
         self.emit(DebugEvent::AnnotationsChanged);
+        Ok(())
+    }
+
+    /// The caller commits patch metadata only after all writes for this edit succeeded.
+    async fn write_target_bytes(&self, address: u64, bytes: &[u8]) -> Result<()> {
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        self.gdb.execute_quiet(&format!("-data-write-memory-bytes 0x{address:x} {hex}")).await?;
+        let mut inner = self.inner.locked();
+        inner.memory.write(address, bytes);
+        inner.reference_cache.clear();
         Ok(())
     }
 
@@ -1623,6 +2084,16 @@ impl Debugger {
         if limit == 0 || pattern.is_empty() {
             return Ok(Vec::new());
         }
+        // Advertise cancellation only after sampling the F12 counter. Balance the
+        // notification for every exit, including errors and a dropped future.
+        struct Search<'a>(&'a Debugger);
+        impl Drop for Search<'_> {
+            fn drop(&mut self) {
+                self.0.emit(DebugEvent::MemorySearch(false));
+            }
+        }
+        let _search = Search(self);
+        self.emit(DebugEvent::MemorySearch(true));
         // Readable mappings, joined where one ends where the next starts.
         let mut readable: Vec<(u64, u64)> = Vec::new();
         for m in self.memory_map().await.unwrap_or_default() {
@@ -1836,7 +2307,7 @@ impl Debugger {
     /// Saves a copy of the executable with this process's patches applied; reports the bytes
     /// written and those the file can't hold.
     pub async fn export_patches(&self, output: &Path) -> Result<ExportReport> {
-        let (executable, module, patches) = {
+        let (executable, module, hash, patches) = {
             let inner = self.inner.locked();
             let executable =
                 inner.executable.clone().ok_or_else(|| DebugError::Invalid("no executable loaded".into()))?;
@@ -1852,14 +2323,16 @@ impl Debugger {
                     executable.display()
                 )));
             }
-            let module = module.name.clone();
-            (executable, module, inner.database.patches.clone())
+            let hash = module.image_hash.ok_or_else(|| {
+                DebugError::Invalid("the file of the running executable could not be verified".into())
+            })?;
+            (executable, module.name.clone(), hash, inner.database.patches.clone())
         };
         if patches.is_empty() {
             return Err(DebugError::Invalid("this process has no patches".into()));
         }
         let output = output.to_owned();
-        tokio::task::spawn_blocking(move || export_patched_file(&executable, &module, &patches, &output))
+        tokio::task::spawn_blocking(move || export_patched_image(&executable, &module, Some(hash), &patches, &output))
             .await
             .map_err(|e| DebugError::Invalid(e.to_string()))?
             .map_err(|e| DebugError::Invalid(e.to_string()))
@@ -1879,56 +2352,102 @@ impl Debugger {
     /// Writes the saved patches into this process where its bytes are still the originals.
     /// Returns how many bytes now hold their patch, and why the others don't.
     pub async fn reapply_patches(&self) -> Result<(usize, Vec<String>)> {
+        let _lifecycle = self.lifecycle.lock().await;
+        let _action = self.single_action()?;
         self.require_paused()?;
-        let (saved, symbols) = {
-            let inner = self.inner.locked();
-            (inner.saved_patches.clone(), inner.symbols.clone())
+        let (saved, mut live, symbols) = {
+            let mut inner = self.inner.locked();
+            if inner.symbols_dirty {
+                return Err(DebugError::Invalid("the current module mappings could not be verified".into()));
+            }
+            inner.discard_superseded_patches();
+            inner.memory.clear();
+            // An edit can straddle the saved and applied lists when a user changes
+            // one byte before replay. Check its live siblings against fresh memory too.
+            let mut live = HashMap::<u64, Vec<Patch>>::new();
+            for patch in &inner.database.patches {
+                if let Some(id) = patch.edit {
+                    live.entry(id).or_default().push(patch.clone());
+                }
+            }
+            (inner.saved_patches.clone(), live, inner.symbols.clone())
         };
         let mut remaining = Vec::new();
         let mut problems = Vec::new();
-        let mut writes: Vec<(u64, u8)> = Vec::new();
         let mut present = 0;
-        for patch in saved {
-            let place = format!("{}+{:X}", patch.location.module, patch.location.rva);
-            let Some(address) = patch.location.resolve(&symbols) else {
-                problems.push(format!("{place}: {} is not loaded", patch.location.module));
-                remaining.push(patch);
-                continue;
-            };
-            match self.read_memory(address, 1).await.first().copied().flatten() {
-                Some(byte) if byte == patch.original => writes.push((address, patch.patched)),
-                Some(byte) if byte == patch.patched => {
-                    Arc::make_mut(&mut self.inner.locked().database).record_patch(
-                        patch.location,
-                        patch.original,
-                        patch.patched,
-                    );
-                    present += 1;
+        for mut group in Patch::by_edit(saved) {
+            let pending = group.len();
+            if let Some(siblings) = group[0].edit.and_then(|id| live.remove(&id)) {
+                group.extend(siblings);
+            }
+            match self.reapply_edit(&group, &symbols).await {
+                Ok(applied) => {
+                    let mut inner = self.inner.locked();
+                    let edit = group[0].edit.unwrap_or_else(|| inner.next_edit_id());
+                    let database = Arc::make_mut(&mut inner.database);
+                    present += pending;
+                    for mut patch in applied.into_iter().take(pending) {
+                        patch.edit = Some(edit);
+                        database.record_edit(patch);
+                    }
                 }
-                Some(byte) => {
-                    problems.push(format!("{place} holds {byte:02X}, not the original {:02X}", patch.original));
-                    remaining.push(patch);
-                }
-                None => {
-                    problems.push(format!("{place} can't be read"));
-                    remaining.push(patch);
+                Err(reason) => {
+                    problems.push(format!("Skipped an edit of {} byte(s): {reason}", group.len()));
+                    remaining.extend(group.into_iter().take(pending));
                 }
             }
-        }
-        writes.sort_unstable();
-        let mut at = 0;
-        while at < writes.len() {
-            let start = writes[at].0;
-            let mut bytes = vec![writes[at].1];
-            while at + bytes.len() < writes.len() && writes[at + bytes.len()].0 == start + bytes.len() as u64 {
-                bytes.push(writes[at + bytes.len()].1);
-            }
-            self.write_memory(start, &bytes).await?;
-            at += bytes.len();
         }
         self.inner.locked().saved_patches = remaining;
         self.save_database();
-        Ok((writes.len() + present, problems))
+        if present != 0 {
+            self.emit(DebugEvent::MemoryWritten);
+        }
+        Ok((present, problems))
+    }
+
+    async fn reapply_edit(&self, group: &[Patch], symbols: &SymbolTable) -> std::result::Result<Vec<Patch>, String> {
+        // Resolve and check the whole edit before writing its first byte. Unchanged bytes in
+        // an instruction were never patches, so an edit can consist of several short runs.
+        let mut applied = Vec::new();
+        let mut writes: Vec<(u64, Vec<u8>, Vec<u8>)> = Vec::new();
+        for patch in group {
+            let place = format!("{}+{:X}", patch.location.module, patch.location.rva);
+            let Some(address) = patch.location.resolve_for_write(symbols) else {
+                return Err(format!("{place}: no verified matching module and mapped offset"));
+            };
+            match self.read_memory(address, 1).await.first().copied().flatten() {
+                Some(byte) if byte == patch.original => {
+                    if let Some((start, before, after)) = writes.last_mut()
+                        && start.checked_add(before.len() as u64) == Some(address)
+                    {
+                        before.push(byte);
+                        after.push(patch.patched);
+                    } else {
+                        writes.push((address, vec![byte], vec![patch.patched]));
+                    }
+                }
+                Some(byte) if byte == patch.patched => {}
+                Some(byte) => return Err(format!("{place} holds {byte:02X}, expected {:02X}", patch.original)),
+                None => return Err(format!("{place} can't be read")),
+            }
+            let location = ModuleAddress::from_address(symbols, address).expect("resolved module address");
+            applied.push(Patch { location, ..patch.clone() });
+        }
+        for (i, (address, _, after)) in writes.iter().enumerate() {
+            if let Err(e) = self.write_target_bytes(*address, after).await {
+                let mut error = e.to_string();
+                // The failing MI command itself might have completed a partial write.
+                for (start, before, _) in writes[..=i].iter().rev() {
+                    if let Err(rollback) = self.write_target_bytes(*start, before).await {
+                        error.push_str(&format!(". Rollback failed at {start:#x}: {rollback}"));
+                    }
+                }
+                self.inner.locked().memory.clear();
+                self.emit(DebugEvent::MemoryWritten);
+                return Err(error);
+            }
+        }
+        Ok(applied)
     }
 
     pub fn comment_at(&self, address: u64) -> Option<String> {
@@ -1982,13 +2501,29 @@ impl Debugger {
         self.inner.locked().database.clone()
     }
 
+    fn migrate_annotations(&self) {
+        let conflicts = {
+            let mut inner = self.inner.locked();
+            if !inner.database.has_legacy_annotations() {
+                return;
+            }
+            let symbols = inner.symbols.clone();
+            Arc::make_mut(&mut inner.database).migrate_annotations(&symbols)
+        };
+        for name in conflicts {
+            self.log(format!(
+                "Annotations for {name} kept under the old name because the module or location is ambiguous"
+            ));
+        }
+    }
+
     fn format_address(&self, address: u64) -> String {
         self.arch().unwrap_or(Arch::X86_64).format_address(address)
     }
 
     fn annotation<T>(&self, address: u64, get: impl FnOnce(&Database, &ModuleAddress) -> Option<T>) -> Option<T> {
         let inner = self.inner.locked();
-        let location = ModuleAddress::from_address(&inner.symbols, address)?;
+        let location = ModuleAddress::for_annotation(&inner.symbols, address)?;
         get(&inner.database, &location)
     }
 
@@ -1999,7 +2534,7 @@ impl Debugger {
     ) -> Result<T> {
         let result = {
             let mut inner = self.inner.locked();
-            let location = ModuleAddress::from_address(&inner.symbols, address).ok_or_else(|| {
+            let location = ModuleAddress::for_annotation(&inner.symbols, address).ok_or_else(|| {
                 let shown = inner.arch.unwrap_or(Arch::X86_64).format_address(address);
                 DebugError::Invalid(format!("{shown} is not inside a module"))
             })?;
@@ -2017,61 +2552,132 @@ impl Debugger {
     /// Hands the database to the saver: annotations, the patches whether or not this process has
     /// them, and the breakpoints.
     fn write_database(&self) {
-        let breakpoints = self.breakpoints_to_save();
         let (mut database, path) = {
             let mut inner = self.inner.locked();
-            inner.written_breakpoints = breakpoints.clone();
+            inner.discard_superseded_patches();
             let mut database = Database::clone(&inner.database);
-            for patch in &inner.saved_patches {
-                if !database.patches.iter().any(|p| p.location == patch.location) {
-                    database.patches.push(patch.clone());
-                }
-            }
+            database.breakpoints = Self::breakpoints_to_save(&inner);
+            inner.written_breakpoints.clone_from(&database.breakpoints);
+            database.patches.extend_from_slice(&inner.saved_patches);
             (database, inner.database_path.clone())
         };
         database.patches.sort_by(|a, b| a.location.cmp(&b.location));
-        database.breakpoints = breakpoints;
         if let Some(path) = path {
             self.saver.save(path, database);
         }
     }
 
     /// Code breakpoints by module and offset, with those from the database still waiting for
-    /// their module.
-    fn breakpoints_to_save(&self) -> Vec<SavedBreakpoint> {
-        let list = self.breakpoint_list();
-        let inner = self.inner.locked();
-        let mut saved: Vec<SavedBreakpoint> = list
+    /// their module. Snapshot both lists under one lock: a successful restore moves a breakpoint
+    /// from one list to the other.
+    fn breakpoints_to_save(inner: &Inner) -> Vec<SavedBreakpoint> {
+        // The original configuration wins even if gdb reported a partial breakpoint and then
+        // refused to delete it. Include the qualified equivalent of legacy pending records.
+        let pending: BTreeSet<_> = inner
+            .pending_breakpoints
             .iter()
+            .map(|p| p.location.qualify_legacy(&inner.symbols).unwrap_or_else(|| p.location.clone()))
+            .collect();
+        let mut saved: Vec<SavedBreakpoint> = inner
+            .breakpoints
+            .values()
             .filter(|b| b.is_code() && !b.temporary)
             .filter_map(|b| {
+                let address = b.address?;
+                let location = match inner.deferred.get(&b.number) {
+                    // Even an unqualified absolute address must not acquire an unrelated
+                    // module's identity from the next process.
+                    Some(held) => held.location.clone()?,
+                    None => ModuleAddress::from_address(&inner.symbols, address)?,
+                };
+                if pending.contains(&location) {
+                    return None;
+                }
+                let condition = b.condition.clone().unwrap_or_default();
+                let condition_text = inner
+                    .condition_texts
+                    .get(&b.number)
+                    .filter(|(original, _)| original == &condition)
+                    .map(|(_, text)| text.clone())
+                    .unwrap_or_default();
                 Some(SavedBreakpoint {
-                    location: ModuleAddress::from_address(&inner.symbols, b.address?)?,
+                    location,
                     hardware: b.kind == BreakpointKind::Hardware,
-                    enabled: b.enabled,
-                    condition: b.condition.clone().unwrap_or_default(),
-                    condition_text: b.condition_text.clone().unwrap_or_default(),
+                    enabled: inner.deferred.get(&b.number).map_or(b.enabled, |held| held.enabled),
+                    condition,
+                    condition_text,
                 })
             })
             .collect();
-        for pending in &inner.pending_breakpoints {
-            if !saved.iter().any(|s| s.location == pending.location) {
-                saved.push(pending.clone());
-            }
-        }
+        saved.extend_from_slice(&inner.pending_breakpoints);
         saved.sort_by(|a, b| a.location.cmp(&b.location));
         saved
     }
 
     /// Saves the breakpoints if they differ from what the database has.
     fn save_breakpoints_if_changed(&self) {
-        if self.inner.locked().database_path.is_none() {
-            return;
+        {
+            let inner = self.inner.locked();
+            if inner.database_path.is_none() || Self::breakpoints_to_save(&inner) == inner.written_breakpoints {
+                return;
+            }
         }
-        let breakpoints = self.breakpoints_to_save();
-        if breakpoints != self.inner.locked().written_breakpoints {
-            self.write_database();
+        self.write_database();
+    }
+
+    /// Request the complete breakpoint at once. A failed condition or disable must not leave a
+    /// default, enabled breakpoint in gdb or publish that intermediate state to the database.
+    async fn request_breakpoint(&self, current: &SavedBreakpoint, address: u64) -> Result<Breakpoint> {
+        let result = self.gdb.execute_quiet(&saved_breakpoint_command(current, address)).await?;
+        let bp = result
+            .results
+            .get("bkpt")
+            .and_then(parse_breakpoint)
+            .ok_or_else(|| DebugError::Invalid("gdb did not report the saved breakpoint".into()))?;
+        if !matches_saved_breakpoint(&bp, current, address) {
+            self.gdb.execute_quiet(&format!("-break-delete {}", bp.number)).await.map_err(|e| {
+                DebugError::Invalid(format!(
+                    "gdb returned an incomplete breakpoint and could not delete {}: {e}",
+                    bp.number
+                ))
+            })?;
+            return Err(DebugError::Invalid("gdb did not restore all breakpoint settings".into()));
         }
+        Ok(bp)
+    }
+
+    async fn restore_breakpoint(&self, saved: &SavedBreakpoint, address: u64, replace: Option<u32>) -> Result<()> {
+        let mut current = saved.clone();
+        // A raw gdb condition has no source text. A front-end expression can refer to
+        // labels and symbols whose addresses changed, even if this breakpoint did not.
+        if !saved.condition_text.is_empty() {
+            current.condition = self.translate_condition(&saved.condition_text)?;
+        }
+        let bp = self.request_breakpoint(&current, address).await?;
+        if let Some(old) = replace
+            && let Err(e) = self.gdb.execute_quiet(&format!("-break-delete {old}")).await
+        {
+            self.gdb.execute_quiet(&format!("-break-delete {}", bp.number)).await?;
+            return Err(e.into());
+        }
+        {
+            let mut inner = self.inner.locked();
+            if let Some(old) = replace {
+                inner.forget_breakpoint(old);
+            }
+            if !saved.condition_text.is_empty() {
+                inner.condition_texts.insert(bp.number, (current.condition, saved.condition_text.clone()));
+            }
+            inner.breakpoints.insert(bp.number, bp);
+            inner.pending_breakpoints.retain(|p| p != saved);
+        }
+        self.mark_breakpoint_in_ida(address);
+        Ok(())
+    }
+
+    fn translate_condition(&self, text: &str) -> Result<String> {
+        translate_expression(text, &SessionResolver::new(self))
+            .map_err(|e| DebugError::Invalid(format!("condition {text:?}: {e}")))
     }
 
     /// Sets the breakpoints from the database whose module is loaded now.
@@ -2082,29 +2688,76 @@ impl Debugger {
         };
         let mut restored = 0;
         for saved in pending {
-            let Some(address) = saved.location.resolve(&symbols) else { continue };
-            self.inner.locked().pending_breakpoints.retain(|p| p.location != saved.location);
+            let Some(address) = saved.location.resolve_for_write(&symbols) else { continue };
             if self.breakpoint_at(address).is_some() {
                 continue;
             }
-            let number = match self.set_breakpoint(address, saved.hardware).await {
-                Ok(number) => number,
+            match self.restore_breakpoint(&saved, address, None).await {
+                Ok(()) => restored += 1,
                 Err(e) => {
                     self.log(format!("The saved breakpoint at {} could not be set: {e}", self.format_address(address)));
-                    continue;
                 }
-            };
-            if !saved.condition.is_empty() {
-                let text = if saved.condition_text.is_empty() { &saved.condition } else { &saved.condition_text };
-                let _ = self.set_translated_condition(number, &saved.condition, text).await;
             }
-            if !saved.enabled {
-                let _ = self.set_breakpoint_enabled(number, false).await;
-            }
-            restored += 1;
         }
         if restored > 0 {
+            self.emit(DebugEvent::BreakpointsChanged);
             self.log(format!("{restored} breakpoint(s) saved with the program were set again"));
+        }
+    }
+
+    /// MI load catchpoints stop in the loader, after it has mapped a library and before
+    /// its constructors. Use our own number so that a user's catchpoint stays a real stop.
+    async fn sync_loader_catchpoint(&self) {
+        let (needed, current) = {
+            let inner = self.inner.locked();
+            let needed = !inner.pending_breakpoints.is_empty()
+                || inner.deferred.iter().any(|(number, held)| {
+                    held.location.is_some() && inner.breakpoints.get(number).is_some_and(Breakpoint::is_code)
+                });
+            (needed, inner.loader_catchpoint)
+        };
+        match (needed, current) {
+            (true, None) => {
+                // Older MI implementations require an explicit regular expression.
+                let result = self.gdb.execute_quiet("-catch-load .*").await;
+                let number = result.map_err(|e| e.to_string()).and_then(|r| {
+                    reported_number(&r.results).ok_or_else(|| "no catchpoint number returned".to_owned())
+                });
+                match number {
+                    Ok(number) => self.inner.locked().loader_catchpoint = Some(number),
+                    Err(error) => self.log(format!("GDB could not catch library loads ({error}). Saved library breakpoints will be retried at the next pause.")),
+                }
+            }
+            (false, Some(number)) if self.gdb.execute_quiet(&format!("-break-delete {number}")).await.is_ok() => {
+                self.inner.locked().forget_breakpoint(number);
+            }
+            _ => {}
+        }
+    }
+
+    async fn continue_after_load(&self) -> bool {
+        // Respect a user who explicitly requested every shared library event.
+        let Ok(setting) = self.gdb.execute_quiet("-gdb-show stop-on-solib-events").await else { return false };
+        if !matches!(setting.results.get_str("value"), Some("0" | "off")) {
+            return false;
+        }
+        let _order = self.resume_order.lock().await;
+        {
+            let inner = self.inner.locked();
+            if inner.state != DebugState::Running
+                || inner.closing
+                || inner.pause_requested
+                || inner.quiet && self.pauses.load(Ordering::SeqCst) != inner.loop_pauses
+            {
+                return false;
+            }
+        }
+        match self.gdb.execute_quiet("-exec-continue").await {
+            Ok(_) => true,
+            Err(e) => {
+                self.log(format!("Could not continue after a library load: {e}"));
+                false
+            }
         }
     }
 
@@ -2133,9 +2786,23 @@ impl Debugger {
 
     /// Evaluates an assignment such as `$rax = 5` in the paused debuggee and shows its effect.
     pub async fn assign(&self, expression: &str) -> Result<()> {
-        // gdb reports the new value in a form that need not be a number (`[ ZF PF ]`).
-        self.evaluate_text(expression).await?;
-        self.refresh().await
+        let shown = self.paused_snapshot()?;
+        self.assign_in_snapshot(&shown, expression).await
+    }
+
+    /// Edits the displayed thread's innermost frame. A queued edit must never follow a thread
+    /// switch or a new process, even when gdb reuses the same thread number.
+    pub async fn assign_in_snapshot(&self, shown: &Arc<Snapshot>, expression: &str) -> Result<()> {
+        let _lifecycle = self.lifecycle.lock().await;
+        let _action = self.single_action()?;
+        self.require_paused()?;
+        let Some(id) = shown.thread_id else { return Err(DebugError::Invalid("no selected thread".into())) };
+        if self.selected_thread().await? != Some(id) || !Arc::ptr_eq(&self.paused_snapshot()?, shown) {
+            return Err(DebugError::Invalid("the displayed thread or stop has changed".into()));
+        }
+        let command = format!("-data-evaluate-expression --thread {id} --frame 0 --language c {}", quote(expression));
+        self.gdb.execute_quiet(&command).await?;
+        self.refresh_snapshot(shown, Some(id), false).await
     }
 
     async fn evaluate_text(&self, expression: &str) -> Result<String> {
@@ -2149,16 +2816,35 @@ impl Debugger {
         if ends_gdb(command) {
             return Err(DebugError::Invalid("gdb would exit; to quit cutegdb, close its window".into()));
         }
-        if command.starts_with('-') {
-            let r = self.gdb.execute(command).await?;
-            Ok((!r.results.is_empty()).then(|| format!("^done,{}", r.results)))
-        } else {
-            let stops = *self.stops.borrow();
-            self.gdb.console(command).await?;
-            // The command itself succeeded; its effect may have ended or resumed the debuggee.
-            let _ = self.refresh_if_changed(stops).await;
-            Ok(None)
+        let _lifecycle = self.lifecycle.lock().await;
+        let stops = *self.stops.borrow();
+        let generation = self.inner.locked().resume_generation;
+        let mi = command.starts_with('-');
+        let line = if mi { command.to_owned() } else { cutegdb_mi::console_command(command) };
+        let output = |r: &cutegdb_mi::MiResult| (mi && !r.results.is_empty()).then(|| format!("^done,{}", r.results));
+        // A loader catchpoint can fire before the acknowledgement. Mark only a
+        // plain continue in advance, preserving the user's original command and output.
+        if matches!(command.trim(), "-exec-continue" | "continue" | "c") && self.state() == DebugState::Paused {
+            let _action = self.single_action()?;
+            return Ok(self.submit_resume(&line, true).await?.as_ref().and_then(output));
         }
+        let r = self.gdb.execute(&line).await?;
+        if r.resumed {
+            // Scripts inspect the state immediately on return. The queued *running
+            // may not have reached us yet, or *stopped may already have overtaken us.
+            let mut inner = self.inner.locked();
+            if inner.resume_generation == generation && inner.state != DebugState::Running {
+                inner.resume_generation += 1;
+                inner.state = DebugState::Running;
+                if !inner.quiet {
+                    self.emit(DebugEvent::State(DebugState::Running));
+                }
+            }
+        } else {
+            // Either form may have selected a thread, changed registers or ended the target.
+            let _ = self.refresh_if_changed(stops).await;
+        }
+        Ok(output(&r))
     }
 
     /// Injects the `cutegdb` Python plugin namespace once per gdb lifetime.
@@ -2220,14 +2906,24 @@ impl Debugger {
 
     /// Sends a resuming command. The state becomes Running before the command is sent, so no
     /// caller can act on a stale Paused state while gdb is already running the debuggee.
-    async fn resume(&self, command: &str) -> Result<()> {
+    /// Returns false if the step loop was cancelled before the transition.
+    async fn resume(&self, command: &str) -> Result<bool> {
+        self.submit_resume(command, false).await.map(|reply| reply.is_some())
+    }
+
+    async fn submit_resume(&self, command: &str, user_continue: bool) -> Result<Option<cutegdb_mi::MiResult>> {
+        let _order = self.resume_order.lock().await;
         // Paused → Running in one step, so two actions can't both resume the same stop.
         let (generation, quiet) = {
             let mut inner = self.inner.locked();
             if inner.state != DebugState::Paused || inner.closing {
                 return Err(DebugError::Invalid("the debuggee is not paused".into()));
             }
+            if inner.quiet && self.pauses.load(Ordering::SeqCst) != inner.loop_pauses {
+                return Ok(None);
+            }
             inner.state = DebugState::Running;
+            inner.continuing = !inner.quiet && (user_continue || command == "-exec-continue");
             inner.resume_generation += 1;
             // An F12 that landed while the last stop was being processed belongs to that run; left
             // set, it would make the next signal read "Program paused!".
@@ -2237,24 +2933,27 @@ impl Debugger {
         if !quiet {
             self.emit(DebugEvent::State(DebugState::Running));
         }
-        if let Err(e) = self.gdb.execute_quiet(command).await {
-            // gdb rejected the command without resuming. Revert only what this resume set: the
-            // process may have ended, or another action resumed it, in the meantime.
-            let (reverted, quiet) = {
-                let mut inner = self.inner.locked();
-                let revert = inner.state == DebugState::Running && inner.resume_generation == generation;
-                if revert {
-                    inner.state = DebugState::Paused;
-                }
-                (revert, inner.quiet)
-            };
-            if reverted && !quiet {
-                self.emit(DebugEvent::State(DebugState::Paused));
+        let reply = if user_continue { self.gdb.execute(command).await } else { self.gdb.execute_quiet(command).await };
+        let error = match reply {
+            Ok(reply) => return Ok(Some(reply)),
+            Err(error) => error,
+        };
+        // gdb rejected the command without resuming. Revert only what this resume set: the
+        // process may have ended, or another action resumed it, in the meantime.
+        let (reverted, quiet) = {
+            let mut inner = self.inner.locked();
+            let revert = inner.state == DebugState::Running && inner.resume_generation == generation;
+            if revert {
+                inner.state = DebugState::Paused;
+                inner.continuing = false;
             }
-            self.defer_uninsertable().await;
-            return Err(e.into());
+            (revert, inner.quiet)
+        };
+        if reverted && !quiet {
+            self.emit(DebugEvent::State(DebugState::Paused));
         }
-        Ok(())
+        self.defer_uninsertable().await;
+        Err(error.into())
     }
 
     /// For F7, F8, F9 and F4: refused while a trace or other step loop runs, since its steps
@@ -2407,7 +3106,9 @@ impl Debugger {
         match self.resume(command).await {
             // The process is being ended under the loop, which just stops.
             Err(_) if self.inner.locked().closing => return Ok(None),
-            result => result?,
+            Ok(false) => return Ok(None),
+            Ok(true) => {}
+            Err(e) => return Err(e),
         }
         if stops.changed().await.is_err() {
             return Ok(None);
@@ -2426,6 +3127,7 @@ impl Debugger {
     fn on_resume_failed(&self, message: &str) {
         let (changed, quiet) = {
             let mut inner = self.inner.locked();
+            inner.resume_generation += 1;
             // Any other late error, with nothing resuming, leaves the state alone.
             if inner.state != DebugState::Running {
                 drop(inner);
@@ -2434,6 +3136,7 @@ impl Debugger {
             }
             inner.resume_error = Some(message.to_owned());
             inner.pause_requested = false;
+            inner.continuing = false;
             inner.state = DebugState::Paused;
             (true, inner.quiet)
         };
@@ -2443,6 +3146,30 @@ impl Debugger {
             self.emit(DebugEvent::State(DebugState::Paused));
         }
         self.log(message.to_owned());
+    }
+
+    /// Called with the lifecycle lock held. Notifications from a raw attach or target-select
+    /// may still be queued, so confirm the one process we own against gdb before killing it.
+    async fn release_process(&self, restarting: bool) -> Result<()> {
+        let groups = self.gdb.execute_quiet("-list-thread-groups").await?;
+        let owned = {
+            let mut pids =
+                groups.results.get("groups").into_iter().flat_map(|v| v.items()).filter_map(|g| g.get_str("pid"));
+            let first = pids.next();
+            let inner = self.inner.locked();
+            if first.is_none() && !inner.has_target() {
+                return Ok(());
+            }
+            matches!(inner.origin, Origin::Launched(pid) if Some(pid) == first.and_then(|p| p.parse().ok()))
+                && pids.next().is_none()
+        };
+        if owned {
+            self.kill().await
+        } else if restarting {
+            Err(DebugError::Invalid("restarting is not supported for attached or remote targets".into()))
+        } else {
+            self.end_process("detach").await
+        }
     }
 
     async fn kill(&self) -> Result<()> {
@@ -2479,10 +3206,12 @@ impl Debugger {
             if self.state() == DebugState::Running {
                 let _ = tokio::time::timeout(PATIENCE, stops.wait_for(|_| self.state() != DebugState::Running)).await;
             }
-            if matches!(self.state(), DebugState::Running | DebugState::Paused)
+            // A connection can be live before its first *stopped has reached the event loop.
+            // Do not load another executable after an unsuccessful detach: the target may
+            // still be under gdb's control, even if a remote stub has no pid to report.
+            if (command == "detach" || matches!(self.state(), DebugState::Running | DebugState::Paused))
                 && let Err(e) = self.gdb.console_quiet(command).await
-                // Fine if the process has ended in the meantime.
-                && self.process_id().await.ok().flatten().is_some()
+                && (command == "detach" || !matches!(self.process_id().await, Ok(None)))
             {
                 return Err(e.into());
             }
@@ -2507,14 +3236,20 @@ impl Debugger {
         result
     }
 
-    /// Returns whether the process may have ended without a stop, which `end_without_stop` checks.
-    fn on_notify(&self, class: &str, results: &Tuple) -> bool {
+    /// Returns the epoch to check later if this may have been an exit without a stop.
+    fn on_notify(&self, class: &str, results: &Tuple) -> Option<u64> {
         match class {
             "thread-group-started" => {
                 let mut inner = self.inner.locked();
+                inner.exit_epoch += 1;
                 inner.thread_groups.extend(results.get_str("id").map(str::to_owned));
-                inner.pid = results.get_str("pid").and_then(|p| p.parse().ok()).or(inner.pid);
-                return false;
+                inner.pid = results.get_str("pid").and_then(|p| p.parse().ok());
+                if inner.expect_system_breakpoint {
+                    inner.origin = inner.pid.map_or(Origin::Unknown, Origin::Launched);
+                } else if !inner.expect_attach && !inner.expect_connect {
+                    inner.origin = Origin::Unknown;
+                }
+                return None;
             }
             // While paused, the process ended or was detached without a stop: a gdb command
             // (`kill`, `detach`) did it. While running, a process that dies reports a stop right
@@ -2528,7 +3263,8 @@ impl Debugger {
                     if gone {
                         inner.clear_process();
                     }
-                    (gone, last && inner.state == DebugState::Running && results.get_str("exit-code").is_none())
+                    let pending = last && inner.state == DebugState::Running && results.get_str("exit-code").is_none();
+                    (gone, pending.then_some(inner.exit_epoch))
                 };
                 if gone {
                     self.set_state(DebugState::Terminated);
@@ -2546,7 +3282,7 @@ impl Debugger {
                 if show {
                     self.emit(DebugEvent::MemoryWritten);
                 }
-                return false;
+                return None;
             }
             _ => {}
         }
@@ -2555,13 +3291,31 @@ impl Debugger {
             match class {
                 "library-loaded" | "library-unloaded" | "thread-group-started" => {
                     inner.symbols_dirty = true;
+                    inner.symbols_unloaded |= class == "library-unloaded";
                     false
                 }
                 // Also sent for hit-count updates while the debuggee runs.
                 "breakpoint-created" | "breakpoint-modified" => match results.get("bkpt").and_then(parse_breakpoint) {
                     Some(bp) => {
+                        if inner.loader_catchpoint == Some(bp.number)
+                            || bp.address.is_some() && inner.editing_breakpoint == bp.address
+                        {
+                            return None;
+                        }
+                        if matches!(&bp.kind, BreakpointKind::Other(kind) if kind == "catchpoint")
+                            && bp.hits > inner.breakpoints.get(&bp.number).map_or(0, |old| old.hits)
+                        {
+                            inner.user_catchpoint_hit = true;
+                        }
                         // `arm.py` enabled a held-back breakpoint because its library was loaded.
-                        if bp.enabled {
+                        if bp.enabled
+                            && !inner.symbols_dirty
+                            && inner.deferred.get(&bp.number).is_some_and(|held| {
+                                held.location.as_ref().is_none_or(|location| {
+                                    bp.address.is_some() && location.resolve_for_write(&inner.symbols) == bp.address
+                                })
+                            })
+                        {
                             inner.deferred.remove(&bp.number);
                         }
                         inner.breakpoints.insert(bp.number, bp);
@@ -2569,52 +3323,69 @@ impl Debugger {
                     }
                     None => false,
                 },
-                "breakpoint-deleted" => results
-                    .get_str("id")
-                    .and_then(|id| id.parse::<u32>().ok())
-                    .is_some_and(|id| inner.breakpoints.remove(&id).is_some()),
+                "breakpoint-deleted" => results.get_str("id").and_then(|id| id.parse::<u32>().ok()).is_some_and(|id| {
+                    if inner.editing_breakpoint.is_some()
+                        && inner.breakpoints.get(&id).and_then(|bp| bp.address) == inner.editing_breakpoint
+                    {
+                        return false;
+                    }
+                    inner.forget_breakpoint(id)
+                }),
                 _ => false,
             }
         };
         if breakpoints_changed {
             self.emit(DebugEvent::BreakpointsChanged);
         }
-        false
+        None
     }
 
     /// The last process ended while running. One that died reports its stop at once; without a
     /// stop, a gdb command such as `kill` ended it, and the session must not stay Running.
-    async fn end_without_stop(&self) {
-        let stops = *self.stops.borrow();
+    async fn end_without_stop(&self, epoch: u64) {
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let gone = {
+        let quiet = {
             let mut inner = self.inner.locked();
-            let gone = *self.stops.borrow() == stops
-                && inner.state == DebugState::Running
-                && !inner.closing
-                && inner.thread_groups.is_empty();
-            if gone {
-                inner.clear_process();
+            if inner.exit_epoch != epoch
+                || inner.state != DebugState::Running
+                || inner.closing
+                || !inner.thread_groups.is_empty()
+            {
+                return;
             }
-            gone
+            inner.clear_process();
+            inner.state = DebugState::Terminated;
+            inner.quiet
         };
-        if gone {
-            self.set_state(DebugState::Terminated);
-            self.stops.send_modify(|n| *n += 1);
-            self.log("The process has ended");
+        self.stops.send_modify(|n| *n += 1);
+        self.log("The process has ended");
+        if !quiet {
+            self.emit(DebugEvent::State(DebugState::Terminated));
         }
     }
 
-    async fn on_stopped(&self, results: &Tuple) {
+    async fn on_stopped(&self, results: &Tuple, drained: Option<tokio::sync::oneshot::Receiver<()>>) {
+        let reason = results.get_str("reason").unwrap_or_default();
+        let epoch = {
+            let mut inner = self.inner.locked();
+            if reason.starts_with("exited") && !inner.has_target() {
+                return;
+            }
+            // Cancel the fallback before the output drain, which can outlast its timer.
+            inner.exit_epoch += 1;
+            inner.exit_epoch
+        };
         // The program's output before it stopped is shown before the stop.
-        if let Some(drained) = self.tty.drain() {
+        if let Some(drained) = drained {
             let _ = tokio::time::timeout(Duration::from_millis(500), drained).await;
         }
-        let reason = results.get_str("reason").unwrap_or_default();
         if reason.starts_with("exited") {
             let code = results.get_str("exit-code").and_then(|c| u64::from_str_radix(c, 8).ok()).unwrap_or(0);
             let (changed, quiet) = {
                 let mut inner = self.inner.locked();
+                if inner.exit_epoch != epoch {
+                    return;
+                }
                 inner.clear_process();
                 (std::mem::replace(&mut inner.state, DebugState::Terminated) != DebugState::Terminated, inner.quiet)
             };
@@ -2633,7 +3404,7 @@ impl Debugger {
 
         let frame = results.get("frame");
         let bkptno = results.get_str("bkptno").and_then(|n| n.parse::<u32>().ok());
-        let (arch, stop, refresh_symbols) = {
+        let (arch, stop, refresh_symbols, internal_load) = {
             let mut inner = self.inner.locked();
             let reported = frame.and_then(|f| f.get_str("arch"));
             let arch = match reported {
@@ -2660,6 +3431,13 @@ impl Debugger {
             let arch = arch.unwrap_or(Arch::X86_64);
             inner.memory.clear();
             let pause_requested = std::mem::take(&mut inner.pause_requested);
+            let user_catch = std::mem::take(&mut inner.user_catchpoint_hit);
+            let internal_load = reason == "solib-event"
+                && bkptno.is_some()
+                && bkptno == inner.loader_catchpoint
+                && !user_catch
+                && !pause_requested
+                && inner.continuing;
             let stop = if std::mem::take(&mut inner.expect_system_breakpoint) {
                 StopReason::SystemBreakpoint
             } else if std::mem::take(&mut inner.expect_attach) {
@@ -2689,6 +3467,7 @@ impl Debugger {
                 }
             };
             let refresh = std::mem::take(&mut inner.symbols_dirty)
+                || reason == "solib-event"
                 || matches!(
                     stop,
                     StopReason::SystemBreakpoint
@@ -2696,14 +3475,22 @@ impl Debugger {
                         | StopReason::Attach
                         | StopReason::Connected
                 );
-            (arch, stop, refresh)
+            (arch, stop, refresh, internal_load)
         };
 
         if refresh_symbols {
-            self.refresh_symbols().await;
-            self.enable_mapped_breakpoints(stop == StopReason::EntryBreakpoint).await;
-            self.restore_saved_breakpoints().await;
+            let new_process = matches!(stop, StopReason::SystemBreakpoint | StopReason::Attach | StopReason::Connected);
+            self.refresh_symbols(new_process).await;
+            if !self.inner.locked().symbols_dirty {
+                self.enable_mapped_breakpoints(stop == StopReason::EntryBreakpoint).await;
+                self.restore_saved_breakpoints().await;
+            }
+            self.sync_loader_catchpoint().await;
         }
+        if internal_load && self.continue_after_load().await {
+            return;
+        }
+        self.inner.locked().continuing = false;
         let thread_id = results.get_str("thread-id").and_then(|t| t.parse().ok());
         let registers = self.fetch_registers(thread_id).await.unwrap_or_default();
         let register = |name: &str| registers.iter().find(|r| r.name == name).and_then(|r| r.value.as_u64());
@@ -2732,6 +3519,7 @@ impl Debugger {
         let (changed, quiet) = {
             let mut inner = self.inner.locked();
             inner.snapshot = Some(snapshot.clone());
+            inner.resume_generation += 1;
             (std::mem::replace(&mut inner.state, DebugState::Paused) != DebugState::Paused, inner.quiet)
         };
         // State first, then the stop counter, then events (see the exit case above).
@@ -2797,9 +3585,16 @@ impl Debugger {
         })
     }
 
-    async fn refresh_symbols(&self) {
-        let previous = self.symbols();
-        let remote = self.inner.locked().remote;
+    async fn refresh_symbols(&self, new_process: bool) {
+        let previous = {
+            let mut inner = self.inner.locked();
+            if std::mem::take(&mut inner.symbols_unloaded) || new_process {
+                Arc::new(SymbolTable::default())
+            } else {
+                inner.symbols.clone()
+            }
+        };
+        let remote = self.inner.locked().may_be_remote();
         let table = match self.gdb.console_quiet("info proc mappings").await {
             Ok(text) => {
                 let mappings = parse_proc_mappings(&text);
@@ -2821,7 +3616,12 @@ impl Debugger {
         };
         if let Some(table) = table {
             self.inner.locked().symbols = Arc::new(table);
+            self.migrate_annotations();
             self.emit(DebugEvent::SymbolsChanged);
+        } else {
+            let mut inner = self.inner.locked();
+            inner.symbols_dirty = true;
+            inner.symbols_unloaded = true;
         }
     }
 
@@ -2921,12 +3721,7 @@ impl Debugger {
 
     async fn fetch_registers(&self, thread: Option<u32>) -> Result<Vec<Register>> {
         let registers = self.read_registers(thread).await?;
-        let mut inner = self.inner.locked();
-        // Inside step loops, keep comparing against the values from before the loop.
-        if !inner.quiet {
-            inner.last_values = registers.iter().map(|r| (r.name.clone(), r.value.clone())).collect();
-            inner.last_values_thread = thread;
-        }
+        self.inner.locked().remember_registers(thread, &registers);
         Ok(registers)
     }
 
@@ -3057,8 +3852,13 @@ fn supervise(task: tokio::task::JoinHandle<()>, what: &'static str, events: mpsc
 async fn event_loop(debugger: Weak<Debugger>, mut events: mpsc::UnboundedReceiver<Event>) {
     let (mut console, mut target, mut log) = (LineBuffer::default(), LineBuffer::default(), LineBuffer::default());
     let mut unrequested = LineBuffer::default();
+    let mut diagnostics = LineBuffer::default();
     loop {
-        let partial = !(console.is_empty() && target.is_empty() && log.is_empty() && unrequested.is_empty());
+        let partial = !(console.is_empty()
+            && target.is_empty()
+            && log.is_empty()
+            && unrequested.is_empty()
+            && diagnostics.is_empty());
         let event = if partial {
             match tokio::time::timeout(PARTIAL_LINE_DELAY, events.recv()).await {
                 Ok(event) => event,
@@ -3068,6 +3868,9 @@ async fn event_loop(debugger: Weak<Debugger>, mut events: mpsc::UnboundedReceive
                         .into_iter()
                         .filter_map(LineBuffer::flush)
                         .for_each(|l| d.log(l));
+                    if let Some(line) = diagnostics.flush() {
+                        d.note_gdb_line(&line);
+                    }
                     continue;
                 }
             }
@@ -3078,12 +3881,12 @@ async fn event_loop(debugger: Weak<Debugger>, mut events: mpsc::UnboundedReceive
         match event {
             Event::Exec { class, results } => match class.as_str() {
                 "running" => d.set_state(DebugState::Running),
-                "stopped" => d.on_stopped(&results).await,
+                "stopped" => d.on_stopped(&results, d.tty.drain()).await,
                 _ => {}
             },
             Event::Notify { class, results } => {
-                if d.on_notify(&class, &results) {
-                    tokio::spawn(async move { d.end_without_stop().await });
+                if let Some(epoch) = d.on_notify(&class, &results) {
+                    tokio::spawn(async move { d.end_without_stop(epoch).await });
                 }
             }
             Event::Console(text) => console.push(&text).into_iter().for_each(|l| d.log(l)),
@@ -3092,12 +3895,13 @@ async fn event_loop(debugger: Weak<Debugger>, mut events: mpsc::UnboundedReceive
                 unrequested.push(&text).into_iter().filter(|l| !is_stop_banner(l)).for_each(|l| d.log(l))
             }
             Event::Target(text) => target.push(&text).into_iter().for_each(|l| d.log(l)),
-            Event::Log(text) => log.push(&text).into_iter().for_each(|l| {
-                d.note_gdb_line(&l);
-                d.log(l)
-            }),
+            Event::Diagnostic(text) => diagnostics.push(&text).into_iter().for_each(|l| d.note_gdb_line(&l)),
+            Event::Log(text) => log.push(&text).into_iter().for_each(|l| d.log(l)),
             Event::Raw(text) => d.log(text),
             Event::LateResult { class: ResultClass::Error, results } => {
+                if let Some(line) = diagnostics.flush() {
+                    d.note_gdb_line(&line);
+                }
                 d.on_resume_failed(results.get_str("msg").unwrap_or("resuming the debuggee failed"));
                 d.defer_uninsertable().await;
             }
@@ -3120,19 +3924,40 @@ pub fn resolve_name(symbols: &SymbolTable, database: &Database, name: &str) -> O
     database.find_label(name).and_then(|label| label.resolve(symbols)).or_else(|| symbols.find(name))
 }
 
+fn saved_breakpoint_command(saved: &SavedBreakpoint, address: u64) -> String {
+    let mut command = String::from("-break-insert");
+    if saved.hardware {
+        command.push_str(" -h");
+    }
+    if !saved.enabled {
+        command.push_str(" -d");
+    }
+    if !saved.condition.is_empty() {
+        command.push_str(" -c ");
+        command.push_str(&quote(&saved.condition));
+    }
+    format!("{command} *0x{address:x}")
+}
+
+fn matches_saved_breakpoint(bp: &Breakpoint, saved: &SavedBreakpoint, address: u64) -> bool {
+    bp.is_code()
+        && !bp.temporary
+        && bp.address == Some(address)
+        && (bp.kind == BreakpointKind::Hardware) == saved.hardware
+        && bp.enabled == saved.enabled
+        && bp.condition.as_deref().unwrap_or_default() == saved.condition
+}
+
 /// Number of the breakpoint in a `-break-insert` result.
 fn reported_number(results: &Tuple) -> Option<u32> {
     results.get("bkpt")?.get_str("number")?.parse().ok()
 }
 
-fn changed_registers(before: &[Register], after: &[Register]) -> Vec<(String, u64)> {
+fn changed_registers(before: &[Register], after: &[Register]) -> Vec<(String, RegValue)> {
     after
         .iter()
-        .filter_map(|register| {
-            let new = register.value.as_u64()?;
-            let old = before.iter().find(|r| r.name == register.name).and_then(|r| r.value.as_u64());
-            (old != Some(new)).then(|| (register.name.clone(), new))
-        })
+        .filter(|new| !before.iter().any(|old| old.name == new.name && old.value == new.value))
+        .map(|r| (r.name.clone(), r.value.clone()))
         .collect()
 }
 
@@ -3205,6 +4030,186 @@ fn shell_join(args: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapping_write_joins_live_and_saved_edits_only_at_verified_locations() {
+        let mut module = Module::new("/hello", 0x1000, 0x2000, None, vec![]);
+        module.image_hash = Some(42);
+        let symbols = Arc::new(SymbolTable::from_modules(vec![module]));
+        let patch = |address, edit| Patch {
+            location: ModuleAddress::from_address(&symbols, address).unwrap(),
+            original: 1,
+            patched: 2,
+            edit: Some(edit),
+        };
+        let mut stale = patch(0x1102, 3);
+        stale.location.image_hash = Some(11);
+        let mut inner = Inner {
+            database: Arc::new(Database { patches: vec![patch(0x1100, 2), patch(0x1101, 2)], ..Database::default() }),
+            saved_patches: vec![patch(0x1102, 1), patch(0x1103, 1), stale.clone(), patch(0x1104, 4)],
+            symbols,
+            ..Inner::default()
+        };
+        let id = inner.edit_for_range(0x1101, 2);
+        assert!(inner.database.patches.iter().chain(&inner.saved_patches[..2]).all(|p| p.edit == Some(id)));
+        assert_eq!(inner.saved_patches[2], stale);
+        assert_eq!(inner.saved_patches[3].edit, Some(4));
+    }
+
+    #[test]
+    fn restored_breakpoint_settings_are_requested_and_checked_together() {
+        let saved = SavedBreakpoint {
+            location: ModuleAddress { module: "hello".into(), rva: 0x123, ..ModuleAddress::default() },
+            hardware: true,
+            enabled: false,
+            condition: r#"$rax == "a\b""#.into(),
+            condition_text: "original text".into(),
+        };
+        assert_eq!(saved_breakpoint_command(&saved, 0x1123), r#"-break-insert -h -d -c "$rax == \"a\\b\"" *0x1123"#);
+        let reply = r#"^done,bkpt={number="2",type="hw breakpoint",enabled="n",addr="0x1123",cond="$rax == \"a\\b\""}"#;
+        let cutegdb_mi::Record::Result { results, .. } = cutegdb_mi::parse_line(reply).unwrap() else { panic!() };
+        let mut bp = parse_breakpoint(results.get("bkpt").unwrap()).unwrap();
+        assert!(matches_saved_breakpoint(&bp, &saved, 0x1123));
+        bp.enabled = true;
+        assert!(!matches_saved_breakpoint(&bp, &saved, 0x1123));
+        bp.enabled = false;
+        bp.condition = None;
+        assert!(!matches_saved_breakpoint(&bp, &saved, 0x1123));
+
+        // Even a notification describing a partial insertion cannot replace the pending row.
+        let mut module = Module::new("/hello", 0x1000, 0x2000, None, vec![]);
+        module.image_hash = Some(42);
+        let mut inner = Inner {
+            symbols: Arc::new(SymbolTable::from_modules(vec![module])),
+            pending_breakpoints: vec![saved.clone()],
+            ..Inner::default()
+        };
+        inner.breakpoints.insert(bp.number, bp);
+        assert_eq!(Debugger::breakpoints_to_save(&inner), [saved]);
+
+        // On restart a different library may occupy the deferred breakpoint's old address.
+        inner.pending_breakpoints.clear();
+        let original = ModuleAddress::from_address(&inner.symbols, 0x1123).unwrap();
+        inner.deferred.insert(2, DeferredBreakpoint { location: Some(original.clone()), enabled: true });
+        inner.symbols = Arc::new(SymbolTable::from_modules(vec![Module::new("/other", 0x1000, 0x2000, None, vec![])]));
+        let pending = Debugger::breakpoints_to_save(&inner);
+        assert_eq!(pending[0].location, original);
+        assert!(pending[0].enabled);
+        assert_eq!(inner.breakpoint_state_at(0x1123), None);
+        // The older held breakpoint must not hide a new one at its old address.
+        let mut other = inner.breakpoints[&2].clone();
+        other.number = 3;
+        other.kind = BreakpointKind::Software;
+        inner.breakpoints.insert(other.number, other);
+        assert_eq!(inner.breakpoint_state_at(0x1123), Some((false, false)));
+        let mut moved = Module::new("/hello", 0x3000, 0x4000, None, vec![]);
+        moved.image_hash = Some(42);
+        inner.symbols =
+            Arc::new(SymbolTable::from_modules(vec![Module::new("/other", 0x1000, 0x2000, None, vec![]), moved]));
+        assert_eq!(inner.breakpoint_state_at(0x1123), Some((false, false)));
+        assert_eq!(inner.breakpoint_state_at(0x3123), Some((true, true)));
+        inner.breakpoints.remove(&3);
+        inner.deferred.insert(2, DeferredBreakpoint { location: None, enabled: true });
+        assert!(Debugger::breakpoints_to_save(&inner).is_empty());
+    }
+
+    #[test]
+    fn identical_registers_on_another_thread_still_require_a_new_snapshot() {
+        let shown = Snapshot {
+            arch: Arch::X86_64,
+            pc: 0x1234,
+            sp: 0,
+            thread_id: Some(1),
+            reason: StopReason::Step,
+            registers: vec![Register {
+                name: "rip".into(),
+                value: RegValue::Int(0x1234),
+                changed: false,
+                changed_bits: 0,
+            }],
+        };
+        assert!(shown.matches_registers(Some(1), &shown.registers));
+        assert!(!shown.matches_registers(Some(2), &shown.registers));
+    }
+
+    #[tokio::test]
+    async fn deletion_notifications_retire_internal_numbers_even_without_a_breakpoint_row() {
+        let (d, _events) = Debugger::spawn(GdbOptions::default()).await.unwrap();
+        let deleted = |number| {
+            let message = format!(r#"=breakpoint-deleted,id="{number}""#);
+            let cutegdb_mi::Record::Async { results, .. } = cutegdb_mi::parse_line(&message).unwrap() else { panic!() };
+            d.on_notify("breakpoint-deleted", &results);
+        };
+        // An entry breakpoint can be removed manually before ever being hit.
+        {
+            let mut inner = d.inner.locked();
+            inner.entry_breakpoint = Some(1);
+            inner.internal.insert(1);
+        }
+        deleted(1);
+        for number in 2..=1001 {
+            {
+                let mut inner = d.inner.locked();
+                inner.temporaries.push(number);
+                inner.internal.insert(number);
+            }
+            deleted(number);
+        }
+        {
+            let mut inner = d.inner.locked();
+            inner.clear_process();
+            assert!(inner.temporaries.is_empty());
+            assert!(inner.internal.is_empty());
+            // A pending run-to breakpoint still needs explicit removal on restart.
+            inner.temporaries.push(1002);
+            inner.internal.insert(1002);
+            inner.deferred.insert(1002, DeferredBreakpoint { location: None, enabled: true });
+        }
+        d.prepare_breakpoints_for_start().await;
+        let inner = d.inner.locked();
+        assert!(inner.temporaries.is_empty());
+        assert!(inner.internal.is_empty());
+        assert!(inner.deferred.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_exit_during_a_slow_output_drain_is_reported_once_and_cannot_clear_a_new_process() {
+        let (d, mut events) = Debugger::spawn(GdbOptions::default()).await.unwrap();
+        let record = |line| {
+            let cutegdb_mi::Record::Async { results, .. } = cutegdb_mi::parse_line(line).unwrap() else { panic!() };
+            results
+        };
+        let start = record(r#"=thread-group-started,id="i1",pid="42""#);
+        let exit = record(r#"=thread-group-exited,id="i1""#);
+        let signal = record(r#"*stopped,reason="exited-signalled",signal-name="SIGTERM""#);
+        d.on_notify("thread-group-started", &start);
+        d.set_state(DebugState::Running);
+        let epoch = d.on_notify("thread-group-exited", &exit).unwrap();
+        let (done, drained) = tokio::sync::oneshot::channel();
+        tokio::join!(d.end_without_stop(epoch), d.on_stopped(&signal, Some(drained)), async {
+            tokio::time::sleep(Duration::from_millis(430)).await;
+            let _ = done.send(());
+        });
+        d.on_stopped(&signal, None).await;
+        assert_eq!(*d.stops.borrow(), 1);
+        assert_eq!(d.state(), DebugState::Terminated);
+        let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert_eq!(events.iter().filter(|e| matches!(e, DebugEvent::State(DebugState::Terminated))).count(), 1);
+        assert_eq!(events.iter().filter(|e| matches!(e, DebugEvent::Log(l) if l.contains("SIGTERM"))).count(), 1);
+
+        // Reuse gdb's group ID and replace the inferior while an old drain is still waiting.
+        d.on_notify("thread-group-started", &start);
+        d.set_state(DebugState::Running);
+        let (done, drained) = tokio::sync::oneshot::channel();
+        tokio::join!(biased; d.on_stopped(&signal, Some(drained)), async {
+            let next = record(r#"=thread-group-started,id="i1",pid="43""#);
+            d.on_notify("thread-group-started", &next);
+            done.send(()).unwrap();
+        });
+        assert_eq!(*d.stops.borrow(), 1);
+        assert_eq!(d.state(), DebugState::Running);
+        assert_eq!(d.pid(), Some(43));
+    }
 
     #[test]
     fn gdb_stop_banners_are_recognised() {

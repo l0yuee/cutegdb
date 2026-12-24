@@ -1,6 +1,7 @@
 #include "mainwindow.h"
 #include "cpuwidget.h"
 #include "disassemblyview.h"
+#include "launch.h"
 #include "shortcuts.h"
 #include "theme.h"
 #include "views.h"
@@ -81,12 +82,6 @@ QString quoteArgument(const QString& argument)
     return QLatin1Char('\'') + quoted + QLatin1Char('\'');
 }
 
-// The settings key under which a program's arguments are remembered.
-QString argumentsKey(const QString& program)
-{
-    return QStringLiteral("arguments/") + QString::fromLatin1(program.toUtf8().toPercentEncoding());
-}
-
 } // namespace
 
 MainWindow::MainWindow(QWidget* parent)
@@ -109,6 +104,8 @@ MainWindow::MainWindow(QWidget* parent)
     connect(m_session, &DebugSession::stateChanged, this, &MainWindow::updateTitle);
     connect(m_session, &DebugSession::symbolsChanged, this, &MainWindow::updateTitle);
     connect(m_session, &DebugSession::symbolsChanged, this, &MainWindow::updateActionStates);
+    connect(m_session, &DebugSession::restartAvailabilityChanged, this, &MainWindow::updateActionStates);
+    connect(m_session, &DebugSession::pauseAvailabilityChanged, this, &MainWindow::updateActionStates);
     connect(m_session, &DebugSession::paused, this, &MainWindow::updateTitle);
     connect(m_session, &DebugSession::gdbReady, this, [this](QString version) {
         m_gdbVersion = version;
@@ -187,8 +184,8 @@ void MainWindow::createTabs()
     m_tabs->addTab(named(memoryMap, "MemoryMap"), tr("Memory Map"));
     m_tabs->addTab(named(callStack, "CallStack"), tr("Call Stack"));
     m_tabs->addTab(named(signalsView, "Signals"), tr("Signals"));
-    auto* script = new ScriptView(m_session);
-    m_tabs->addTab(named(script, "Script"), tr("Script"));
+    m_script = new ScriptView(m_session);
+    m_tabs->addTab(named(m_script, "Script"), tr("Script"));
     m_tabs->addTab(named(symbols, "Symbols"), tr("Symbols"));
     m_tabs->addTab(createSourceTab(), tr("Source"));
     auto* references = new ReferencesView(m_session);
@@ -245,8 +242,10 @@ void MainWindow::createTabs()
         showTab(m_trace);
     });
     connect(m_session, &DebugSession::traceProgress, this, [this](std::uint64_t steps) {
-        if (m_session->debugState() == Running)
+        if (m_session->debugState() == Running) {
             m_stateLabel->setText(tr("Tracing: %L1 steps").arg(steps));
+            traceAction(qPrintable(m_stateLabel->text()));
+        }
     });
     setCentralWidget(m_tabs);
 }
@@ -333,7 +332,7 @@ QWidget* MainWindow::createLogTab()
     m_input = new QLineEdit;
     m_input->setObjectName(QStringLiteral("ProgramInput"));
     m_input->setFont(theme::monospaceFont());
-    m_input->setPlaceholderText(tr("Input for the program; Enter sends the line"));
+    m_input->setPlaceholderText(tr("Input for a locally launched program. Enter sends the line."));
     // No mnemonic: every free Alt+letter is one of x64dbg's view shortcuts.
     auto* eof = new QPushButton(tr("Send EOF"));
     eof->setToolTip(tr("Ends the program's input (Ctrl+D in the input line, as in a terminal)"));
@@ -344,8 +343,8 @@ QWidget* MainWindow::createLogTab()
     connect(eofKey, &QAction::triggered, eof, &QPushButton::click);
     connect(m_input, &QLineEdit::returnPressed, this, [this] {
         traceAction("Program input");
-        m_session->sendInput(m_input->text(), false);
-        m_input->clear();
+        if (m_session->sendInput(m_input->text(), false))
+            m_input->clear();
     });
     connect(eof, &QPushButton::clicked, this, [this] {
         traceAction("Send EOF");
@@ -453,8 +452,8 @@ void MainWindow::createMenus()
         {tr("&Run"), "DebugRun", CanRun, [this] { m_session->run(); }},
         {tr("Run (pass signal)"), "DebugeRun", NeedsPause, [this] { m_session->runSignal(true); }},
         {tr("Run (swallow signal)"), "DebugseRun", NeedsPause, [this] { m_session->runSignal(false); }},
-        {tr("&Pause"), "DebugPause", NeedsRunning, [this] { m_session->pause(); }},
-        {tr("Re&start"), "DebugRestart", NeedsProgram, [this] { m_session->restart(); }},
+        {tr("&Pause"), "DebugPause", CanPause, [this] { m_session->pause(); }},
+        {tr("Re&start"), "DebugRestart", CanRestart, [this] { m_session->restart(); }},
         {tr("&Close"), "DebugClose", NeedsProcess, [this] { m_session->stop(); }},
         {QString(), nullptr, Always, nullptr},
         {tr("Step &into"), "DebugStepInto", NeedsPause, [this] { m_session->stepInto(); }},
@@ -651,11 +650,11 @@ void MainWindow::updateActionStates()
         case NeedsPause:
             enabled = state == Paused;
             break;
-        case NeedsRunning:
-            enabled = state == Running;
+        case CanPause:
+            enabled = m_session->canPause();
             break;
-        case NeedsProgram:
-            enabled = program || state != 0;
+        case CanRestart:
+            enabled = m_session->canRestart();
             break;
         case NeedsProcess:
             enabled = state != 0;
@@ -1032,6 +1031,7 @@ void MainWindow::openExecutable(const QString& path, const QStringList& argument
             found = inPath;
     }
     const QString absolute = QFileInfo(found).absoluteFilePath();
+    const QString resolved = launch::resolvedProgram(absolute);
     m_pendingExecutable = absolute;
     QSettings settings;
     QStringList recent = settings.value(RecentFilesKey).toStringList();
@@ -1044,14 +1044,20 @@ void MainWindow::openExecutable(const QString& path, const QStringList& argument
         for (const QString& argument : arguments)
             quoted << quoteArgument(argument);
         argumentText = quoted.join(QLatin1Char(' '));
-        settings.setValue(argumentsKey(absolute), argumentText);
+        settings.setValue(launch::argumentsKey(resolved), argumentText);
     } else {
-        argumentText = settings.value(argumentsKey(absolute)).toString();
+        argumentText = launch::savedArguments(settings, absolute, resolved, [&](const QString& previous) {
+            return QMessageBox::question(this, tr("Saved arguments"),
+                       tr("Arguments were saved for %1 without recording its destination. "
+                          "Use them for %2?\n\n%3").arg(absolute, resolved, previous),
+                       QMessageBox::Yes | QMessageBox::No, QMessageBox::No)
+                == QMessageBox::Yes;
+        });
     }
-    auto load = [this, absolute, argumentText] {
+    auto load = [this, resolved, argumentText] {
         if (!argumentText.isEmpty())
             appendLog(tr("Arguments: %1").arg(argumentText));
-        m_session->openExecutable(absolute, argumentText);
+        m_session->openExecutable(resolved, argumentText);
     };
     if (!m_gdbReady)
         connect(m_session, &DebugSession::gdbReady, this, load, Qt::SingleShotConnection);
@@ -1088,7 +1094,8 @@ void MainWindow::changeCommandLine()
     if (dialog.exec() != QDialog::Accepted)
         return;
     traceAction("Change command line");
-    QSettings().setValue(argumentsKey(program), arguments->text().trimmed());
+    // The session reports the resolved path used at load time.
+    QSettings().setValue(launch::argumentsKey(program), arguments->text().trimmed());
     m_session->setProgramArguments(arguments->text());
 }
 
@@ -1173,6 +1180,10 @@ void MainWindow::showTraceDialog(bool over)
 
 void MainWindow::closeEvent(QCloseEvent* event)
 {
+    if (!m_script->confirmSave()) {
+        event->ignore();
+        return;
+    }
     QSettings settings;
     settings.setValue(QStringLiteral("window/geometry"), saveGeometry());
     settings.setValue(QStringLiteral("window/state"), saveState());

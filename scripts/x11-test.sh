@@ -247,6 +247,23 @@ wait_log "Script finished"
 grep -q "script compare ok" "$OUT/app.out" || fail "script comparison did not hold"
 shot script.png 0.5
 
+# A failed reload must leave an editable script. Neither shortcut may run the finished one again.
+printf 'jmp missing\n' >"$OUT/test-script.txt"
+mark; $KEY Control_L+r
+$KEY space
+$KEY Tab
+$KEY Control_L+a
+xdotool type --delay 15 'log "corrected script ran"'
+$KEY Control_L+l
+wait_log "[action] Script loaded"
+$KEY space
+wait_log "corrected script ran"
+if tail -n +$((MARK + 1)) "$OUT/app.out" | grep -qF "script started"; then
+    fail "a failed reload ran the previous script"
+fi
+# The corrected draft is still modified. Save it before the final Alt+X.
+$KEY Control_L+s
+
 mark; command_bar "python print('python-' + 'ok')"
 wait_log "python-ok"
 

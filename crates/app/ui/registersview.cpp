@@ -40,6 +40,10 @@ RegistersView::RegistersView(DebugSession* session, QWidget* parent)
     setFont(theme::monospaceFont());
     setAutoFillBackground(false);
     setFocusPolicy(Qt::StrongFocus);
+    const auto invalidate = [this] { ++m_pause; };
+    connect(session, &DebugSession::stateChanged, this, invalidate);
+    connect(session, &DebugSession::paused, this, invalidate);
+    connect(session, &DebugSession::gdbReady, this, invalidate);
 }
 
 namespace {
@@ -80,6 +84,15 @@ int RegistersView::rowAt(const QPoint& point) const
     return -1;
 }
 
+int RegistersView::rowForName(const QString& name) const
+{
+    for (std::size_t i = 0; i < m_rows.size(); ++i) {
+        if (qs(m_rows[i].name) == name)
+            return int(i);
+    }
+    return -1;
+}
+
 void RegistersView::mousePressEvent(QMouseEvent* event)
 {
     const int row = rowAt(event->pos());
@@ -99,6 +112,8 @@ void RegistersView::mouseDoubleClickEvent(QMouseEvent* event)
 
 void RegistersView::modify(int row)
 {
+    if (row < 0 || std::size_t(row) >= m_rows.size())
+        return;
     const RegisterRow& r = m_rows[std::size_t(row)];
     if (m_session->debugState() != 1 || !isEditable(r))
         return;
@@ -108,11 +123,15 @@ void RegistersView::modify(int row)
         m_session->toggleFlag(name);
         return;
     }
+    // getText runs a nested event loop. Even fetching a memory page can replace m_rows.
+    const auto pause = m_pause;
+    const QString expression = expressionName(r);
+    const QString value = qs(r.value);
     bool ok = false;
     const QString text = QInputDialog::getText(this, tr("Modify %1").arg(name),
-        tr("New value (an expression; numbers are hex, as in x64dbg):"), QLineEdit::Normal, qs(r.value), &ok);
-    if (ok && !text.trimmed().isEmpty())
-        m_session->setRegister(expressionName(r), text.trimmed());
+        tr("New value (an expression; numbers are hex, as in x64dbg):"), QLineEdit::Normal, value, &ok);
+    if (ok && !text.trimmed().isEmpty() && pause == m_pause && m_session->debugState() == 1 && rowForName(name) >= 0)
+        m_session->setRegister(expression, text.trimmed());
 }
 
 void RegistersView::copy(int row, bool wholeLine)
@@ -133,11 +152,7 @@ void RegistersView::copy(int row, bool wholeLine)
 
 void RegistersView::keyPressEvent(QKeyEvent* event)
 {
-    int row = -1;
-    for (int i = 0; i < int(m_rows.size()); ++i) {
-        if (qs(m_rows[std::size_t(i)].name) == m_selectedName)
-            row = i;
-    }
+    const int row = rowForName(m_selectedName);
     if (event->matches(QKeySequence::Copy)) {
         copy(row, false);
         return;
@@ -147,11 +162,11 @@ void RegistersView::keyPressEvent(QKeyEvent* event)
         return;
     }
     if (event->key() == Qt::Key_Up || event->key() == Qt::Key_Down) {
+        if (m_rows.empty())
+            return;
         const int next = qBound(0, row + (event->key() == Qt::Key_Up ? -1 : 1), int(m_rows.size()) - 1);
-        if (next >= 0) {
-            m_selectedName = qs(m_rows[std::size_t(next)].name);
-            update();
-        }
+        m_selectedName = qs(m_rows[std::size_t(next)].name);
+        update();
         return;
     }
     QWidget::keyPressEvent(event);
@@ -166,29 +181,40 @@ void RegistersView::contextMenuEvent(QContextMenuEvent* event)
         const RegisterRow& r = m_rows[std::size_t(row)];
         m_selectedName = qs(r.name);
         update();
+        // The context menu also runs an event loop. Look up the same register when the
+        // action fires and ignore a menu left open across a resume or thread switch.
+        const auto add = [this, &menu, key = m_selectedName, pause = m_pause](const QString& title, auto handler) {
+            return menu.addAction(title, this, [this, key, pause, handler] {
+                if (pause != m_pause)
+                    return;
+                const int current = rowForName(key);
+                if (current >= 0)
+                    handler(current);
+            });
+        };
         const QString name = expressionName(r);
         if (isFlag(r)) {
-            menu.addAction(tr("&Toggle"), this, [this, row] { modify(row); })->setEnabled(paused);
+            add(tr("&Toggle"), [this](int current) { modify(current); })->setEnabled(paused);
         } else if (isEditable(r)) {
-            menu.addAction(tr("&Modify value..."), this, [this, row] { modify(row); })->setEnabled(paused);
-            menu.addAction(tr("&Increment"), this, [this, name] { m_session->setRegister(name, name + QStringLiteral("+1")); })
+            add(tr("&Modify value..."), [this](int current) { modify(current); })->setEnabled(paused);
+            add(tr("&Increment"), [this, name](int) { m_session->setRegister(name, name + QStringLiteral("+1")); })
                 ->setEnabled(paused);
-            menu.addAction(tr("&Decrement"), this, [this, name] { m_session->setRegister(name, name + QStringLiteral("-1")); })
+            add(tr("&Decrement"), [this, name](int) { m_session->setRegister(name, name + QStringLiteral("-1")); })
                 ->setEnabled(paused);
-            menu.addAction(tr("&Zero"), this, [this, name] { m_session->setRegister(name, QStringLiteral("0")); })
+            add(tr("&Zero"), [this, name](int) { m_session->setRegister(name, QStringLiteral("0")); })
                 ->setEnabled(paused);
         }
         const auto value = numericValue(r);
         if (value && r.group == 0) {
             menu.addSeparator();
             const std::uint64_t address = *value;
-            menu.addAction(tr("Follow in Disassembler"), this, [this, address] { emit followRequested(0, address); });
-            menu.addAction(tr("Follow in Dump"), this, [this, address] { emit followRequested(1, address); });
-            menu.addAction(tr("Follow in Stack"), this, [this, address] { emit followRequested(2, address); });
+            add(tr("Follow in Disassembler"), [this, address](int) { emit followRequested(0, address); });
+            add(tr("Follow in Dump"), [this, address](int) { emit followRequested(1, address); });
+            add(tr("Follow in Stack"), [this, address](int) { emit followRequested(2, address); });
         }
         menu.addSeparator();
-        menu.addAction(tr("&Copy value"), this, [this, row] { copy(row, false); });
-        menu.addAction(tr("Copy &line"), this, [this, row] { copy(row, true); });
+        add(tr("&Copy value"), [this](int current) { copy(current, false); });
+        add(tr("Copy &line"), [this](int current) { copy(current, true); });
     }
     menu.addAction(tr("Copy &all registers"), this, [this] { copy(-1, true); });
     menu.exec(event->globalPos());

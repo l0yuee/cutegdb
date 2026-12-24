@@ -56,6 +56,7 @@ private:
     int rowIndex(std::uint64_t address) const;
     // `extend` keeps the other end of a multi-row selection (Shift+click, Shift+arrows).
     void select(std::uint64_t address, bool extend = false);
+    void cancelPendingScroll();
     void scrollUp(int lines);
     bool isSelected(std::uint64_t address) const;
     void copySelection(int what);
@@ -65,7 +66,9 @@ private:
     std::uint64_t m_top = 0;
     // Rows still to scroll up once the memory above m_top has been read.
     int m_pendingUp = 0;
-    bool m_selectTopWhenScrolled = false;
+    // Remember Shift even if it is released before the memory arrives.
+    enum class TopSelection { None, Replace, Extend };
+    TopSelection m_selectTop = TopSelection::None;
     // Rows to scroll up once the top row is selected (End: the last instruction at the bottom).
     int m_scrollUpAfterSelect = 0;
     std::uint64_t m_selection = 0;

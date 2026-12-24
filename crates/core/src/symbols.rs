@@ -66,6 +66,10 @@ pub struct Module {
     pub deleted: bool,
     /// The GNU build id of the file the symbols came from.
     pub build_id: Option<Vec<u8>>,
+    /// Identity of the complete file, even without a build id or after an in-place edit.
+    pub(crate) image_hash: Option<u64>,
+    /// A module may span holes or even another mapping between its segments.
+    mappings: Vec<(u64, u64)>,
     /// Address ranges of the sections that hold code. Executable segments can also hold data
     /// (`.rodata` with older linkers), which swept as code gives bogus references.
     pub code_sections: Vec<(u64, u64)>,
@@ -92,6 +96,8 @@ impl Module {
             entry,
             deleted: false,
             build_id: None,
+            image_hash: None,
+            mappings: Vec::new(),
             code_sections: Vec::new(),
             got: None,
             symbols: Vec::new(),
@@ -122,7 +128,15 @@ impl Module {
         let mut module = Module::new(path, base, end, None, Vec::new());
         let Ok(file) = object::File::parse(data) else { return module };
         module.build_id = file.build_id().ok().flatten().map(<[u8]>::to_vec);
+        module.image_hash = Some(image_hash(data));
         let bias = base.wrapping_sub(file.segments().map(|s| s.address()).min().unwrap_or(0) & PAGE_MASK);
+        module.mappings = file
+            .segments()
+            .filter_map(|segment| {
+                let start = segment.address().wrapping_add(bias);
+                Some((start, start.checked_add(segment.size())?))
+            })
+            .collect();
         {
             use object::ObjectSection;
             module.code_sections = file
@@ -225,7 +239,13 @@ impl Module {
 
     pub fn contains(&self, address: u64) -> bool {
         (self.base..self.end).contains(&address)
+            && (self.mappings.is_empty() || self.mappings.iter().any(|&(start, end)| (start..end).contains(&address)))
     }
+}
+
+/// FNV-1a is stable across Rust releases. This detects accidental changes to a file.
+pub(crate) fn image_hash(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &b| (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 
 /// Whether an ELF symbol names a function or a variable. IFUNCs (`strlen`, `memcpy`) are not
@@ -449,6 +469,7 @@ impl SymbolTable {
             first: (u64, u64),
             last_offset: u64,
             executable: bool,
+            mappings: Vec<(u64, u64)>,
         }
         let mut runs: Vec<Run> = Vec::new();
         for m in mappings {
@@ -470,6 +491,7 @@ impl SymbolTable {
                     run.end = m.end;
                     run.last_offset = m.offset;
                     run.executable |= m.perms.contains('x');
+                    run.mappings.push((m.start, m.end));
                 }
                 None => runs.push(Run {
                     path: m.path.clone(),
@@ -478,16 +500,18 @@ impl SymbolTable {
                     first: (m.start, m.end),
                     last_offset: m.offset,
                     executable: m.perms.contains('x'),
+                    mappings: vec![(m.start, m.end)],
                 }),
             }
         }
-        // Of several runs of one file, the module is the one with code.
+        // Ignore data-only copies of a mapped executable. Two independent executable mappings
+        // of the same library must both remain visible so a saved location is ambiguous.
         let mut chosen: Vec<&Run> = Vec::new();
         for run in &runs {
             match chosen.iter_mut().find(|c| c.path == run.path) {
                 Some(c) if run.executable && !c.executable => *c = run,
-                Some(_) => {}
-                None => chosen.push(run),
+                Some(_) if !run.executable => {}
+                _ => chosen.push(run),
             }
         }
         let mut modules: Vec<Arc<Module>> = chosen
@@ -497,11 +521,13 @@ impl SymbolTable {
                     Some(path) => (path, true),
                     None => (run.path.as_str(), false),
                 };
-                if let Some(module) = previous
-                    .modules
-                    .iter()
-                    .find(|m| m.path == path && m.base == run.start && m.end == run.end && m.deleted == deleted)
-                {
+                if let Some(module) = previous.modules.iter().find(|m| {
+                    m.path == path
+                        && m.base == run.start
+                        && m.end == run.end
+                        && m.deleted == deleted
+                        && m.mappings == run.mappings
+                }) {
                     return module.clone();
                 }
                 // The file at `path` may no longer be the one mapped. The process still has the old
@@ -513,6 +539,7 @@ impl SymbolTable {
                 });
                 let mut module = mapped.unwrap_or_else(|| Module::load(path, run.start, run.end));
                 module.deleted = deleted;
+                module.mappings.clone_from(&run.mappings);
                 Arc::new(module)
             })
             .collect();
@@ -536,8 +563,9 @@ impl SymbolTable {
     }
 
     /// Puts `module` in place of the module at the same base.
-    pub fn replace(&mut self, module: Module) {
+    pub fn replace(&mut self, mut module: Module) {
         if let Some(slot) = self.modules.iter_mut().find(|m| m.base == module.base) {
+            module.mappings.clone_from(&slot.mappings);
             *slot = Arc::new(module);
         }
     }

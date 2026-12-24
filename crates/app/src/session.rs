@@ -5,10 +5,11 @@
 
 use core::pin::Pin;
 use cutegdb_cmd::{
-    Command, HardwareAccess, LogPart, Resolver, Script, ScriptStep, SearchScope, check_label_name,
-    join_program_arguments, parse_command, parse_log_text, split_program_arguments, translate_assignment,
-    translate_expression, translate_log_text, translate_value,
+    Command, HardwareAccess, LogPart, Script, ScriptStep, SearchScope, check_label_name, join_program_arguments,
+    parse_command, parse_log_text, split_program_arguments, translate_assignment, translate_expression,
+    translate_log_text, translate_value,
 };
+use cutegdb_core::expr::SessionResolver;
 use cutegdb_core::{
     Arch, Breakpoint, BreakpointKind, CommentContext, Database, DebugError, DebugEvent, DebugState, Debugger,
     Disassembler, EdgeKind, FileHandle, Frame, InfoContext, InsnKind, Instruction, MAX_STRING_BYTES, Mapping,
@@ -23,7 +24,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::future::Future;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -250,6 +251,14 @@ pub mod qobject {
         fn state_changed(self: Pin<&mut Self>, state: i32);
 
         #[qsignal]
+        #[cxx_name = "restartAvailabilityChanged"]
+        fn restart_availability_changed(self: Pin<&mut Self>);
+
+        #[qsignal]
+        #[cxx_name = "pauseAvailabilityChanged"]
+        fn pause_availability_changed(self: Pin<&mut Self>);
+
+        #[qsignal]
         fn paused(self: Pin<&mut Self>, pc: u64);
 
         #[qsignal]
@@ -443,11 +452,10 @@ pub mod qobject {
         #[qinvokable]
         fn attach(self: Pin<&mut Self>, pid: u32);
 
-        /// Types `text` and Enter into the program's terminal; with `eof`, ends its input instead
-        /// (Ctrl+D).
+        /// Returns whether the local program's terminal accepted the line or EOF for delivery.
         #[qinvokable]
         #[cxx_name = "sendInput"]
-        fn send_input(self: Pin<&mut Self>, text: &QString, eof: bool);
+        fn send_input(self: Pin<&mut Self>, text: &QString, eof: bool) -> bool;
 
         #[cxx_name = "sourceLocation"]
         fn source_location(self: &Self) -> SourceLocation;
@@ -528,6 +536,11 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "loadScript"]
         fn load_script(self: Pin<&mut Self>, text: &QString) -> QString;
+
+        /// Returns false while a worker still owns the displayed script.
+        #[qinvokable]
+        #[cxx_name = "unloadScript"]
+        fn unload_script(self: Pin<&mut Self>) -> bool;
 
         #[qinvokable]
         #[cxx_name = "runScript"]
@@ -650,6 +663,12 @@ pub mod qobject {
         #[cxx_name = "debugState"]
         fn debug_state(self: &Self) -> i32;
 
+        #[cxx_name = "canRestart"]
+        fn can_restart(self: &Self) -> bool;
+
+        #[cxx_name = "canPause"]
+        fn can_pause(self: &Self) -> bool;
+
         #[cxx_name = "formatAddress"]
         fn format_address(self: &Self, address: u64) -> QString;
 
@@ -726,8 +745,9 @@ pub struct DebugSessionRust {
     fetching: Arc<Mutex<HashSet<u64>>>,
     views: Arc<Mutex<ViewCache>>,
     references: References,
-    script: Arc<Mutex<Option<Script>>>,
-    script_running: Arc<AtomicBool>,
+    connections: PendingConnections,
+    searches: PendingSearches,
+    script: ScriptState,
     script_abort: Arc<AtomicBool>,
     plugins: Arc<PluginSelection>,
     /// Last queried per-plugin neutralization counts, for the status dialog.
@@ -768,9 +788,26 @@ impl PluginSelection {
     }
 }
 
-/// Results shown in the References view: address and info text.
-/// Search results: address, what was found there, and the instruction as the CPU view shows it.
-type References = Arc<Mutex<Vec<(u64, String, String)>>>;
+/// Only the Qt thread replaces these rows, together with the References tab's title.
+#[derive(Default)]
+struct References {
+    rows: Vec<(u64, String, String)>,
+}
+
+impl References {
+    fn publish(
+        &mut self,
+        pause: &Arc<Snapshot>,
+        current: Option<Arc<Snapshot>>,
+        rows: Vec<(u64, String, String)>,
+    ) -> bool {
+        if !current.is_some_and(|snapshot| Arc::ptr_eq(&snapshot, pause)) {
+            return false;
+        }
+        self.rows = rows;
+        true
+    }
+}
 
 impl Default for DebugSessionRust {
     fn default() -> Self {
@@ -786,9 +823,10 @@ impl Default for DebugSessionRust {
             disassembler: RefCell::new(None),
             fetching: Arc::default(),
             views: Arc::default(),
-            references: Arc::default(),
-            script: Arc::default(),
-            script_running: Arc::default(),
+            references: References::default(),
+            connections: PendingConnections::default(),
+            searches: PendingSearches::default(),
+            script: ScriptState::default(),
             script_abort: Arc::default(),
             plugins: Arc::default(),
             plugin_stats: Arc::default(),
@@ -825,49 +863,9 @@ fn kind_code(kind: InsnKind) -> u8 {
     }
 }
 
-#[derive(Clone)]
-struct SessionResolver {
-    arch: Arch,
-    symbols: Arc<SymbolTable>,
-    /// User labels with their current addresses.
-    labels: Arc<Vec<(String, u64)>>,
-}
-
-impl SessionResolver {
-    fn new(debugger: &Debugger) -> Self {
-        let symbols = debugger.symbols();
-        let labels = debugger
-            .database()
-            .labels
-            .iter()
-            .filter_map(|label| Some((label.text.clone(), label.location.resolve(&symbols)?)))
-            .collect();
-        Self { arch: debugger.arch().unwrap_or(Arch::X86_64), symbols, labels: Arc::new(labels) }
-    }
-}
-
-impl Resolver for SessionResolver {
-    fn arch(&self) -> Arch {
-        self.arch
-    }
-
-    fn symbol(&self, name: &str) -> Option<u64> {
-        self.labels
-            .iter()
-            .find(|(label, _)| label == name)
-            .map(|(_, address)| *address)
-            .or_else(|| self.symbols.find(name))
-    }
-
-    fn module_base(&self, name: &str) -> Option<u64> {
-        self.symbols.modules().iter().find(|m| m.name.eq_ignore_ascii_case(name)).map(|m| m.base)
-    }
-}
-
 impl qobject::DebugSession {
     fn start(self: Pin<&mut Self>) {
         let thread = self.qt_thread();
-        let views = self.rust().views.clone();
         let plugins = self.rust().plugins.clone();
         let closing = self.rust().closing.clone();
         self.rust().runtime.spawn(async move {
@@ -877,7 +875,7 @@ impl qobject::DebugSession {
             let mut quick_exits = 0;
             loop {
                 let started = std::time::Instant::now();
-                let ended = run_gdb(&thread, &views, &plugins, reload.take()).await;
+                let ended = run_gdb(&thread, &plugins, reload.take()).await;
                 let Some(previous) = ended else { return };
                 if closing.load(Ordering::SeqCst) {
                     return;
@@ -934,11 +932,13 @@ async fn report_missing_tools(debugger: &Debugger, thread: &Thread) {
 /// exited, or None if gdb could not be started or the session is going away.
 async fn run_gdb(
     thread: &Thread,
-    views: &Arc<Mutex<ViewCache>>,
     plugins: &Arc<PluginSelection>,
     reload: Option<(std::path::PathBuf, Vec<String>)>,
 ) -> Option<Arc<Debugger>> {
-    let (thread, views, plugins) = (thread.clone(), views.clone(), plugins.clone());
+    let (thread, plugins) = (thread.clone(), plugins.clone());
+    // A replacement gdb gets a separate cache. Tasks from the old session can
+    // never publish into the new one, including independent Signals queries.
+    let views = Arc::new(Mutex::new(ViewCache::default()));
     let options = GdbOptions::default();
     let (debugger, mut events) = match Debugger::spawn(options.clone()).await {
         Ok(pair) => pair,
@@ -969,11 +969,14 @@ async fn run_gdb(
         .and_then(|v| v.lines().next().map(str::to_owned))
         .unwrap_or_default();
     let shared = debugger.clone();
+    let session_views = views.clone();
     let _ = thread.queue(move |mut obj| {
         obj.as_mut().rust_mut().debugger = Some(shared);
+        obj.as_mut().rust_mut().views = session_views;
         *obj.rust().shown_snapshot.borrow_mut() = None;
         obj.rust().shown_state.set(state_code(DebugState::Terminated));
         obj.as_mut().log_message(QString::from(version.as_str()));
+        obj.as_mut().views_changed();
         obj.gdb_ready(QString::from(version.as_str()));
     });
     // The IDA Pro sync plugin needs no inferior, so connect as soon as gdb
@@ -999,8 +1002,6 @@ async fn run_gdb(
             }
         });
     }
-    // Numbers the view refreshes, so a slow older one can't overwrite a newer one.
-    let refreshes = Arc::new(AtomicU64::new(0));
     // An event taken while collecting program output, to be handled next.
     let mut next: Option<DebugEvent> = None;
     loop {
@@ -1032,14 +1033,8 @@ async fn run_gdb(
         let gdb_exited = matches!(event, DebugEvent::GdbExited);
         match &event {
             DebugEvent::Paused(snapshot) => {
-                let generation = refreshes.fetch_add(1, Ordering::SeqCst) + 1;
-                tokio::spawn(refresh_views(
-                    debugger.clone(),
-                    views.clone(),
-                    thread.clone(),
-                    refreshes.clone(),
-                    generation,
-                ));
+                let generation = views.locked().begin_refresh();
+                tokio::spawn(refresh_views(debugger.clone(), views.clone(), thread.clone(), generation));
                 // A new process is now stopped with libc mapped but its own code not run:
                 // install the user's enabled countermeasures before it continues.
                 // A static executable starts at its entry point, so its first stop is
@@ -1053,23 +1048,21 @@ async fn run_gdb(
                     tokio::spawn(async move { plugins.apply(&debugger, &thread).await });
                 }
             }
-            DebugEvent::State(DebugState::Terminated) => {
-                {
-                    let mut cache = views.locked();
-                    let signals = std::mem::take(&mut cache.signals);
-                    *cache = ViewCache { signals, ..ViewCache::default() };
-                }
+            DebugEvent::State(DebugState::Terminated | DebugState::Loaded | DebugState::NoTarget)
+            | DebugEvent::GdbExited => {
+                views.locked().clear_process();
                 let _ = thread.queue(|obj| obj.views_changed());
             }
             _ => {}
         }
-        let _ = thread.queue(move |obj| match event {
+        let _ = thread.queue(move |mut obj| match event {
             DebugEvent::Log(text) => obj.log_message(QString::from(text.as_str())),
             DebugEvent::Output(text) => obj.program_output(QString::from(text.as_str())),
             DebugEvent::State(state) => {
                 obj.rust().shown_state.set(state_code(state));
-                if state == DebugState::Terminated {
+                if state_code(state) == 0 {
                     *obj.rust().shown_snapshot.borrow_mut() = None;
+                    obj.as_mut().rust_mut().references.rows.clear();
                 }
                 obj.state_changed(state_code(state))
             }
@@ -1079,9 +1072,22 @@ async fn run_gdb(
                 obj.paused(pc)
             }
             DebugEvent::SymbolsChanged => obj.symbols_changed(),
+            DebugEvent::MemorySearch(started) => {
+                obj.as_mut().rust_mut().searches.update(started);
+                obj.pause_availability_changed();
+            }
             DebugEvent::BreakpointsChanged => obj.breakpoints_changed(),
             DebugEvent::AnnotationsChanged | DebugEvent::MemoryWritten => obj.memory_changed(),
-            DebugEvent::GdbExited => {}
+            DebugEvent::GdbExited => {
+                obj.as_mut().rust_mut().searches = PendingSearches::default();
+                // The debugger can exit while ordinary state notifications are suppressed.
+                if obj.rust().shown_state.replace(0) != 0 {
+                    *obj.rust().shown_snapshot.borrow_mut() = None;
+                    obj.as_mut().rust_mut().references.rows.clear();
+                    obj.as_mut().state_changed(0);
+                }
+                obj.pause_availability_changed();
+            }
         });
         if gdb_exited {
             return Some(debugger);
@@ -1107,13 +1113,12 @@ impl qobject::DebugSession {
         }
         let thread = self.qt_thread();
         let Some(debugger) = self.rust().debugger.clone() else { return log_later(&thread, "gdb is not running") };
-        let references = self.rust().references.clone();
         log_later(&thread, format!("> {}", text.trim()));
         let views = self.rust().views.clone();
         self.rust().runtime.spawn(async move {
             let resolver = SessionResolver::new(&debugger);
             let command = parse_command(&text, &resolver);
-            let ok = match run_command(&debugger, &resolver, command, &thread, &references).await {
+            let ok = match run_command(&debugger, &resolver, command, &thread).await {
                 Ok(Some(message)) => {
                     log_later(&thread, message);
                     true
@@ -1139,25 +1144,27 @@ impl qobject::DebugSession {
     }
 
     fn set_register(self: Pin<&mut Self>, name: &QString, expression: &QString) {
+        let Some(shown) = self.current_snapshot() else { return };
         let (register, value) = (name.to_string(), expression.to_string());
         self.spawn_action(move |d| async move {
             let resolver = SessionResolver::new(&d);
             let expression = translate_assignment(&register, &value, &resolver)
                 .map_err(|e| DebugError::Invalid(format!("{register}={value}: {e}")))?;
-            d.assign(&expression).await
+            d.assign_in_snapshot(&shown, &expression).await
         });
     }
 
     fn toggle_flag(self: Pin<&mut Self>, flag: &QString) {
+        let Some(shown) = self.current_snapshot() else { return };
         let flag = flag.to_string();
-        let arch = self.arch();
+        let arch = shown.arch;
         let Some(&(_, bit)) = arch.flag_bits().iter().find(|(name, _)| name.eq_ignore_ascii_case(&flag)) else {
             return;
         };
         let register = arch.flags_register();
         // A flags type cannot be cast, but arithmetic turns it into a number.
         let expression = format!("${register} = (unsigned int)((${register} + 0) ^ {:#x})", 1u64 << bit);
-        self.spawn_action(move |d| async move { d.assign(&expression).await });
+        self.spawn_action(move |d| async move { d.assign_in_snapshot(&shown, &expression).await });
     }
 
     fn evaluate_goto(self: Pin<&mut Self>, view: i32, expression: &QString) {
@@ -1181,6 +1188,10 @@ impl qobject::DebugSession {
 
     fn pause(self: Pin<&mut Self>) {
         self.spawn_action(|d| async move { d.pause().await });
+    }
+
+    fn can_pause(&self) -> bool {
+        self.rust().searches.can_pause(self.debug_state())
     }
 
     fn step_into(self: Pin<&mut Self>) {
@@ -1248,6 +1259,11 @@ impl qobject::DebugSession {
 
     fn debug_state(&self) -> i32 {
         if self.rust().debugger.is_none() { 0 } else { self.rust().shown_state.get() }
+    }
+
+    fn can_restart(&self) -> bool {
+        let Some(debugger) = &self.rust().debugger else { return false };
+        self.rust().connections.can_restart(debugger.executable().is_some(), debugger.is_attached())
     }
 
     fn format_address(&self, address: u64) -> QString {
@@ -1385,7 +1401,7 @@ impl qobject::DebugSession {
         // Several functions can have the same name; only use one that leads back to the target.
         let label = insn
             .target
-            .and_then(|target| target_label(&symbols, &database, target))
+            .and_then(|target| database.target_label(&symbols, target))
             .filter(|label| resolve_address(label, &|name| resolve_name(&symbols, &database, name)) == insn.target);
         let operands = display_operands(&insn, label.as_deref(), arch);
         QString::from(format!("{} {operands}", insn.mnemonic).trim_end())
@@ -1605,26 +1621,7 @@ impl qobject::DebugSession {
 
     fn edit_breakpoint(self: Pin<&mut Self>, address: u64, condition: &QString, log_text: &QString) {
         let (condition, log_text) = (condition.to_string(), log_text.to_string());
-        self.spawn_action(move |d| async move {
-            let number = match d.breakpoint_at(address) {
-                Some(bp) => bp.number,
-                None => d.set_breakpoint(address, false).await?,
-            };
-            set_breakpoint_condition(&d, number, &condition).await?;
-            if log_text.trim().is_empty() {
-                for bp in d.log_breakpoints_at(address) {
-                    d.delete_breakpoint(bp.number).await?;
-                }
-            } else if d.log_breakpoints_at(address).first().and_then(|bp| bp.log_text.as_deref())
-                != Some(log_text.as_str())
-            {
-                let resolver = SessionResolver::new(&d);
-                let (format, args) = translate_log_text(&log_text, &resolver)
-                    .map_err(|e| DebugError::Invalid(format!("Log text: {e}")))?;
-                d.set_log_breakpoint(address, &format!("{format}\n"), &args, Some(&log_text)).await?;
-            }
-            Ok(())
-        });
+        self.spawn_action(move |d| async move { d.edit_breakpoint(address, &condition, &log_text).await });
     }
 
     fn log_text_at(&self, address: u64) -> QString {
@@ -1959,38 +1956,35 @@ impl qobject::DebugSession {
     fn search_pattern(self: Pin<&mut Self>, start: u64, pattern: &QString, whole_memory: bool) {
         let text = pattern.to_string();
         let scope = if whole_memory { SearchScope::AllMemory } else { SearchScope::Module };
-        let (thread, store) = (self.qt_thread(), self.rust().references.clone());
+        let thread = self.qt_thread();
         let Some(debugger) = self.rust().debugger.clone() else { return log_later(&thread, "gdb is not running") };
         self.rust().runtime.spawn(async move {
             let resolver = SessionResolver::new(&debugger);
-            match find_pattern(&debugger, &resolver, start, &text, scope).await {
-                Ok(found) => log_later(&thread, publish_references(&debugger, &store, &thread, found).await),
-                Err(e) => log_later(&thread, format!("Error: {e}")),
-            }
+            let search = find_pattern(&debugger, &resolver, start, &text, scope);
+            let result = publish_references(&debugger, &thread, search).await;
+            log_later(&thread, result.unwrap_or_else(|e| format!("Error: {e}")));
         });
     }
 
     fn find_string_references(self: Pin<&mut Self>, address: u64) {
-        let (thread, store) = (self.qt_thread(), self.rust().references.clone());
+        let thread = self.qt_thread();
         let Some(debugger) = self.rust().debugger.clone() else { return log_later(&thread, "gdb is not running") };
         self.rust().runtime.spawn(async move {
             let resolver = SessionResolver::new(&debugger);
-            match find_string_references(&debugger, &resolver, address).await {
-                Ok(found) => log_later(&thread, publish_references(&debugger, &store, &thread, found).await),
-                Err(e) => log_later(&thread, format!("Error: {e}")),
-            }
+            let search = find_string_references(&debugger, &resolver, address);
+            let result = publish_references(&debugger, &thread, search).await;
+            log_later(&thread, result.unwrap_or_else(|e| format!("Error: {e}")));
         });
     }
 
     fn find_references_to(self: Pin<&mut Self>, address: u64) {
-        let (thread, store) = (self.qt_thread(), self.rust().references.clone());
+        let thread = self.qt_thread();
         let Some(debugger) = self.rust().debugger.clone() else { return log_later(&thread, "gdb is not running") };
         self.rust().runtime.spawn(async move {
             let resolver = SessionResolver::new(&debugger);
-            match find_references_to(&debugger, &resolver, address).await {
-                Ok(found) => log_later(&thread, publish_references(&debugger, &store, &thread, found).await),
-                Err(e) => log_later(&thread, format!("Error: {e}")),
-            }
+            let search = find_references_to(&debugger, &resolver, address);
+            let result = publish_references(&debugger, &thread, search).await;
+            log_later(&thread, result.unwrap_or_else(|e| format!("Error: {e}")));
         });
     }
 
@@ -2007,25 +2001,7 @@ impl qobject::DebugSession {
                 )
             };
             let options = TraceOptions { step_over: over, max_steps: max_steps.max(1) as usize, stop_condition };
-            let done = Arc::new(AtomicBool::new(false));
-            let progress = {
-                let (d, thread, done) = (d.clone(), thread.clone(), done.clone());
-                tokio::spawn(async move {
-                    loop {
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                        if done.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        let steps = d.trace_steps() as u64;
-                        let _ = thread.queue(move |obj| obj.trace_progress(steps));
-                    }
-                })
-            };
-            let result = d.trace(options).await.map(|_| ());
-            done.store(true, Ordering::SeqCst);
-            progress.abort();
-            let _ = thread.queue(|obj| obj.trace_changed());
-            result
+            trace_with_progress(&d, options, &thread).await
         });
     }
 
@@ -2037,13 +2013,8 @@ impl qobject::DebugSession {
             .map(|entry| TraceRow {
                 address: entry.address,
                 bytes: entry.bytes.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" "),
+                changes: entry.changes_text(),
                 text: entry.text,
-                changes: entry
-                    .changes
-                    .iter()
-                    .map(|(name, value)| format!("{name}={value:X}"))
-                    .collect::<Vec<_>>()
-                    .join(" "),
             })
             .collect()
     }
@@ -2118,50 +2089,38 @@ impl qobject::DebugSession {
         blocks
     }
 
-    fn load_script(self: Pin<&mut Self>, text: &QString) -> QString {
-        if self.rust().script_running.load(Ordering::SeqCst) {
-            return QString::from("a script is running");
-        }
-        match Script::parse(&text.to_string()) {
-            Ok(script) => {
-                *self.rust().script.locked() = Some(script);
-                self.script_state_changed(0, false);
-                QString::default()
-            }
-            Err(e) => QString::from(e.to_string().as_str()),
-        }
+    fn unload_script(self: Pin<&mut Self>) -> bool {
+        self.rust_mut().script.unload()
     }
 
-    fn run_script(self: Pin<&mut Self>, single_step: bool) {
+    fn load_script(mut self: Pin<&mut Self>, text: &QString) -> QString {
+        if let Err(error) = self.as_mut().rust_mut().script.load(&text.to_string()) {
+            return QString::from(error.as_str());
+        }
+        self.script_state_changed(0, false);
+        QString::default()
+    }
+
+    fn run_script(mut self: Pin<&mut Self>, single_step: bool) {
         let thread = self.qt_thread();
         let Some(debugger) = self.rust().debugger.clone() else { return log_later(&thread, "gdb is not running") };
-        let script = self.rust().script.clone();
-        let (running, abort) = (self.rust().script_running.clone(), self.rust().script_abort.clone());
-        let references = self.rust().references.clone();
-        if running.swap(true, Ordering::SeqCst) {
-            return;
-        }
+        let Some(mut script) = self.as_mut().rust_mut().script.begin() else { return };
+        let abort = self.rust().script_abort.clone();
         abort.store(false, Ordering::SeqCst);
-        // Running a finished script runs it again from the top.
-        if let Some(loaded) = script.locked().as_mut()
-            && loaded.is_finished()
-        {
-            loaded.reset();
-        }
         self.rust().runtime.spawn(async move {
-            let outcome = run_script_steps(&debugger, &script, &abort, single_step, &thread, &references).await;
-            running.store(false, Ordering::SeqCst);
-            if let Err((line, message)) = outcome {
+            let outcome = run_script_steps(&debugger, &mut script, &abort, single_step, &thread).await;
+            if let Err((line, message)) = &outcome {
                 log_later(&thread, format!("Script error on line {}: {message}", line + 1));
-                let _ = thread.queue(move |obj| obj.script_failed(line as i32, QString::from(message.as_str())));
-                return;
             }
-            let line = script
-                .locked()
-                .as_ref()
-                .filter(|s| s.next_line() < s.line_count())
-                .map_or(-1, |s| s.next_line() as i32);
-            let _ = thread.queue(move |obj| obj.script_state_changed(line, false));
+            // Stay busy until Qt receives the final update, so it cannot land on a later script.
+            let _ = thread.queue(move |mut obj| {
+                let line = if script.is_finished() { -1 } else { script.next_line() as i32 };
+                obj.as_mut().rust_mut().script = ScriptState::Loaded(script);
+                match outcome {
+                    Ok(()) => obj.script_state_changed(line, false),
+                    Err((line, message)) => obj.script_failed(line as i32, QString::from(message.as_str())),
+                }
+            });
         });
     }
 
@@ -2244,7 +2203,7 @@ impl qobject::DebugSession {
     }
 
     fn attach(self: Pin<&mut Self>, pid: u32) {
-        self.spawn_action(move |d| async move { d.attach(pid).await });
+        self.spawn_connection(move |d| async move { d.attach(pid).await });
     }
 
     fn source_location(&self) -> SourceLocation {
@@ -2267,17 +2226,19 @@ impl qobject::DebugSession {
         QString::from(env!("CARGO_PKG_VERSION"))
     }
 
-    fn send_input(self: Pin<&mut Self>, text: &QString, eof: bool) {
+    fn send_input(self: Pin<&mut Self>, text: &QString, eof: bool) -> bool {
         let thread = self.qt_thread();
-        let Some(debugger) = self.rust().debugger.clone() else { return log_later(&thread, "gdb is not running") };
-        if !matches!(debugger.state(), DebugState::Running | DebugState::Paused) {
-            return log_later(&thread, "The program is not running, so it can't take input");
-        }
+        let Some(debugger) = self.rust().debugger.clone() else {
+            log_later(&thread, "gdb is not running");
+            return false;
+        };
         // The terminal echoes what is typed, so it shows in the log like a console would.
         let bytes = if eof { vec![0x04] } else { format!("{}\n", text).into_bytes() };
         if let Err(e) = debugger.write_input(&bytes) {
             log_later(&thread, format!("Failed to send input to the program: {e}"));
+            return false;
         }
+        true
     }
 
     fn executable_path(&self) -> QString {
@@ -2306,7 +2267,7 @@ impl qobject::DebugSession {
     fn connect_remote(self: Pin<&mut Self>, address: &QString, executable: &QString) {
         let address = address.to_string();
         let executable = executable.to_string();
-        self.spawn_action(move |d| async move {
+        self.spawn_connection(move |d| async move {
             let executable = (!executable.trim().is_empty()).then(|| std::path::PathBuf::from(executable.trim()));
             d.connect_remote(address.trim(), executable.as_deref()).await
         });
@@ -2333,8 +2294,10 @@ impl qobject::DebugSession {
     }
 
     fn reference_rows(&self) -> Vec<ReferenceRow> {
-        let rows = self.rust().references.locked();
-        rows.iter()
+        self.rust()
+            .references
+            .rows
+            .iter()
             .map(|(address, info, disassembly)| ReferenceRow {
                 address: *address,
                 disassembly: disassembly.clone(),
@@ -2443,6 +2406,25 @@ impl qobject::DebugSession {
         .is_some_and(|insn| insn.kind == InsnKind::Call)
     }
 
+    fn connection_started(mut self: Pin<&mut Self>) {
+        self.as_mut().rust_mut().connections.begin();
+        self.restart_availability_changed();
+    }
+
+    fn spawn_connection<F, Fut>(mut self: Pin<&mut Self>, action: F)
+    where
+        F: FnOnce(Arc<Debugger>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), DebugError>> + Send + 'static,
+    {
+        // Disable the action synchronously when the dialog is accepted, before scheduling gdb.
+        let pending = PendingConnection(self.qt_thread());
+        self.as_mut().connection_started();
+        self.spawn_action(move |d| async move {
+            let _pending = pending;
+            action(d).await
+        });
+    }
+
     fn spawn_action<F, Fut>(&self, action: F)
     where
         F: FnOnce(Arc<Debugger>) -> Fut + Send + 'static,
@@ -2462,9 +2444,60 @@ impl qobject::DebugSession {
     }
 }
 
+/// A command, script and dialog can be searching concurrently. F12 remains
+/// available until the last search has finished, even though the target is paused.
+#[derive(Default)]
+struct PendingSearches(usize);
+
+impl PendingSearches {
+    fn update(&mut self, started: bool) {
+        if started {
+            self.0 += 1;
+        } else {
+            self.0 -= 1;
+        }
+    }
+
+    fn can_pause(&self, state: i32) -> bool {
+        state == state_code(DebugState::Running) || (state == state_code(DebugState::Paused) && self.0 != 0)
+    }
+}
+
+/// Only the Qt thread updates this count. Several requests can be queued on the debugger's
+/// lifecycle lock, so one failure cannot re-enable Restart while another is still pending.
+#[derive(Default)]
+struct PendingConnections(usize);
+
+impl PendingConnections {
+    fn begin(&mut self) {
+        self.0 += 1;
+    }
+
+    fn finish(&mut self) {
+        self.0 -= 1;
+    }
+
+    fn can_restart(&self, program: bool, attached: bool) -> bool {
+        self.0 == 0 && program && !attached
+    }
+}
+
+/// Balance the request on errors, early returns and cancellation as well as success.
+struct PendingConnection(Thread);
+
+impl Drop for PendingConnection {
+    fn drop(&mut self) {
+        let _ = self.0.queue(|mut obj| {
+            obj.as_mut().rust_mut().connections.finish();
+            obj.restart_availability_changed();
+        });
+    }
+}
+
 /// Data behind the call stack, threads, memory map, signals and handles views.
 #[derive(Default)]
 struct ViewCache {
+    generation: u64,
     frames: Vec<Frame>,
     threads: Vec<ThreadInfo>,
     map: Vec<Mapping>,
@@ -2472,53 +2505,68 @@ struct ViewCache {
     handles: Vec<FileHandle>,
 }
 
+impl ViewCache {
+    fn begin_refresh(&mut self) -> u64 {
+        self.generation += 1;
+        self.generation
+    }
+
+    fn clear_process(&mut self) {
+        self.begin_refresh();
+        self.frames.clear();
+        self.threads.clear();
+        self.map.clear();
+        self.handles.clear();
+    }
+
+    // Check the ticket and swap the data under the same lock as invalidation.
+    // Signal settings belong to gdb and survive switching the process.
+    fn publish(
+        &mut self,
+        generation: u64,
+        frames: Vec<Frame>,
+        threads: Vec<ThreadInfo>,
+        map: Vec<Mapping>,
+        handles: Vec<FileHandle>,
+    ) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        self.frames = frames;
+        self.threads = threads;
+        self.map = map;
+        self.handles = handles;
+        true
+    }
+}
+
 /// Re-reads the view data after a pause. Queries fail harmlessly if the debuggee resumed meanwhile.
-async fn refresh_views(
-    debugger: Arc<Debugger>,
-    views: Arc<Mutex<ViewCache>>,
-    thread: Thread,
-    refreshes: Arc<AtomicU64>,
-    generation: u64,
-) {
+async fn refresh_views(debugger: Arc<Debugger>, views: Arc<Mutex<ViewCache>>, thread: Thread, generation: u64) {
     let frames = debugger.call_stack(256).await.unwrap_or_default();
     let threads = debugger.threads().await.unwrap_or_default();
     let map = debugger.memory_map().await.unwrap_or_default();
     let handles = debugger.open_files().await.unwrap_or_default();
-    {
-        let mut cache = views.locked();
-        // A later pause has started its own refresh: its data is newer.
-        if refreshes.load(Ordering::SeqCst) != generation {
-            return;
-        }
-        // Signal settings change only through the Signals tab or a command, which re-read them.
-        let signals = std::mem::take(&mut cache.signals);
-        *cache = ViewCache { frames, threads, map, signals, handles };
+    if views.locked().publish(generation, frames, threads, map, handles) {
+        let _ = thread.queue(|obj| obj.views_changed());
     }
-    let _ = thread.queue(|obj| obj.views_changed());
 }
 
 /// User label at `address`, otherwise the symbol starting exactly there.
 fn display_label(symbols: &SymbolTable, database: &Database, address: u64) -> String {
-    ModuleAddress::from_address(symbols, address)
+    ModuleAddress::for_annotation(symbols, address)
         .and_then(|location| database.label(&location).map(str::to_owned))
         .or_else(|| symbols.label(address).filter(|l| !l.contains('+')))
         .unwrap_or_default()
 }
 
 fn user_comment(symbols: &SymbolTable, database: &Database, address: u64) -> String {
-    ModuleAddress::from_address(symbols, address)
+    ModuleAddress::for_annotation(symbols, address)
         .and_then(|location| database.comment(&location).map(str::to_owned))
         .unwrap_or_default()
 }
 
-/// Direct branch destinations are shown by name, like x64dbg's "call hello.add".
-fn target_label(symbols: &SymbolTable, database: &Database, target: u64) -> Option<String> {
-    let user = display_label(symbols, database, target);
-    if user.is_empty() { symbols.label(target) } else { Some(user) }
-}
-
 fn disasm_row(insn: &Instruction, symbols: &SymbolTable, database: &Database, arch: Arch) -> DisasmRow {
-    let label = insn.target.and_then(|target| target_label(symbols, database, target));
+    let label = insn.target.and_then(|target| database.target_label(symbols, target));
     DisasmRow {
         address: insn.address,
         size: insn.len() as u32,
@@ -2567,21 +2615,132 @@ async fn goto(
     Ok(None)
 }
 
+/// Only a successfully loaded script can be started. While it runs the worker owns it.
+#[derive(Default)]
+enum ScriptState {
+    #[default]
+    Editing,
+    Loaded(Script),
+    Running,
+}
+
+impl ScriptState {
+    fn unload(&mut self) -> bool {
+        if matches!(self, Self::Running) {
+            return false;
+        }
+        *self = Self::Editing;
+        true
+    }
+
+    fn load(&mut self, text: &str) -> Result<(), String> {
+        if !self.unload() {
+            return Err("a script is running".into());
+        }
+        *self = Self::Loaded(Script::parse(text).map_err(|e| e.to_string())?);
+        Ok(())
+    }
+
+    fn begin(&mut self) -> Option<Script> {
+        let mut script = match std::mem::replace(self, Self::Running) {
+            Self::Loaded(script) => script,
+            other => {
+                *self = other;
+                return None;
+            }
+        };
+        if script.is_finished() {
+            script.reset();
+        }
+        Some(script)
+    }
+}
+
+// Menus, commands and scripts all publish the same progress and completion signals.
+// Poll the timer alongside the trace so a late tick cannot outlive the trace.
+async fn trace_with_progress(debugger: &Debugger, options: TraceOptions, thread: &Thread) -> Result<(), DebugError> {
+    let trace = debugger.trace(options);
+    tokio::pin!(trace);
+    let result = loop {
+        tokio::select! {
+            biased;
+            result = &mut trace => break result,
+            () = tokio::time::sleep(Duration::from_millis(500)) => {
+                let steps = debugger.trace_steps() as u64;
+                let _ = thread.queue(move |obj| obj.trace_progress(steps));
+            }
+        }
+    };
+    let _ = thread.queue(|obj| obj.trace_changed());
+    result.map(|_| ())
+}
+
+// Consecutive literal logs need no target I/O. Send one Qt event with the latest
+// line and all the text, including blank lines, before any other command can run.
+#[derive(Default)]
+struct ScriptBatch {
+    logs: Option<(usize, String)>,
+    actions: usize,
+}
+
+impl ScriptBatch {
+    fn log(&mut self, line: usize, text: String) {
+        if let Some((last, pending)) = &mut self.logs {
+            *last = line;
+            pending.push('\n');
+            pending.push_str(&text);
+        } else {
+            self.logs = Some((line, text));
+        }
+    }
+
+    fn flush(&mut self, thread: &Thread) {
+        if let Some((line, text)) = self.logs.take() {
+            let _ = thread.queue(move |mut obj| {
+                obj.as_mut().script_state_changed(line as i32, true);
+                obj.log_message(QString::from(text.as_str()));
+            });
+        }
+    }
+
+    fn full(&self) -> bool {
+        self.actions >= 256 || self.logs.as_ref().is_some_and(|(_, text)| text.len() >= 32 * 1024)
+    }
+
+    async fn checkpoint(&mut self, thread: &Thread) -> bool {
+        let burst = self.logs.is_some();
+        self.flush(thread);
+        self.actions = 0;
+        // Bound the number of outstanding events even for a mix of logs and
+        // non-log actions. An async yield alone wouldn't wait for a slow UI.
+        let (done, received) = tokio::sync::oneshot::channel();
+        let _ = thread.queue(move |_| {
+            let _ = done.send(());
+        });
+        if received.await.is_err() {
+            return false;
+        }
+        if burst {
+            // Qt renders pending log text on a 30 ms timer. Give input and
+            // that timer time to run even if Qt accepts every batch immediately.
+            tokio::time::sleep(Duration::from_millis(4)).await;
+        }
+        true
+    }
+}
+
 /// Runs script lines until the script finishes, pauses, fails or is aborted (or after one host action
 /// when `single_step`).
 async fn run_script_steps(
     debugger: &Arc<Debugger>,
-    script: &Arc<Mutex<Option<Script>>>,
+    script: &mut Script,
     abort: &AtomicBool,
     single_step: bool,
     thread: &Thread,
-    references: &References,
 ) -> Result<(), (usize, String)> {
     // A line the host could not carry out runs again next time.
-    let failed = |line: usize, message: String| {
-        if let Some(loaded) = script.locked().as_mut() {
-            loaded.retry(line);
-        }
+    let failed = |script: &mut Script, line: usize, message: String| {
+        script.retry(line);
         (line, message)
     };
     // Built again only when the symbols or labels changed.
@@ -2594,16 +2753,18 @@ async fn run_script_steps(
         }
         resolver.as_ref().map(|(_, _, r)| r.clone()).expect("just built")
     };
+    let mut batch = ScriptBatch::default();
     loop {
         if abort.load(Ordering::SeqCst) {
+            batch.flush(thread);
             log_later(thread, "Script aborted");
             return Ok(());
         }
-        let step = {
-            let mut guard = script.locked();
-            let loaded = guard.as_mut().ok_or((0, "no script loaded".to_owned()))?;
-            loaded.step().map_err(|e| (e.line, e.message))?
-        };
+        let step = script.step();
+        if !matches!(&step, Ok(ScriptStep::Command { .. })) {
+            batch.flush(thread);
+        }
+        let step = step.map_err(|e| (e.line, e.message))?;
         match step {
             ScriptStep::Busy => {
                 tokio::task::yield_now().await;
@@ -2618,27 +2779,38 @@ async fn run_script_steps(
                 return Ok(());
             }
             ScriptStep::Command { line, text } => {
-                let _ = thread.queue(move |obj| obj.script_state_changed(line as i32, true));
                 let resolver = current_resolver();
                 let command = parse_command(&text, &resolver);
-                match run_command(debugger, &resolver, command, thread, references).await {
-                    Ok(Some(message)) => log_later(thread, message),
-                    Ok(None) => {}
-                    Err(e) => return Err(failed(line, e)),
+                match command {
+                    Command::Log(text) if !text.contains(['{', '}']) && debugger.state() != DebugState::Running => {
+                        batch.log(line, text);
+                    }
+                    command => {
+                        batch.flush(thread);
+                        let _ = thread.queue(move |obj| obj.script_state_changed(line as i32, true));
+                        match run_command(debugger, &resolver, command, thread).await {
+                            Ok(Some(message)) => log_later(thread, message),
+                            Ok(None) => {}
+                            Err(e) => return Err(failed(script, line, e)),
+                        }
+                        wait_until_stopped(debugger, abort).await;
+                    }
                 }
-                wait_until_stopped(debugger, abort).await;
             }
             ScriptStep::Compare { line, left, right } => {
                 let resolver = current_resolver();
-                let left = evaluate(debugger, &resolver, &left).await.map_err(|e| failed(line, e))?;
-                let right = evaluate(debugger, &resolver, &right).await.map_err(|e| failed(line, e))?;
-                if let Some(loaded) = script.locked().as_mut() {
-                    loaded.set_comparison(left, right);
-                }
+                let left = evaluate(debugger, &resolver, &left).await.map_err(|e| failed(script, line, e))?;
+                let right = evaluate(debugger, &resolver, &right).await.map_err(|e| failed(script, line, e))?;
+                script.set_comparison(left, right);
             }
         }
         if single_step {
+            batch.flush(thread);
             return Ok(());
+        }
+        batch.actions += 1;
+        if batch.full() && !batch.checkpoint(thread).await {
+            return Ok(()); // The window has gone away.
         }
     }
 }
@@ -2705,28 +2877,46 @@ async fn find_references_to(debugger: &Debugger, resolver: &SessionResolver, add
 /// Stores search results for the References view and returns their title. Their instructions are
 /// read and disassembled here, not while the window draws them: ten thousand results took the
 /// window tens of seconds, each fetched page redrawing them all.
-async fn publish_references(debugger: &Debugger, store: &References, thread: &Thread, (title, rows): Found) -> String {
-    let described = describe_references(debugger, rows).await;
-    *store.locked() = described;
+async fn publish_references(
+    debugger: &Debugger,
+    thread: &Thread,
+    search: impl Future<Output = Result<Found, String>>,
+) -> Result<String, String> {
+    let pause = debugger.snapshot().ok_or("the debuggee is not paused")?;
+    let (title, rows) = search.await?;
+    let Some(described) = describe_references(debugger, &pause, rows).await else { return Ok(title) };
     let shown = title.clone();
-    let _ = thread.queue(move |obj| obj.references_changed(QString::from(shown.as_str())));
-    title
+    let _ = thread.queue(move |mut obj| {
+        // A process may have exited or stopped again during disassembly, or
+        // while the result was queued. Never reopen the tab with stale rows.
+        let current =
+            obj.rust().debugger.as_ref().filter(|d| d.state() == DebugState::Paused).and_then(|d| d.snapshot());
+        if obj.as_mut().rust_mut().references.publish(&pause, current, described) {
+            obj.references_changed(QString::from(shown.as_str()));
+        }
+    });
+    Ok(title)
 }
 
 /// Adds each result's instruction, as the CPU view shows it (`call hello.add`).
-async fn describe_references(debugger: &Debugger, rows: Vec<(u64, String)>) -> Vec<(u64, String, String)> {
-    let Some(arch) = debugger.arch() else {
-        return rows.into_iter().map(|(address, info)| (address, info, String::new())).collect();
-    };
+async fn describe_references(
+    debugger: &Debugger,
+    pause: &Arc<Snapshot>,
+    rows: Vec<(u64, String)>,
+) -> Option<Vec<(u64, String, String)>> {
+    let arch = pause.arch;
     let mut code = Vec::with_capacity(rows.len());
     for (address, _) in &rows {
+        if debugger.state() != DebugState::Paused || !Arc::ptr_eq(&debugger.snapshot()?, pause) {
+            return None;
+        }
         let bytes: Vec<u8> =
             debugger.read_memory(*address, arch.max_instruction_len()).await.into_iter().map_while(|b| b).collect();
         code.push(bytes);
     }
     // Capstone's handle can't be held across an await.
     let Ok(disassembler) = Disassembler::new(arch) else {
-        return rows.into_iter().map(|(address, info)| (address, info, String::new())).collect();
+        return Some(rows.into_iter().map(|(address, info)| (address, info, String::new())).collect());
     };
     let (symbols, database) = (debugger.symbols(), debugger.database());
     let mut described = Vec::with_capacity(rows.len());
@@ -2742,7 +2932,7 @@ async fn describe_references(debugger: &Debugger, rows: Vec<(u64, String)>) -> V
             .unwrap_or_else(|| "???".to_owned());
         described.push((address, info, disassembly));
     }
-    described
+    Some(described)
 }
 
 /// `0000555555555149 <hello.add>`.
@@ -2753,17 +2943,11 @@ fn describe_address(resolver: &SessionResolver, address: u64) -> String {
     }
 }
 
-/// `bpe`/`bpd`: the breakpoint at an address, or all breakpoints.
 async fn set_breakpoints_enabled(
     debugger: &Debugger,
-    resolver: &SessionResolver,
-    target: Option<String>,
+    numbers: Vec<u32>,
     enabled: bool,
 ) -> Result<Option<String>, String> {
-    let numbers = match target {
-        Some(_) => breakpoints_for(debugger, resolver, target).await?,
-        None => debugger.breakpoint_list().iter().map(|b| b.number).collect(),
-    };
     let count = numbers.len();
     for number in numbers {
         debugger.set_breakpoint_enabled(number, enabled).await.map_err(|e| e.to_string())?;
@@ -2815,7 +2999,7 @@ async fn format_log(debugger: &Debugger, resolver: &SessionResolver, text: &str)
             'p' => out.push_str(&format!("{value:0w$X}", w = width * 2)),
             'a' => {
                 out.push_str(&resolver.arch.format_address(value));
-                if let Some(label) = target_label(&resolver.symbols, &debugger.database(), value) {
+                if let Some(label) = debugger.database().target_label(&resolver.symbols, value) {
                     out.push_str(&format!(" <{label}>"));
                 }
             }
@@ -2878,6 +3062,37 @@ fn watches_address(expression: &str, address: u64) -> bool {
         .any(|word| word.strip_prefix("0x").and_then(|hex| u64::from_str_radix(hex, 16).ok()) == Some(address))
 }
 
+/// The two hardware kinds have different MI representations. Watchpoints usually have
+/// no `addr` and record the watched address in `what`.
+fn matches_hardware(bp: &Breakpoint, address: Option<u64>) -> bool {
+    match bp.kind {
+        BreakpointKind::Hardware => address.is_none_or(|a| bp.address == Some(a)),
+        BreakpointKind::Watchpoint(_) => {
+            address.is_none_or(|a| bp.address == Some(a) || watches_address(&bp.location, a))
+        }
+        _ => false,
+    }
+}
+
+async fn hardware_breakpoints_for(
+    debugger: &Debugger,
+    resolver: &SessionResolver,
+    target: Option<String>,
+) -> Result<Vec<u32>, String> {
+    let address = match target {
+        Some(expression) => Some(code_address(debugger, resolver, &expression).await?),
+        None => None,
+    };
+    let numbers: Vec<_> =
+        debugger.breakpoint_list().into_iter().filter(|bp| matches_hardware(bp, address)).map(|bp| bp.number).collect();
+    if let Some(a) = address
+        && numbers.is_empty()
+    {
+        return Err(format!("No hardware breakpoint at {}", resolver.arch.format_address(a)));
+    }
+    Ok(numbers)
+}
+
 /// Execution breakpoints use a debug register directly; data access becomes a watchpoint on the
 /// `size` bytes at `address`.
 async fn set_hardware_breakpoint(
@@ -2912,7 +3127,7 @@ async fn set_memory_breakpoint(
 ) -> Result<Option<String>, String> {
     let watch = match access {
         HardwareAccess::Execute => {
-            debugger.set_breakpoint(address, true).await.map_err(|e| e.to_string())?;
+            debugger.set_execution_watchpoint(address, restore).await.map_err(|e| e.to_string())?;
             return Ok(None);
         }
         HardwareAccess::Write => WatchAccess::Write,
@@ -2939,8 +3154,13 @@ async fn run_command(
     resolver: &SessionResolver,
     command: Command,
     thread: &Thread,
-    references: &References,
 ) -> Result<Option<String>, String> {
+    // Commands from both the command bar and scripts start on a worker thread.
+    let _pending = if matches!(&command, Command::Attach(_) | Command::ConnectRemote { .. }) {
+        thread.queue(|obj| obj.connection_started()).ok().map(|()| PendingConnection(thread.clone()))
+    } else {
+        None
+    };
     let done = |result: Result<(), DebugError>| result.map(|_| None).map_err(|e| e.to_string());
     match command {
         Command::Run(None) => done(debugger.run().await),
@@ -2978,9 +3198,7 @@ async fn run_command(
                 None => 50_000,
             };
             let options = TraceOptions { step_over: over, max_steps, stop_condition: Some(stop_condition) };
-            let result = debugger.trace(options).await.map(|_| ());
-            let _ = thread.queue(|obj| obj.trace_changed());
-            done(result)
+            done(trace_with_progress(debugger, options, thread).await)
         }
         Command::ConnectRemote { address, executable } => {
             done(debugger.connect_remote(&address, executable.as_deref().map(Path::new)).await)
@@ -3007,8 +3225,17 @@ async fn run_command(
             }
             Ok(Some(format!("{count} breakpoint(s) deleted")))
         }
-        Command::EnableBreakpoint(target) => set_breakpoints_enabled(debugger, resolver, target, true).await,
-        Command::DisableBreakpoint(target) => set_breakpoints_enabled(debugger, resolver, target, false).await,
+        Command::EnableBreakpoint(ref target) | Command::DisableBreakpoint(ref target) => {
+            let numbers = match target {
+                Some(_) => breakpoints_for(debugger, resolver, target.clone()).await?,
+                None => debugger.breakpoint_list().iter().map(|b| b.number).collect(),
+            };
+            set_breakpoints_enabled(debugger, numbers, matches!(command, Command::EnableBreakpoint(_))).await
+        }
+        Command::EnableHardwareBreakpoint(ref target) | Command::DisableHardwareBreakpoint(ref target) => {
+            let numbers = hardware_breakpoints_for(debugger, resolver, target.clone()).await?;
+            set_breakpoints_enabled(debugger, numbers, matches!(command, Command::EnableHardwareBreakpoint(_))).await
+        }
         Command::SetHardwareBreakpoint { address, access, size } => {
             let address = code_address(debugger, resolver, &address).await?;
             done(set_hardware_breakpoint(debugger, address, access, size).await)
@@ -3018,19 +3245,8 @@ async fn run_command(
             set_memory_breakpoint(debugger, resolver, address, access, restore).await
         }
         Command::DeleteHardwareBreakpoint(target) | Command::DeleteMemoryBreakpoint(target) => {
-            let address = match target {
-                Some(expression) => Some(evaluate(debugger, resolver, &expression).await?),
-                None => None,
-            };
-            for bp in debugger.breakpoint_list() {
-                let matches = match bp.kind {
-                    BreakpointKind::Hardware => address.is_none_or(|a| bp.address == Some(a)),
-                    BreakpointKind::Watchpoint(_) => address.is_none_or(|a| watches_address(&bp.location, a)),
-                    _ => false,
-                };
-                if matches {
-                    debugger.delete_breakpoint(bp.number).await.map_err(|e| e.to_string())?;
-                }
+            for number in hardware_breakpoints_for(debugger, resolver, target).await? {
+                debugger.delete_breakpoint(number).await.map_err(|e| e.to_string())?;
             }
             Ok(None)
         }
@@ -3084,22 +3300,28 @@ async fn run_command(
             done(debugger.assemble_at(address, &instruction, fill_nops).await.map(|_| ()))
         }
         Command::FindPattern { start, pattern, scope } => {
-            let start = evaluate(debugger, resolver, &start).await?;
-            let found = find_pattern(debugger, resolver, start, &pattern, scope).await?;
-            Ok(Some(publish_references(debugger, references, thread, found).await))
+            let search = async {
+                let start = evaluate(debugger, resolver, &start).await?;
+                find_pattern(debugger, resolver, start, &pattern, scope).await
+            };
+            publish_references(debugger, thread, search).await.map(Some)
         }
         Command::StringReferences(target) => {
-            let address = match target {
-                Some(expression) => evaluate(debugger, resolver, &expression).await?,
-                None => debugger.snapshot().map(|s| s.pc).ok_or("the debuggee is not paused")?,
+            let search = async {
+                let address = match target {
+                    Some(expression) => evaluate(debugger, resolver, &expression).await?,
+                    None => debugger.snapshot().map(|s| s.pc).ok_or("the debuggee is not paused")?,
+                };
+                find_string_references(debugger, resolver, address).await
             };
-            let found = find_string_references(debugger, resolver, address).await?;
-            Ok(Some(publish_references(debugger, references, thread, found).await))
+            publish_references(debugger, thread, search).await.map(Some)
         }
         Command::FindReferences(expression) => {
-            let address = evaluate(debugger, resolver, &expression).await?;
-            let found = find_references_to(debugger, resolver, address).await?;
-            Ok(Some(publish_references(debugger, references, thread, found).await))
+            let search = async {
+                let address = evaluate(debugger, resolver, &expression).await?;
+                find_references_to(debugger, resolver, address).await
+            };
+            publish_references(debugger, thread, search).await.map(Some)
         }
         Command::GotoDisassembly(expression) => goto(debugger, resolver, thread, VIEW_DISASSEMBLY, &expression).await,
         Command::GotoDump(expression) => goto(debugger, resolver, thread, VIEW_DUMP, &expression).await,
@@ -3112,7 +3334,9 @@ async fn run_command(
             let value = evaluate(debugger, resolver, &expression).await?;
             let signed = if resolver.arch.pointer_size() == 4 { i64::from(value as u32 as i32) } else { value as i64 };
             let decimal = if signed < 0 { format!("{value}, {signed}") } else { format!("{value}") };
-            let label = target_label(&resolver.symbols, &debugger.database(), value)
+            let label = debugger
+                .database()
+                .target_label(&resolver.symbols, value)
                 .map(|l| format!(" <{l}>"))
                 .unwrap_or_default();
             Ok(Some(format!("{expression}: {value:X} ({decimal}){label}")))
@@ -3138,11 +3362,185 @@ mod tests {
     use super::*;
 
     #[test]
+    fn script_batches_keep_blank_lines_and_bound_both_work_and_text() {
+        let mut batch = ScriptBatch::default();
+        batch.log(0, "one".into());
+        batch.log(1, String::new());
+        batch.log(7, "three".into());
+        assert_eq!(batch.logs.take(), Some((7, "one\n\nthree".into())));
+        batch.log(8, "a".repeat(32 * 1024 - 1));
+        assert!(!batch.full());
+        batch.log(9, String::new());
+        assert!(batch.full());
+        batch.logs = None;
+        batch.actions = 255;
+        assert!(!batch.full());
+        batch.actions += 1;
+        assert!(batch.full());
+    }
+
+    #[test]
+    fn pause_action_tracks_searches_even_while_paused() {
+        let mut searches = PendingSearches::default();
+        let paused = state_code(DebugState::Paused);
+        assert!(!searches.can_pause(paused));
+        assert!(searches.can_pause(state_code(DebugState::Running)));
+        searches.update(true);
+        assert!(searches.can_pause(paused));
+        assert!(!searches.can_pause(state_code(DebugState::Terminated)));
+        searches.update(true);
+        searches.update(false);
+        assert!(searches.can_pause(paused), "another search is still active");
+        searches.update(false);
+        assert!(!searches.can_pause(paused));
+    }
+
+    #[test]
+    fn delayed_search_cannot_replace_results_from_another_stop() {
+        let pause = Arc::new(Snapshot {
+            arch: Arch::X86_64,
+            pc: 42,
+            sp: 24,
+            thread_id: Some(1),
+            reason: StopReason::Pause,
+            registers: vec![],
+        });
+        let mut references = References::default();
+        let rows = vec![(42, "first".into(), "nop".into())];
+        assert!(references.publish(&pause, Some(pause.clone()), rows));
+        let later = Arc::new((*pause).clone()); // Even the same PC can belong to another stop.
+        assert!(!references.publish(&pause, Some(later), vec![]));
+        assert_eq!(references.rows[0].1, "first");
+        references.rows.clear();
+        assert!(!references.publish(&pause, None, vec![(42, "obsolete".into(), "nop".into())]));
+        assert!(references.rows.is_empty());
+    }
+
+    #[test]
+    fn stale_views_cannot_publish_after_exit_or_another_pause() {
+        let views = Arc::new(Mutex::new(ViewCache::default()));
+        let generation = views.locked().begin_refresh();
+        let (release, pending) = std::sync::mpsc::channel();
+        let worker = views.clone();
+        let delayed = std::thread::spawn(move || {
+            let frames = vec![Frame { level: 0, address: 42, function: None, file: None, line: None }];
+            let threads = vec![ThreadInfo {
+                id: 1,
+                lwp: None,
+                target_id: "old".into(),
+                name: None,
+                address: Some(42),
+                function: None,
+                running: false,
+                current: true,
+            }];
+            let map = vec![Mapping { start: 1, end: 99, offset: 0, perms: "r--".into(), path: "old".into() }];
+            let handles = pending.recv().unwrap();
+            worker.locked().publish(generation, frames, threads, map, handles)
+        });
+        views.locked().clear_process();
+        release.send(vec![FileHandle { fd: 9, target: "old".into() }]).unwrap();
+        assert!(!delayed.join().unwrap());
+        let mut cache = views.locked();
+        assert!(
+            cache.frames.is_empty() && cache.threads.is_empty() && cache.map.is_empty() && cache.handles.is_empty()
+        );
+        let previous = cache.begin_refresh();
+        let latest = cache.begin_refresh();
+        let handles = vec![FileHandle { fd: 10, target: "new".into() }];
+        assert!(cache.publish(latest, vec![], vec![], vec![], handles));
+        assert!(!cache.publish(previous, vec![], vec![], vec![], vec![]));
+        assert_eq!(cache.handles[0].target, "new");
+        cache.clear_process();
+        assert!(cache.handles.is_empty());
+    }
+
+    #[test]
+    fn restart_waits_for_all_connections_and_a_local_program() {
+        let mut pending = PendingConnections::default();
+        assert!(!pending.can_restart(false, false));
+        assert!(pending.can_restart(true, false));
+        pending.begin();
+        pending.begin();
+        assert!(!pending.can_restart(true, false));
+        pending.finish();
+        assert!(!pending.can_restart(true, false), "another connection is still queued");
+        pending.finish();
+        assert!(!pending.can_restart(true, true), "attached and remote targets cannot restart");
+        assert!(pending.can_restart(true, false), "after failure or detach a local program can restart");
+    }
+
+    #[test]
+    fn failed_load_and_unload_leave_no_runnable_script() {
+        let mut state = ScriptState::default();
+        state.load("log old").unwrap();
+        let mut finished = state.begin().unwrap();
+        assert!(matches!(finished.step(), Ok(ScriptStep::Command { .. })));
+        assert!(finished.is_finished());
+        state = ScriptState::Loaded(finished);
+        assert!(state.load("jmp missing").is_err());
+        assert!(state.begin().is_none());
+        state.load("log new").unwrap();
+        assert!(state.unload());
+        assert!(state.begin().is_none());
+    }
+
+    #[test]
+    fn running_script_cannot_be_replaced_or_reentered() {
+        let mut state = ScriptState::default();
+        state.load("log first\nlog second").unwrap();
+        let mut running = state.begin().unwrap();
+        assert!(!state.unload());
+        assert!(state.load("log another").is_err());
+        assert!(state.begin().is_none());
+        assert!(matches!(running.step(), Ok(ScriptStep::Command { line: 0, .. })));
+        state = ScriptState::Loaded(running);
+        let mut resumed = state.begin().unwrap();
+        assert_eq!(resumed.step().unwrap(), ScriptStep::Command { line: 1, text: "log second".into() });
+        state = ScriptState::Loaded(resumed);
+        assert_eq!(state.begin().unwrap().next_line(), 0);
+    }
+
+    #[test]
     fn watchpoints_are_matched_by_their_exact_address() {
         assert!(watches_address("*(unsigned int*)0x4010", 0x4010));
         assert!(watches_address("-location *(unsigned char*)0x7FFE4010", 0x7ffe_4010));
         assert!(!watches_address("*(unsigned int*)0x40108", 0x4010));
         assert!(!watches_address("counter", 0x4010));
+    }
+
+    #[test]
+    fn hardware_commands_target_execute_and_data_breakpoints_only() {
+        let mut bp = Breakpoint {
+            kind: BreakpointKind::Software,
+            number: 1,
+            address: Some(0x4010),
+            location: "*0x4010".into(),
+            enabled: true,
+            temporary: false,
+            hits: 0,
+            ignore_count: 0,
+            condition: None,
+            condition_text: None,
+            log_text: None,
+        };
+        for kind in [BreakpointKind::Software, BreakpointKind::Log] {
+            bp.kind = kind;
+            assert!(!matches_hardware(&bp, None));
+            assert!(!matches_hardware(&bp, Some(0x4010)));
+        }
+        bp.kind = BreakpointKind::Hardware;
+        assert!(matches_hardware(&bp, None));
+        assert!(matches_hardware(&bp, Some(0x4010)));
+        assert!(!matches_hardware(&bp, Some(0x4020)));
+        bp.address = None;
+        bp.location = "*(unsigned int*)0x4020".into();
+        for access in [WatchAccess::Read, WatchAccess::Write, WatchAccess::ReadWrite] {
+            bp.kind = BreakpointKind::Watchpoint(access);
+            assert!(matches_hardware(&bp, None));
+            assert!(matches_hardware(&bp, Some(0x4020)));
+            assert!(!matches_hardware(&bp, Some(0x4010)));
+        }
     }
 
     #[test]

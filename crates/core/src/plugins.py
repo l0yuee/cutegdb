@@ -125,7 +125,9 @@ def activate(ids):
         try:
             inst.install()
         except Exception:
-            emit(pid, "install failed: " + last_error())
+            error = last_error()
+            _dispose(inst)
+            emit(pid, "install failed: " + error)
             continue
         _ACTIVE[pid] = inst
         applied.append(pid)
@@ -135,10 +137,15 @@ def activate(ids):
 def _remove(pid):
     inst = _ACTIVE.pop(pid, None)
     if inst is not None:
-        try:
-            inst.remove()
-        except Exception:
-            pass
+        _dispose(inst)
+
+
+def _dispose(inst):
+    # install() may have acquired resources before the instance became active.
+    try:
+        inst.remove()
+    except Exception:
+        emit(inst.id, "cleanup failed: " + last_error())
 
 
 def active_line():

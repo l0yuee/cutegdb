@@ -1,7 +1,7 @@
 //! Instruction decoding with capstone, classified the way x64dbg colours and draws branches.
 
 use crate::arch::Arch;
-use capstone::arch::arm64::Arm64OperandType;
+use capstone::arch::arm64::{Arm64OperandType, Arm64Reg, Arm64Shift};
 use capstone::arch::x86::{X86OperandType, X86Reg};
 use capstone::arch::{self, ArchOperand, BuildsCapstone, BuildsCapstoneSyntax};
 use capstone::{Capstone, Insn, InsnGroupType};
@@ -84,6 +84,18 @@ pub struct Disassembler {
 /// instruction, which for all of a large library at once is gigabytes.
 const REFERENCE_BATCH: usize = 4096;
 
+/// A write to Wn zeroes the upper half of Xn. Capstone numbers FP and LR separately.
+fn aarch64_written_register(reg: u16) -> u16 {
+    use Arm64Reg::*;
+    match u32::from(reg) {
+        ARM64_REG_W0..=ARM64_REG_W28 => (ARM64_REG_X0 + u32::from(reg) - ARM64_REG_W0) as u16,
+        ARM64_REG_W29 => ARM64_REG_X29 as u16,
+        ARM64_REG_W30 => ARM64_REG_X30 as u16,
+        ARM64_REG_WSP => ARM64_REG_SP as u16,
+        _ => reg,
+    }
+}
+
 impl Disassembler {
     pub fn new(arch: Arch) -> Result<Self, capstone::Error> {
         let cs = match arch {
@@ -115,8 +127,8 @@ impl Disassembler {
         let step = if self.arch == Arch::AArch64 { 4 } else { 1 };
         let mask = if self.arch == Arch::X86 { u64::from(u32::MAX) } else { u64::MAX };
         let mut references = Vec::new();
-        // AArch64 registers loaded by `adrp` with a page address, until the next branch.
-        let mut pages: HashMap<u16, u64> = HashMap::new();
+        // Known AArch64 base addresses, valid until the next write or branch.
+        let mut bases: HashMap<u16, u64> = HashMap::new();
         let mut offset = 0usize;
         while offset < code.len() {
             let start = base + offset as u64;
@@ -125,7 +137,7 @@ impl Disassembler {
                 // Undecodable bytes (data in the code section): resynchronise after them.
                 _ => {
                     offset += step;
-                    pages.clear();
+                    bases.clear();
                     continue;
                 }
             };
@@ -143,7 +155,10 @@ impl Disassembler {
                     (InsnKind::Call, Some(target)) => push(target, ReferenceKind::Call),
                     (InsnKind::Jump | InsnKind::ConditionalJump, Some(target)) => push(target, ReferenceKind::Jump),
                     _ => {
-                        let Ok(detail) = self.cs.insn_detail(insn) else { continue };
+                        let Ok(detail) = self.cs.insn_detail(insn) else {
+                            bases.clear();
+                            continue;
+                        };
                         let operands = detail.arch_detail().operands();
                         let mnemonic = converted.mnemonic.as_str();
                         let register = |index: usize| match operands.get(index) {
@@ -153,22 +168,23 @@ impl Disassembler {
                             },
                             _ => None,
                         };
-                        // `adrp x0, page` and then `add x1, x0, #off` or `ldr x1, [x0, #off]`.
-                        if mnemonic == "adrp" {
-                            if let (Some(destination), Some(ArchOperand::Arm64Operand(op))) =
-                                (register(0), operands.get(1))
-                                && let Arm64OperandType::Imm(page) = op.op_type
-                            {
-                                pages.insert(destination, page as u64);
-                            }
-                            continue;
-                        }
-                        if mnemonic == "add"
-                            && let (Some(source), Some(ArchOperand::Arm64Operand(op))) = (register(1), operands.get(2))
-                            && let (Some(page), Arm64OperandType::Imm(offset)) = (pages.get(&source), &op.op_type)
+                        // Compute from the old base before invalidating writes: ADD and LDR can
+                        // use the same register for the destination and the address.
+                        let mut updated = None;
+                        if matches!(mnemonic, "adrp" | "adr")
+                            && let (Some(dst), Some(ArchOperand::Arm64Operand(op))) = (register(0), operands.get(1))
+                            && let Arm64OperandType::Imm(value) = op.op_type
                         {
-                            push(page.wrapping_add(*offset as u64), ReferenceKind::Data);
-                            continue;
+                            updated = Some((dst, value as u64));
+                        } else if mnemonic == "add"
+                            && let (Some(dst), Some(src), Some(ArchOperand::Arm64Operand(op))) =
+                                (register(0), register(1), operands.get(2))
+                            && let (Some(base), Arm64OperandType::Imm(offset)) = (bases.get(&src), &op.op_type)
+                        {
+                            let shift = if let Arm64Shift::Lsl(bits) = op.shift { bits } else { 0 };
+                            let address = base.wrapping_add((*offset as u64).wrapping_shl(shift));
+                            push(address, ReferenceKind::Data);
+                            updated = Some((dst, address));
                         }
                         for operand in &operands {
                             let target = match operand {
@@ -190,12 +206,12 @@ impl Disassembler {
                                 ArchOperand::Arm64Operand(op) => match op.op_type {
                                     // `adr x0, label` and literal loads (`ldr x0, label`).
                                     Arm64OperandType::Imm(value)
-                                        if mnemonic == "adr" || mnemonic.starts_with("ldr") =>
+                                        if operands.len() == 2 && matches!(mnemonic, "adr" | "ldr" | "ldrsw") =>
                                     {
                                         Some(value as u64)
                                     }
-                                    Arm64OperandType::Mem(mem) => {
-                                        pages.get(&mem.base().0).map(|page| page.wrapping_add(mem.disp() as i64 as u64))
+                                    Arm64OperandType::Mem(mem) if mem.index().0 == 0 => {
+                                        bases.get(&mem.base().0).map(|base| base.wrapping_add(mem.disp() as i64 as u64))
                                     }
                                     _ => None,
                                 },
@@ -205,10 +221,21 @@ impl Disassembler {
                                 push(target, ReferenceKind::Data);
                             }
                         }
+                        if !bases.is_empty() {
+                            // regs_write includes writeback of pre/post-indexed memory operands.
+                            for reg in detail.regs_write() {
+                                bases.remove(&aarch64_written_register(reg.0));
+                            }
+                        }
+                        if let Some((reg, value)) = updated
+                            && u32::from(reg) != Arm64Reg::ARM64_REG_XZR
+                        {
+                            bases.insert(reg, value);
+                        }
                     }
                 }
                 if !matches!(converted.kind, InsnKind::Normal | InsnKind::Nop | InsnKind::PushPop) {
-                    pages.clear();
+                    bases.clear();
                 }
             }
             let last = decoded.iter().last().map_or(start, |insn| insn.address() + insn.bytes().len() as u64);
@@ -443,6 +470,37 @@ mod tests {
         let summary: Vec<_> =
             d.references(&code, 0x4000, 0x4000..0x20000, None).iter().map(|r| (r.from, r.to)).collect();
         assert_eq!(summary, [(0x4004, 0x10020), (0x400c, 0x10018), (0x4010, 0x4040), (0x4018, 0x4100)]);
+    }
+
+    #[test]
+    fn aarch64_address_bases_follow_writes_and_end_at_branches() {
+        let d = Disassembler::new(Arch::AArch64).unwrap();
+        let data_refs = |words: &[u32]| {
+            let code: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            d.references(&code, 0x4000, 0..0x10000, None)
+                .into_iter()
+                .filter(|r| r.kind == ReferenceKind::Data)
+                .map(|r| (r.from, r.to))
+                .collect::<Vec<_>>()
+        };
+        let page = 0xd000_0000; // adrp x0, 0x6000
+        let load = 0xf940_0401; // ldr x1, [x0, #8]
+        assert_eq!(
+            data_refs(&[page, 0x9104_8000, load]), // add x0, x0, #0x120
+            [(0x4004, 0x6120), (0x4008, 0x6128)]
+        );
+        assert_eq!(
+            data_refs(&[page, 0x9140_0400, load]), // add x0, x0, #1, lsl #12
+            [(0x4004, 0x7000), (0x4008, 0x7008)]
+        );
+        // mov x0, x2; mov w0, w2; b .+4
+        for clobber in [0xaa02_03e0, 0x2a02_03e0, 0x1400_0001] {
+            assert!(data_refs(&[page, clobber, load]).is_empty(), "{clobber:08X}");
+        }
+        // A load can use its own destination as the old base. The post-index immediate
+        // of a writeback load is neither a literal address nor part of its effective address.
+        assert_eq!(data_refs(&[page, 0xf940_0400, load]), [(0x4004, 0x6008)]);
+        assert_eq!(data_refs(&[page, 0xf840_8401, load]), [(0x4004, 0x6000)]);
     }
 
     #[test]

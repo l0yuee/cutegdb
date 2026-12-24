@@ -43,9 +43,11 @@ inline const QColor SelectedJumpLine{0xff, 0x00, 0x00};
 inline QFont monospaceFont()
 {
     QFont font = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 7, 0)
     // Programming fonts with ligatures would draw "0x" as "0×" and merge "->" or "!=".
     font.setFeature(QFont::Tag("calt"), 0);
     font.setFeature(QFont::Tag("liga"), 0);
+#endif
     return font;
 }
 

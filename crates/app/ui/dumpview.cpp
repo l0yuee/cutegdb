@@ -9,6 +9,7 @@
 #include <QMouseEvent>
 #include <QActionGroup>
 #include <QPainter>
+#include <climits>
 #include <cstring>
 
 const DumpView::Mode DumpView::Modes[6] = {
@@ -33,7 +34,7 @@ DumpView::DumpView(DebugSession* session, QWidget* parent)
 
 std::optional<std::uint64_t> DumpView::byteAt(const QPoint& point, bool* inValues) const
 {
-    if (!m_loaded)
+    if (!m_loaded || point.y() < 0)
         return std::nullopt;
     const int cw = charWidth();
     const int hexX = columnX(1);
@@ -52,7 +53,11 @@ std::optional<std::uint64_t> DumpView::byteAt(const QPoint& point, bool* inValue
     }
     if (column < 0 || row < 0 || row >= visibleRows())
         return std::nullopt;
-    return m_top + std::uint64_t(row * BytesPerRow + column);
+    const auto offset = std::size_t(row * BytesPerRow + column);
+    const auto size = std::size_t(point.x() < asciiX ? mode().unit : 1);
+    if (offset + size > m_bytes.size())
+        return std::nullopt; // A partial row at the end of the address space.
+    return m_top + offset;
 }
 
 void DumpView::mousePressEvent(QMouseEvent* event)
@@ -62,17 +67,9 @@ void DumpView::mousePressEvent(QMouseEvent* event)
     if (!address)
         return;
     // A right-click inside the selection keeps it, for the menu.
-    if (event->button() == Qt::RightButton && m_selected && *address >= selectionStart()
-        && *address < selectionStart() + std::uint64_t(selectionSize()))
+    if (event->button() == Qt::RightButton && m_selected && *address >= m_first && *address <= m_last)
         return;
-    const std::uint64_t unit = inValues ? std::uint64_t(mode().unit) : 1;
-    if (!(event->modifiers() & Qt::ShiftModifier) || !m_selected) {
-        m_anchorValue = *address;
-        m_anchor = *address;
-    }
-    m_cursor = *address + unit - 1;
-    m_selected = true;
-    viewport()->update();
+    selectCell(*address, inValues, event->modifiers().testFlag(Qt::ShiftModifier));
 }
 
 void DumpView::mouseMoveEvent(QMouseEvent* event)
@@ -80,24 +77,22 @@ void DumpView::mouseMoveEvent(QMouseEvent* event)
     if (!(event->buttons() & Qt::LeftButton) || !m_selected)
         return;
     bool inValues = false;
-    if (const auto address = byteAt(event->position().toPoint(), &inValues)) {
-        // A whole value is selected at a time; going backwards keeps the first one whole.
-        const std::uint64_t unit = inValues ? std::uint64_t(mode().unit) : 1;
-        if (*address >= m_anchorValue) {
-            m_anchor = m_anchorValue;
-            m_cursor = *address + unit - 1;
-        } else {
-            m_anchor = valueStart(m_anchorValue) + unit - 1;
-            m_cursor = *address;
-        }
-        viewport()->update();
-    }
+    if (const auto address = byteAt(event->position().toPoint(), &inValues))
+        selectCell(*address, inValues, true);
 }
 
-std::uint64_t DumpView::valueStart(std::uint64_t address) const
+void DumpView::selectCell(std::uint64_t address, bool inValues, bool extend)
 {
-    const std::uint64_t unit = std::uint64_t(mode().unit);
-    return address - (address - m_top) % unit;
+    const auto last = address + std::uint64_t(inValues ? mode().unit - 1 : 0);
+    if (!extend || !m_selected) {
+        m_anchorFirst = address;
+        m_anchorLast = last;
+    }
+    m_first = qMin(m_anchorFirst, address);
+    m_last = qMax(m_anchorLast, last);
+    // The edit signal takes a signed byte count. Do not truncate a large range.
+    m_selected = m_last - m_first < std::uint64_t(INT_MAX);
+    viewport()->update();
 }
 
 void DumpView::setMode(int mode)
@@ -153,6 +148,8 @@ void DumpView::copySelection(int what)
 std::optional<std::uint64_t> DumpView::pointerAtSelection() const
 {
     const int size = session()->pointerSize();
+    if (std::uint64_t(size - 1) > UINT64_MAX - selectionStart())
+        return std::nullopt;
     std::uint64_t value = 0;
     const auto bytes = session()->readMemory(selectionStart(), size);
     for (int i = size - 1; i >= 0; --i) {
@@ -168,11 +165,9 @@ void DumpView::contextMenuEvent(QContextMenuEvent* event)
     if (!m_loaded)
         return;
     if (!m_selected) {
-        if (const auto address = byteAt(event->pos())) {
-            m_anchor = m_cursor = *address;
-            m_selected = true;
-            viewport()->update();
-        }
+        bool inValues = false;
+        if (const auto address = byteAt(event->pos(), &inValues))
+            selectCell(*address, inValues, false);
     }
     QMenu menu(this);
     if (m_selected) {
@@ -181,7 +176,10 @@ void DumpView::contextMenuEvent(QContextMenuEvent* event)
         copy->addAction(tr("Text"), this, [this] { copySelection(1); });
         copy->addAction(tr("Address"), this, [this] { copySelection(2); });
         menu.addAction(tr("&Binary Edit"), QKeySequence(QStringLiteral("Ctrl+E")), this,
-            [this] { emit binaryEditRequested(selectionStart(), selectionSize()); })
+            [this] {
+                if (m_loaded && m_selected)
+                    emit binaryEditRequested(selectionStart(), selectionSize());
+            })
             ->setEnabled(session()->debugState() == 1);
         menu.addSeparator();
         const std::uint64_t start = selectionStart();
@@ -213,6 +211,7 @@ void DumpView::gotoAddress(std::uint64_t address)
 {
     m_top = address;
     m_loaded = true;
+    m_selected = false;
     reload();
 }
 
@@ -228,7 +227,9 @@ void DumpView::reload()
 {
     if (!m_loaded)
         return;
-    m_bytes = session()->readMemory(m_top, visibleRows() * BytesPerRow);
+    const auto count = std::uint64_t(visibleRows() * BytesPerRow);
+    const auto lastOffset = qMin(count - 1, UINT64_MAX - m_top);
+    m_bytes = session()->readMemory(m_top, int(lastOffset + 1));
     viewport()->update();
 }
 
@@ -236,7 +237,11 @@ void DumpView::scrollLines(int lines)
 {
     if (!m_loaded)
         return;
-    m_top += std::uint64_t(std::int64_t(lines) * BytesPerRow);
+    const std::int64_t offset = std::int64_t(lines) * BytesPerRow;
+    if (offset < 0)
+        m_top -= qMin(m_top, std::uint64_t(-offset));
+    else
+        m_top += qMin(UINT64_MAX - m_top, std::uint64_t(offset));
     reload();
 }
 
@@ -288,14 +293,14 @@ void DumpView::paintEvent(QPaintEvent*)
     const int addressWidth = columnWidth(0);
     const int hexX = columnX(1);
     const int asciiX = columnX(2);
-    const int rows = int(m_bytes.size()) / BytesPerRow;
-    const rust::Vec<bool> patched = session()->patchedBytes(m_top, rows * BytesPerRow);
+    const int rows = (int(m_bytes.size()) + BytesPerRow - 1) / BytesPerRow;
+    const rust::Vec<bool> patched = session()->patchedBytes(m_top, int(m_bytes.size()));
     const QRect hexArea(hexX, 0, columnWidth(1), viewport()->height());
 
     const int unit = mode().unit;
     const int valueChars = mode().chars;
     const auto selected = [this](std::uint64_t address) {
-        return m_selected && address >= selectionStart() && address < selectionStart() + std::uint64_t(selectionSize());
+        return m_selected && address >= m_first && address <= m_last;
     };
     for (int r = 0; r < rows; ++r) {
         const int y = r * rh;
@@ -303,14 +308,15 @@ void DumpView::paintEvent(QPaintEvent*)
         p.drawText(QRect(cw / 2, y, addressWidth - cw / 2, rh), Qt::AlignVCenter | Qt::AlignLeft,
             session()->formatAddress(m_top + std::uint64_t(r * BytesPerRow)));
         QString ascii;
-        for (int c = 0; c < BytesPerRow; ++c) {
+        const int remaining = qMin(BytesPerRow, int(m_bytes.size()) - r * BytesPerRow);
+        for (int c = 0; c < remaining; ++c) {
             const std::int16_t byte = m_bytes[std::size_t(r * BytesPerRow + c)];
             if (selected(m_top + std::uint64_t(r * BytesPerRow + c)))
                 p.fillRect(QRect(asciiX + c * cw, y, cw, rh), theme::Selection);
             ascii += byte < 0 ? QLatin1Char('?') : (byte >= 0x20 && byte < 0x7f) ? QChar(byte) : QLatin1Char('.');
         }
         p.setClipRect(hexArea);
-        for (int c = 0; c < BytesPerRow; c += unit) {
+        for (int c = 0; c + unit <= remaining; c += unit) {
             const std::size_t index = std::size_t(r * BytesPerRow + c);
             const std::uint64_t address = m_top + index;
             const QRect cell(hexX + c / unit * valueChars * cw, y, valueChars * cw, rh);

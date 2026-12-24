@@ -17,7 +17,7 @@ pub fn describe_instruction(insn: &Instruction, ctx: &InfoContext) -> Vec<String
     let mut lines = Vec::new();
     let mnemonic = base_mnemonic(&insn.mnemonic);
     if insn.kind == InsnKind::ConditionalJump
-        && let Some(taken) = branch_taken(mnemonic, &insn.operands, ctx)
+        && let Some(taken) = branch_taken(mnemonic, insn, ctx)
     {
         lines.push(if taken { "Jump is taken" } else { "Jump is not taken" }.to_owned());
     }
@@ -111,18 +111,28 @@ fn aarch64_access_size(mnemonic: &str, operands: &str) -> Option<usize> {
 
 /// Whether a conditional branch is taken in the current state: x86 flags and rCX (`loop`,
 /// `j*cxz`), AArch64 NZCV and the tested register (`cbz`, `tbnz`).
-fn branch_taken(mnemonic: &str, operands: &str, ctx: &InfoContext) -> Option<bool> {
+fn branch_taken(mnemonic: &str, insn: &Instruction, ctx: &InfoContext) -> Option<bool> {
     if ctx.arch == Arch::AArch64 {
-        return aarch64_branch_taken(mnemonic, operands, ctx);
+        return aarch64_branch_taken(mnemonic, &insn.operands, ctx);
+    }
+    let count = register_value(ctx, if ctx.arch == Arch::X86 { "ecx" } else { "rcx" });
+    // LOOPcc has an opcode and a rel8 after the prefixes. The address size
+    // selects the counter, even when the displacement itself happens to be 0x67.
+    let remaining = || {
+        let narrow = matches!(insn.bytes.as_slice(), [prefixes @ .., _, _] if prefixes.contains(&0x67));
+        let mask = match (ctx.arch, narrow) {
+            (Arch::X86, true) => u64::from(u16::MAX),
+            (Arch::X86, false) | (Arch::X86_64, true) => u64::from(u32::MAX),
+            _ => u64::MAX,
+        };
+        count.map(|c| c.wrapping_sub(1) & mask != 0)
+    };
+    if mnemonic == "loop" {
+        return remaining();
     }
     let flags = (ctx.register)("eflags")?;
-    let (count_register, width) = if ctx.arch == Arch::X86 { ("ecx", u64::from(u32::MAX)) } else { ("rcx", u64::MAX) };
-    let count = register_value(ctx, count_register);
     let zf = (flags >> 6) & 1 == 1;
-    // `loop` decrements rCX first, then jumps while it is not zero.
-    let remaining = || count.map(|c| c.wrapping_sub(1) & width != 0);
     match mnemonic {
-        "loop" => remaining(),
         "loope" | "loopz" => remaining().map(|r| r && zf),
         "loopne" | "loopnz" => remaining().map(|r| r && !zf),
         _ => jump_taken(mnemonic, flags, count),
@@ -131,14 +141,27 @@ fn branch_taken(mnemonic: &str, operands: &str, ctx: &InfoContext) -> Option<boo
 
 fn aarch64_branch_taken(mnemonic: &str, operands: &str, ctx: &InfoContext) -> Option<bool> {
     let parts: Vec<&str> = operands.split(',').map(str::trim).collect();
+    // GDB does not need to include the architectural zero registers in the snapshot.
+    let tested_value = |name: &str| match name {
+        "wzr" | "xzr" => Some(0),
+        _ => register_value(ctx, name),
+    };
     match mnemonic {
         "cbz" | "cbnz" => {
-            let zero = register_value(ctx, parts.first()?)? == 0;
+            let zero = tested_value(parts.first()?)? == 0;
             return Some(zero == (mnemonic == "cbz"));
         }
         "tbz" | "tbnz" => {
-            let bit: u32 = parts.get(1)?.trim_start_matches('#').parse().ok()?;
-            let clear = (register_value(ctx, parts.first()?)? >> bit) & 1 == 0;
+            let register = *parts.first()?;
+            let number = parts.get(1)?.trim_start_matches('#');
+            let bit = match number.strip_prefix("0x").or_else(|| number.strip_prefix("0X")) {
+                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                None => number.parse().ok()?,
+            };
+            if register.starts_with('w') && bit >= 32 {
+                return None;
+            }
+            let clear = tested_value(register)?.checked_shr(bit)? & 1 == 0;
             return Some(clear == (mnemonic == "tbz"));
         }
         _ => {}
@@ -650,6 +673,69 @@ mod tests {
         assert_eq!(with(&[("x3", 0)], Arch::AArch64, "cbz", "x3, #0x2000"), "Jump is taken");
         assert_eq!(with(&[("x3", 8)], Arch::AArch64, "tbnz", "w3, #3, #0x2000"), "Jump is taken");
         assert_eq!(with(&[("x3", 8)], Arch::AArch64, "tbz", "w3, #3, #0x2000"), "Jump is not taken");
+    }
+
+    #[test]
+    fn loop_uses_the_decoded_address_size_and_wraps_its_counter() {
+        for (arch, reg, high) in [(Arch::X86_64, "rcx", 1u64 << 32), (Arch::X86, "ecx", 1 << 16)] {
+            let decoder = crate::Disassembler::new(arch).unwrap();
+            let check = |bytes: &[u8], count, zf: bool, taken| {
+                let insn = decoder.disassemble(bytes, 0x1000, 1).remove(0);
+                let lines = describe(arch, &[(reg, count), ("eflags", u64::from(zf) << 6)], &insn);
+                let expected = if taken { "Jump is taken" } else { "Jump is not taken" };
+                assert_eq!(lines[0], expected, "{arch:?} {bytes:x?} count={count:#x}");
+            };
+            check(&[0xe2, 0x67], high + 1, false, true);
+            check(&[0x66, 0xe2, 0xfe], high + 1, false, true);
+            check(&[0x67, 0xe2, 0xfe], high + 1, false, false);
+            check(&[0x67, 0xe2, 0xfe], high, false, true);
+            check(&[0x66, 0x67, 0xe1, 0xfe], high + 1, true, false);
+            check(&[0x67, 0xe1, 0xfe], 2, true, true);
+            check(&[0x67, 0xe0, 0xfe], high + 1, false, false);
+            check(&[0x67, 0xe0, 0xfe], 2, true, false);
+            check(&[0x67, 0xe0, 0xfe], 2, false, true);
+        }
+    }
+
+    #[test]
+    fn aarch64_zero_register_branches_need_no_snapshot_values() {
+        let decoder = crate::Disassembler::new(Arch::AArch64).unwrap();
+        for (word, mnemonic, register, expected) in [
+            (0x36f8_005fu32, "tbz", "wzr", "Jump is taken"),
+            (0xb7f8_005f, "tbnz", "xzr", "Jump is not taken"),
+            (0xb400_005f, "cbz", "xzr", "Jump is taken"),
+            (0x3500_005f, "cbnz", "wzr", "Jump is not taken"),
+        ] {
+            let insn = decoder.disassemble(&word.to_le_bytes(), 0x1000, 1).remove(0);
+            assert_eq!(insn.mnemonic, mnemonic);
+            assert!(insn.operands.starts_with(register), "{insn:?}");
+            assert_eq!(describe(Arch::AArch64, &[], &insn)[0], expected, "{insn:?}");
+        }
+    }
+
+    #[test]
+    fn aarch64_bit_tests_accept_decimal_and_hexadecimal_indices() {
+        let decoder = crate::Disassembler::new(Arch::AArch64).unwrap();
+        for (opcode, bit) in [(0x36, 31), (0xb7, 63)] {
+            let insn = decoder.disassemble(&[0x43, 0, 0xf8, opcode], 0x1000, 1).remove(0);
+            for value in [0, 1u64 << bit] {
+                let lines = describe(Arch::AArch64, &[("x3", value)], &insn);
+                let taken = (value == 0) == (opcode == 0x36);
+                assert_eq!(lines[0], if taken { "Jump is taken" } else { "Jump is not taken" }, "{insn:?}");
+            }
+        }
+        let ctx = InfoContext {
+            arch: Arch::AArch64,
+            register: &|name| (name == "x3").then_some(1 << 31),
+            memory: &|_, _| None,
+            label: &|_| None,
+        };
+        let check = |ops| aarch64_branch_taken("tbnz", ops, &ctx);
+        assert_eq!(check("w3, #31, #0x1008"), Some(true));
+        assert_eq!(check("w3, #0x1f, #0x1008"), Some(true));
+        assert_eq!(check("w3, #0x20, #0x1008"), None);
+        assert_eq!(check("x3, #0x40, #0x1008"), None);
+        assert_eq!(check("x3, #0xzz, #0x1008"), None);
     }
 
     #[test]

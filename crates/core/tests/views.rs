@@ -98,9 +98,9 @@ async fn log_breakpoint_prints_and_continues() {
         .dbg
         .set_log_breakpoint(
             add,
-            "add called a=%d b=%d\n",
-            &["$rdi".into(), "$rsi".into()],
-            Some("add called a={d:rdi} b={d:rsi}"),
+            "add called a=%d b=%d\nValue = %X\nProgram stopped.\n100%%\n",
+            &["$rdi".into(), "$rsi".into(), "$rdi".into()],
+            Some("add called a={d:rdi} b={d:rsi}\nValue = {rdi}\nProgram stopped.\n100%"),
         )
         .await
         .unwrap();
@@ -109,11 +109,39 @@ async fn log_breakpoint_prints_and_continues() {
     assert_ne!(first, number);
     let bp = s.dbg.breakpoint_list().into_iter().find(|b| b.number == number).unwrap();
     assert_eq!(bp.kind, BreakpointKind::Log);
-    assert_eq!(bp.log_text.as_deref(), Some("add called a={d:rdi} b={d:rsi}"), "the text as the user wrote it");
+    assert_eq!(
+        bp.log_text.as_deref(),
+        Some("add called a={d:rdi} b={d:rsi}\nValue = {rdi}\nProgram stopped.\n100%"),
+        "the text as the user wrote it"
+    );
 
     s.dbg.run().await.unwrap();
     s.wait_state(DebugState::Terminated).await;
     assert!(s.logs.iter().any(|l| l == "add called a=2 b=3"), "{:#?}", s.logs);
+    assert!(s.logs.iter().any(|l| l == "Value = 2"), "{:#?}", s.logs);
+    assert!(s.logs.iter().any(|l| l == "Program stopped."), "{:#?}", s.logs);
+    assert!(s.logs.iter().any(|l| l == "100%"), "{:#?}", s.logs);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signed_log_breakpoint_on_i386() {
+    let Some(exe) = fixture("views_log32", "hello.c", "i686-linux-gnu-gcc", &[]) else {
+        common::skip("i686-linux-gnu-gcc not installed");
+        return;
+    };
+    let mut s = Session::open(&exe, &[]).await;
+    s.next_pause().await;
+    s.dbg.run().await.unwrap();
+    assert_eq!(s.next_pause().await.reason, StopReason::EntryBreakpoint);
+
+    let add = s.dbg.symbols().find("views_log32.add").unwrap();
+    let text = "i386 {d:eax|0xffffffff} {d:0x80000000} {d:0x7fffffff} {u:0xffffffff}";
+    let resolver = cutegdb_core::expr::SessionResolver::new(&s.dbg);
+    let (format, args) = cutegdb_core::log::translate_log_text(text, &resolver).unwrap();
+    s.dbg.set_log_breakpoint(add, &format!("{format}\n"), &args, Some(text)).await.unwrap();
+    s.dbg.run().await.unwrap();
+    s.wait_state(DebugState::Terminated).await;
+    assert!(s.logs.iter().any(|l| l == "i386 -1 -2147483648 2147483647 4294967295"), "{:#?}", s.logs);
 }
 
 #[tokio::test(flavor = "multi_thread")]

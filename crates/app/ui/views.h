@@ -162,9 +162,12 @@ class ScriptView : public QWidget {
 
 public:
     explicit ScriptView(DebugSession* session, QWidget* parent = nullptr);
+    // Called before replacing the editor contents or closing the main window.
+    bool confirmSave();
 
 private:
-    bool loadText(const QString& text);
+    void loadScript(const QString& path = {});
+    bool unloadScript();
     void setLoaded(bool loaded);
     void highlight(int line, bool running);
     void showError(int line, const QString& message);

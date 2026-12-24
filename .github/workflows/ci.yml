@@ -6,6 +6,24 @@ on:
   pull_request:
 
 jobs:
+  qt-compat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    container: debian:bookworm
+    steps:
+      - name: Install Qt 6.4
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git g++ make pkg-config qt6-base-dev qt6-base-dev-tools qmake6
+      - uses: actions/checkout@v4
+      - name: Check startup and widgets with older Qt headers
+        run: |
+          g++ -std=c++17 -fPIC -fsyntax-only -Icrates/app/tests/registers $(pkg-config --cflags Qt6Widgets) crates/app/ui/app.cpp
+          for view in registers widgets; do
+            mkdir -p "build/$view"
+            (cd "build/$view" && qmake6 "../../crates/app/tests/$view/$view.pro" && make && QT_QPA_PLATFORM=offscreen timeout 60 "./$view")
+          done
+
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -24,6 +42,7 @@ jobs:
           apt-get install -y --no-install-recommends \
             ca-certificates curl git build-essential pkg-config lld \
             qt6-base-dev qt6-base-dev-tools qmake6 \
+            xvfb xauth xdotool libxtst6 libxcb-cursor0 \
             gdb gdb-multiarch gdbserver python3 \
             gcc-i686-linux-gnu libc6-dev-i386-cross libc6-i386 \
             gcc-aarch64-linux-gnu libc6-dev-arm64-cross binutils-aarch64-linux-gnu qemu-user
@@ -39,10 +58,33 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Python plugin sources
         run: python3 -m py_compile crates/core/src/plugins.py crates/core/src/arm.py scripts/xkey.py
+      - name: Generic plugin resource cleanup
+        run: python3 crates/core/tests/plugin_lifecycle.py
       - name: Tests
         run: cargo test --workspace --no-fail-fast
+      - name: Register view tests
+        run: |
+          mkdir -p build/registers
+          cd build/registers
+          qmake6 ../../crates/app/tests/registers/registers.pro
+          make
+          QT_QPA_PLATFORM=offscreen ./registers
+      - name: Widget and launch tests
+        run: |
+          mkdir -p build/widgets
+          cd build/widgets
+          qmake6 ../../crates/app/tests/widgets/widgets.pro
+          make
+          QT_QPA_PLATFORM=offscreen timeout 60 ./widgets
+          timeout 45 xvfb-run -a env QT_QPA_PLATFORM=xcb ./widgets \
+            traceExportLeavesSymbolsShortcutAvailable disassemblyKeyboardRange \
+            disassemblyDeferredRange disassemblyContextCopy
       - name: Headless smoke test
         run: |
+          sh scripts/smoke-test-regression.sh
           cargo build
-          QT_QPA_PLATFORM=offscreen target/debug/cutegdb --smoke-test smoke.png /bin/true | tee smoke.txt
-          grep -q "SMOKE OK" smoke.txt
+          sh scripts/smoke-test.sh target/debug/cutegdb
+      - name: Cancel an active search with F12
+        run: timeout 90 bash scripts/search-cancel-test.sh
+      - name: Script output, cancellation and tracing progress
+        run: timeout 90 bash scripts/script-flow-test.sh

@@ -1,8 +1,6 @@
 //! Symbols of a process whose mappings would mislead a debugger: its own executable mapped a
 //! second time, device files, functions with several names or an indirect-function resolver, and
 //! the executable rebuilt while it runs.
-//!
-//! Kept as the only test in this binary because it points XDG_DATA_HOME at a private directory.
 
 mod common;
 
@@ -12,12 +10,6 @@ use std::process::Command;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn symbols_hold_up_against_self_mappings_devices_aliases_and_rebuilds() {
-    let data_home =
-        std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("rebuild-db-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&data_home);
-    // SAFETY: set before any thread of this test binary reads the environment.
-    unsafe { std::env::set_var("XDG_DATA_HOME", &data_home) };
-
     let built = common::fixture("core_selfmap", "selfmap.c", "gcc", &[]).unwrap();
     // A copy, so that it can be replaced while it runs.
     let exe = built.with_file_name("core_selfmap_run");
@@ -83,5 +75,24 @@ async fn symbols_hold_up_against_self_mappings_devices_aliases_and_rebuilds() {
     s.dbg.run().await.unwrap();
     s.wait_output("loaded 1").await;
     s.wait_state(DebugState::Terminated).await;
-    let _ = std::fs::remove_dir_all(&data_home);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_sessions_keep_independent_databases_for_the_same_executable() {
+    let exe = common::fixture("rebuild_sessions", "hello.c", "gcc", &[]).unwrap();
+    let (mut first, mut second) = tokio::join!(Session::open(&exe, &[]), Session::open(&exe, &[]));
+    for (s, text) in [(&mut first, "first"), (&mut second, "second")] {
+        s.next_pause().await;
+        let add = s.dbg.symbols().find("rebuild_sessions.add").unwrap();
+        s.dbg.set_comment(add, text).unwrap();
+        s.dbg.flush_saves();
+        s.dbg.stop().await.unwrap();
+    }
+    // Reload both from disk after both writes. In memory the sessions would
+    // appear isolated even if they were sharing a database file.
+    for (s, text) in [(&first, "first"), (&second, "second")] {
+        s.dbg.load(&exe, &[]).await.unwrap();
+        let add = s.dbg.symbols().find("rebuild_sessions.add").unwrap();
+        assert_eq!(s.dbg.comment_at(add).as_deref(), Some(text));
+    }
 }

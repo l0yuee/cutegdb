@@ -268,7 +268,11 @@ fn prepare_aarch64(
             let word = 0x9000_0000 | ((imm & 3) << 29) | ((imm >> 2) << 5) | register;
             return Ok(format!(".inst 0x{word:08x}"));
         }
-        "adr" | "ldr" | "ldrsw" | "prfm" if !target.contains(['[', ']']) && !first.is_empty() => {
+        // Literal loads have exactly two operands. In a post-indexed load the final
+        // immediate is the writeback offset, with the address in an earlier operand.
+        "adr" | "ldr" | "ldrsw" | "prfm"
+            if !operands.contains(['[', ']']) && !first.contains(',') && !first.is_empty() =>
+        {
             if let Some(target) = address() {
                 return Ok(format!("{mnemonic} {first}, {}", from_start(target, start)));
             }
@@ -356,7 +360,7 @@ fn rewrite_branch_target(
         }
         Arch::AArch64 => {
             let last_operand = matches!(mnemonic, "cbz" | "cbnz" | "tbz" | "tbnz");
-            if !last_operand && !(mnemonic == "b" || mnemonic == "bl" || mnemonic.starts_with("b.")) {
+            if !(last_operand || mnemonic == "b" || mnemonic == "bl" || mnemonic.starts_with("b.")) {
                 return None;
             }
             let (before, target) = match operands.rfind(',') {
@@ -541,6 +545,10 @@ mod tests {
             "mov x0, #0x10",
             "add x1, x2, #0xc, lsl #12",
             "ldr x0, [sp, #0x18]",
+            "ldr x0, [x1], #8",
+            "ldrsw x0, [x1], #4",
+            "ldr x0, [x1, #8]!",
+            "ldrsw x0, [x1, #4]",
             "movk x0, #0x1234, lsl #32",
             "ubfx x0, x1, #0x14, #0xc",
             "add x0, x1, w2, sxtw #2",

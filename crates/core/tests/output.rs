@@ -26,6 +26,29 @@ async fn all_output_is_shown_before_the_exit() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn long_partial_output_is_drained_before_the_next_stop() {
+    let exe = fixture("out_long", "long_line.c", "gcc", &[]).unwrap();
+    let mut s = Session::open(&exe, &[]).await;
+    s.next_pause().await;
+    s.dbg.run().await.unwrap();
+    assert_eq!(s.next_pause().await.reason, StopReason::EntryBreakpoint);
+    let stop = s.dbg.symbols().find("out_long.after_output").unwrap();
+    s.dbg.run_to(stop).await.unwrap();
+    assert_eq!(s.next_pause().await.pc, stop);
+
+    // A slow system may have shown parts of the line early through the partial-line timer.
+    let bytes = s.output.concat();
+    assert_eq!(bytes.len(), 512 * 4096);
+    for (i, block) in bytes.as_bytes().chunks_exact(4096).enumerate() {
+        assert!(block.iter().all(|b| *b == b'a' + (i % 26) as u8), "fragment {i}");
+    }
+    s.output.clear();
+    s.dbg.run().await.unwrap();
+    s.wait_state(DebugState::Terminated).await;
+    assert_eq!(s.output, ["after stop"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn input_reaches_the_program() {
     let exe = fixture("out_echo", "chatty.c", "gcc", &[]).unwrap();
     let mut s = Session::open(&exe, &["echo"]).await;

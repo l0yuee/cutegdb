@@ -80,13 +80,14 @@ private:
     CpuWidget* m_cpu;
     QWidget* m_references;
     class GraphView* m_graph;
+    class ScriptView* m_script;
     QWidget* m_trace;
     class QMenu* m_recentMenu = nullptr;
     // When the last trace ended.
     QElapsedTimer m_traceEnded;
     class QComboBox* m_commandType;
     QTabWidget* m_tabs;
-    enum ActionNeeds { Always, CanRun, NeedsPause, NeedsRunning, NeedsProgram, NeedsProcess };
+    enum ActionNeeds { Always, CanRun, NeedsPause, CanPause, CanRestart, NeedsProcess };
     QList<QPair<QAction*, ActionNeeds>> m_stateActions;
     QPlainTextEdit* m_log;
     QLineEdit* m_input;

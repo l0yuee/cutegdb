@@ -45,6 +45,8 @@ pub enum Command {
         size: usize,
     },
     DeleteHardwareBreakpoint(Option<String>),
+    EnableHardwareBreakpoint(Option<String>),
+    DisableHardwareBreakpoint(Option<String>),
     /// `bpm address[, restore][, a|r|w|x]`; without `restore` it is deleted when it is hit.
     SetMemoryBreakpoint {
         address: String,
@@ -245,11 +247,17 @@ pub fn parse_command(line: &str, resolver: &impl Resolver) -> Command {
         "restart" if args.is_empty() => Command::Restart,
         "setbpx" | "bp" | "bpx" => with_expr(Command::SetBreakpoint, "bp address"),
         "deletebpx" | "bpc" | "bc" => optional_expr(Command::DeleteBreakpoint, "bc [address]"),
-        "enablebpx" | "bpe" | "be" | "enablehardwarebreakpoint" | "bphe" | "bphwe" => {
+        "enablebpx" | "bpe" | "be" => {
             optional_expr(Command::EnableBreakpoint, &format!("{name} [address]"))
         }
-        "disablebpx" | "bpd" | "bd" | "disablehardwarebreakpoint" | "bphd" | "bphwd" => {
+        "disablebpx" | "bpd" | "bd" => {
             optional_expr(Command::DisableBreakpoint, &format!("{name} [address]"))
+        }
+        "enablehardwarebreakpoint" | "bphe" | "bphwe" => {
+            optional_expr(Command::EnableHardwareBreakpoint, &format!("{name} [address]"))
+        }
+        "disablehardwarebreakpoint" | "bphd" | "bphwd" => {
+            optional_expr(Command::DisableHardwareBreakpoint, &format!("{name} [address]"))
         }
         "sethardwarebreakpoint" | "bph" | "bphws" => match args.as_slice() {
             [address, rest @ ..] if is_expr(address) && rest.len() <= 2 => {
@@ -612,6 +620,8 @@ mod tests {
         assert_eq!(parse("bpm rsp, 1, w"), mem("rsp", Write, true));
         assert_eq!(parse("bpm rsp, 0"), mem("rsp", ReadWrite, false));
         assert_eq!(parse("bpm rsp, x"), mem("rsp", Execute, false));
+        assert_eq!(parse("bpm main, 0, x"), mem("main", Execute, false));
+        assert_eq!(parse("bpm main, 1, x"), mem("main", Execute, true));
         assert_eq!(parse("bpm rsp, r"), mem("rsp", Read, false), "bpm's r is read only, unlike bph's");
         assert_eq!(parse("bpm rsp, 1, a"), mem("rsp", ReadWrite, true));
         assert!(matches!(parse("bpm rsp, 2, w"), Command::Refused(_)));
@@ -626,8 +636,14 @@ mod tests {
             Command::SetBreakpointLog { address: "add".into(), text: "a={rdi}, b={d:rsi}".into() }
         );
         assert!(matches!(parse("bplog add"), Command::Refused(_)));
-        assert_eq!(parse("bphe main"), Command::EnableBreakpoint(some("main")));
-        assert_eq!(parse("bphd"), Command::DisableBreakpoint(None));
+        for name in ["bphe", "bphwe", "EnableHardwareBreakpoint"] {
+            assert_eq!(parse(name), Command::EnableHardwareBreakpoint(None));
+            assert_eq!(parse(&format!("{name} main")), Command::EnableHardwareBreakpoint(some("main")));
+        }
+        for name in ["bphd", "bphwd", "DisableHardwareBreakpoint"] {
+            assert_eq!(parse(name), Command::DisableHardwareBreakpoint(None));
+            assert_eq!(parse(&format!("{name} main")), Command::DisableHardwareBreakpoint(some("main")));
+        }
     }
 
     #[test]

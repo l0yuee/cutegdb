@@ -7,13 +7,18 @@ pub struct LineBuffer {
 
 impl LineBuffer {
     /// Appends `text` and returns every line it completes, without line terminators.
-    pub fn push(&mut self, text: &str) -> Vec<String> {
-        self.partial.push_str(text);
+    pub fn push(&mut self, mut text: &str) -> Vec<String> {
+        // Only the new fragment can contain a newline. A long unterminated line may
+        // arrive in thousands of fragments, and a single read can contain many lines.
         let mut lines = Vec::new();
-        while let Some(pos) = self.partial.find('\n') {
-            let line: String = self.partial.drain(..=pos).collect();
-            lines.push(line.trim_end_matches(['\n', '\r']).to_owned());
+        while let Some((part, rest)) = text.split_once('\n') {
+            let mut line = std::mem::take(&mut self.partial);
+            line.push_str(part);
+            line.truncate(line.trim_end_matches('\r').len());
+            lines.push(line);
+            text = rest;
         }
+        self.partial.push_str(text);
         lines
     }
 
@@ -42,5 +47,21 @@ mod tests {
         assert_eq!(b.flush().as_deref(), Some("next"));
         assert!(b.is_empty());
         assert_eq!(b.flush(), None);
+    }
+
+    #[test]
+    fn long_unterminated_output_and_split_crlf() {
+        let mut buffer = LineBuffer::default();
+        let fragment = "λ".repeat(2048);
+        for _ in 0..4096 {
+            assert!(buffer.push(&fragment).is_empty());
+        }
+        assert!(buffer.push("\r").is_empty());
+        let lines = buffer.push("\nsecond\r\n\nlast");
+        assert_eq!(lines[0], fragment.repeat(4096));
+        assert_eq!(lines[1..], ["second", ""]);
+        assert_eq!(buffer.flush().as_deref(), Some("last"));
+        assert_eq!(buffer.push("after flush\n"), ["after flush"]);
+        assert!(buffer.is_empty());
     }
 }

@@ -1,0 +1,9 @@
+# qmake6 /path/to/widgets.pro && make && QT_QPA_PLATFORM=offscreen ./widgets
+QT += widgets testlib
+CONFIG += testcase c++17
+TARGET = widgets
+INCLUDEPATH += $$PWD $$PWD/../registers $$PWD/../../ui
+SOURCES += widgets.cpp ../../ui/baseview.cpp ../../ui/dumpview.cpp ../../ui/views.cpp
+SOURCES += ../../ui/disassemblyview.cpp ../../ui/shortcuts.cpp
+HEADERS += cutegdb/src/session.cxxqt.h ../../ui/baseview.h ../../ui/dumpview.h ../../ui/views.h
+HEADERS += ../../ui/disassemblyview.h
